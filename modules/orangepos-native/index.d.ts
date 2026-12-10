@@ -1,0 +1,15 @@
+export type OrderStatus = "pending" | "preparing" | "ready" | "rejected";
+export type EngineerConfig = { cloudflareToken: string; folderUri: string; storeName: string; publicUrl?: string };
+export type RemoteOrder = { id: string; phone: string; pickupTime?: string; status: OrderStatus; total: number; items: unknown[]; createdAt?: string };
+export function startServer(): Promise<boolean>;
+export function stopServer(): Promise<boolean>;
+export function getPendingOrders(): Promise<RemoteOrder[]>;
+export function getOrderHistory(): Promise<RemoteOrder[]>;
+export function acceptOrder(id: string): Promise<boolean>;
+export function rejectOrder(id: string, blockPhone?: boolean): Promise<boolean>;
+export function setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">): Promise<{ ok: boolean; order?: RemoteOrder; error?: string }>;
+export function pickSharedFolder(): Promise<{ launched: boolean; suggestedFolder?: string; error?: string }>;
+export function testSharedFolder(): Promise<{ ok: boolean; error?: string; uri?: string; displayName?: string; canRead?: boolean; canWrite?: boolean; menuFileFound?: boolean; menuReadable?: boolean }>;
+export function saveEngineerConfig(config: EngineerConfig): Promise<{ saved: boolean; hasTunnelToken: boolean }>;
+export function getEngineerConfig(): Promise<EngineerConfig>;
+export function getServerStatus(): Promise<boolean>;

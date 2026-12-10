@@ -1,0 +1,93 @@
+name: Build ARM64 Android Release APK
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-apk]')
+    name: Build debug-key-signed ARM64 release APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Android project
+        run: CI=1 pnpm exec expo prebuild --platform android --clean
+
+      - name: Download and verify official Cloudflare cloudflared ARM64 binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/cloudflare/cloudflared/releases/latest \
+            --output "$RUNNER_TEMP/cloudflared-release.json"
+          tag="$(jq -er '.tag_name' "$RUNNER_TEMP/cloudflared-release.json")"
+          expected_sha="$(jq -er '.body | capture("cloudflared-linux-arm64: (?<sha>[0-9a-fA-F]{64})").sha' "$RUNNER_TEMP/cloudflared-release.json")"
+          asset_url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/cloudflared-linux-arm64"
+          curl --fail --silent --show-error --location --retry 3 "$asset_url" --output "$RUNNER_TEMP/cloudflared-linux-arm64"
+          printf '%s  %s\n' "$expected_sha" "$RUNNER_TEMP/cloudflared-linux-arm64" | sha256sum --check --status
+          readelf -h "$RUNNER_TEMP/cloudflared-linux-arm64" | grep -Eq 'Machine:.*AArch64'
+          install -D -m 0755 "$RUNNER_TEMP/cloudflared-linux-arm64" android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          mkdir -p android/app/src/main/assets
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/cloudflare/cloudflared/${tag}/LICENSE" \
+            --output android/app/src/main/assets/cloudflared-LICENSE.txt
+          {
+            echo "Cloudflare cloudflared release: ${tag}"
+            echo "Official asset: ${asset_url}"
+            echo "SHA-256: ${expected_sha}"
+            file android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "CLOUDFLARED_SHA256=${expected_sha}" >> "$GITHUB_ENV"
+
+      - name: Build ARM64 release APK
+        working-directory: android
+        run: ./gradlew --no-daemon -PreactNativeArchitectures=arm64-v8a assembleRelease
+
+      - name: Verify cloudflared was packaged unchanged
+        run: |
+          set -euo pipefail
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/libcloudflared.so'
+          packaged_sha="$(unzip -p "$apk" lib/arm64-v8a/libcloudflared.so | sha256sum | awk '{print $1}')"
+          test "$packaged_sha" = "$CLOUDFLARED_SHA256"
+          echo "APK includes the verified ARM64 cloudflared binary unchanged (${packaged_sha})." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangepos-remote-helper-arm64-release
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14

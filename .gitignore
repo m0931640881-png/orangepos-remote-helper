@@ -65,3 +65,9 @@ Thumbs.db
 
 # Webdev artifacts (checkpoint zips, migrations, etc.)
 .webdev/
+
+# Local-only store state and secrets
+store-data/
+*.local.json
+*.secret
+*.token

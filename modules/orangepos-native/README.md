@@ -1,0 +1,47 @@
+# OrangePOS Android native module
+
+This is an Expo Modules API v2 local module for Expo SDK 58. Expo autolinking discovers it from `modules/orangepos-native`; Android implementation and bundled static pages are under `android/src/main`.
+
+## Required project integration
+
+The local module is discovered from `modules/orangepos-native`. The root `app.config.ts` already includes the plugin after `expo-build-properties`:
+
+```ts
+"./plugins/with-orangepos-native"
+```
+
+Then run Android prebuild/build. Expo build properties set Android `minSdkVersion 30`; the plugin enables local cleartext HTTP and service/network/boot permissions. The module manifest merges the server service, boot receiver, and picker activity. Do not use Expo Go: build a native Android development or production app. Expo autolinking resolves this module from the local modules directory.
+
+## JavaScript API
+
+Import from `modules/orangepos-native`:
+
+- `startServer()` / `stopServer()`
+- `getPendingOrders()` / `getOrderHistory()`
+- `acceptOrder(id)` / `rejectOrder(id, blockPhone)` / `setOrderStatus(id, status)`
+- `pickSharedFolder()` / `testSharedFolder()`
+- `saveEngineerConfig(config)` / `getEngineerConfig()`
+
+Engineer configuration, including `cloudflareToken`, `publicUrl`, and the granted `folderUri`, is returned only by the native engineer methods and is persisted in app-private SharedPreferences; there is no engineer HTTP endpoint. A cloudflared/tunnel executable is not included or fabricated. Saving a token/hostname does not itself start a tunnel; a separately supplied, compatible Android executable and lifecycle integration are required.
+
+## Local service and APIs
+
+The foreground service binds a bounded HTTP server to `0.0.0.0:8080` and shows `橘點遠端接單助手運行中`. A boot/package-replaced receiver starts it. CORS allows `GET`, `POST`, and `OPTIONS`. Fixed bundled pages are served from APK assets: `/` uses `index.html` copied from `web/customer.html`, `/hq-orangepos` uses `web/hq-orangepos.html`, and `/hq-monitor.html` uses `web/hq-monitor.html`. All three APK page assets are synchronized from those project sources.
+
+Implemented routes:
+
+- `GET /api/ping`, `GET /api/menu`, `GET /api/order-status?id=…`, `GET /api/captcha?deviceId=…`
+- `POST /api/orders`
+- HQ login: `POST /api/hq/login`; then bearer-token-protected `GET /api/hq/config`, `GET|POST /api/hq/menu`, and `POST /api/hq/settings`
+- bearer-token-protected `GET /api/orders`, `POST /api/orders/{id}/accept`, `POST /api/orders/{id}/reject`, and `POST /api/orders/{id}/reject-block`
+
+HQ default password is `88996688`; three failed logins lock HQ login for 30 minutes. Order creation validates `09########` phone numbers, duplicate pending/preparing phone/device orders, rejected-number blacklist, server-stored four-digit one-use challenge (five-minute expiry), the locally saved menu and selected options, maximum order amount (default NT$1,500), and maximum item units (default 15). Orders, menu, settings, challenge records, login state and engineer config use local app-private SharedPreferences/JSON only. Order status polling returns both `{ order }` and top-level `id`/`status` for compatibility.
+
+The SAF picker initially suggests `Download/OrangePOS` and persists the user-granted directory tree. Only after staff acceptance, the service writes `incoming_orders/order_<id>.json`. It checks `menu_sync.json` every three seconds without deleting the POS source file. It scans `ready_orders/ready_<id>.json` every two seconds and deletes a ready notification after applying it. SAF uses document-provider APIs and fixed filenames/strict ID checks rather than arbitrary filesystem paths. SAF operations remain unavailable until a folder has been selected and granted.
+
+## Limits and safety notes
+
+- Product marked `timePrice` is rejected at order creation because the starter menu schema does not specify a server-verifiable time-price calculation. No automatic printing is implemented.
+- The server is intentionally a simple single-device LAN service, not a public hardened reverse proxy. Do not expose port 8080 directly to the Internet; use a properly provisioned tunnel/reverse proxy only after supplying a compatible binary and reviewing access controls. HQ writes and order-management routes require a locally issued bearer token; customer menu/status/order routes are public by design.
+- The HQ monitor uses browser `localStorage` for its branch list and requires that browser to be able to reach each branch URL.
+- The service uses Android's `specialUse` foreground-service type for a persistent local POS server. Check current Android/Play distribution declarations and notification permission behavior for the intended target SDK/device policy.

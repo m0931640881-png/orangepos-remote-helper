@@ -1,0 +1,20 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.orangepos.nativehelper'
+version = '1.0.0'
+
+expoModule { canBePublished false }
+
+android {
+  namespace 'com.orangepos.nativehelper'
+  defaultConfig {
+    minSdkVersion 30
+  }
+}
+
+dependencies {
+  implementation 'androidx.documentfile:documentfile:1.0.1'
+}
