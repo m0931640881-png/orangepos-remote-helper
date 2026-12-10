@@ -41,7 +41,8 @@ internal object SafSync {
       .put("menuReadable", menuReadable)
   }
 
-  fun writeIncomingOrder(context: Context, order: JSONObject): Boolean = try {
+  fun writeIncomingOrder(context: Context, order: JSONObject): Boolean {
+    return try {
     val root = folder(context) ?: return false
     val id = order.optString("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,80}")) } ?: return false
     val incoming = root.findFile("incoming_orders")?.takeIf { it.isDirectory } ?: root.createDirectory("incoming_orders") ?: return false
@@ -50,9 +51,11 @@ internal object SafSync {
     val output = incoming.createFile("application/json", name) ?: return false
     context.contentResolver.openOutputStream(output.uri, "wt")?.bufferedWriter(StandardCharsets.UTF_8)?.use { it.write(order.toString(2)) } ?: return false
     true
-  } catch (e: Exception) { Log.w(TAG, "Could not write incoming order to SAF directory", e); false }
+    } catch (e: Exception) { Log.w(TAG, "Could not write incoming order to SAF directory", e); false }
+  }
 
-  fun importMenuIfPresent(context: Context): Boolean = try {
+  fun importMenuIfPresent(context: Context): Boolean {
+    return try {
     val root = folder(context) ?: return false
     val file = root.findFile("menu_sync.json") ?: return false
     if (!file.isFile || !file.canRead() || file.length() > 1_048_576) return false
@@ -65,9 +68,11 @@ internal object SafSync {
     LocalStore(context).saveMenu(menu)
     prefs.edit().putString("menu_sync_sha256", digest).apply()
     true
-  } catch (e: Exception) { Log.w(TAG, "menu_sync.json import failed", e); false }
+    } catch (e: Exception) { Log.w(TAG, "menu_sync.json import failed", e); false }
+  }
 
-  fun processReadyFiles(context: Context): Int = try {
+  fun processReadyFiles(context: Context): Int {
+    return try {
     val root = folder(context) ?: return 0
     val readyFolder = root.findFile("ready_orders")?.takeIf { it.isDirectory } ?: return 0
     val candidates = readyFolder.listFiles().filter { it.isFile && it.name?.matches(Regex("ready_[A-Za-z0-9_-]{1,80}\\.json")) == true }
@@ -86,5 +91,6 @@ internal object SafSync {
       } catch (e: Exception) { Log.w(TAG, "Ignoring malformed ready status file ${file.name}", e) }
     }
     changed
-  } catch (e: Exception) { Log.w(TAG, "SAF ready-file scan failed", e); 0 }
+    } catch (e: Exception) { Log.w(TAG, "SAF ready-file scan failed", e); 0 }
+  }
 }
