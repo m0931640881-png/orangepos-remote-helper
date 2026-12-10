@@ -27,6 +27,7 @@ const config: ExpoConfig = {
   web: { bundler: "metro", output: "static", favicon: "./assets/images/favicon.png" },
   plugins: [
     "expo-router",
+    "expo-status-bar",
     ["expo-build-properties", { android: { minSdkVersion: 30, buildArchs: ["arm64-v8a"] } }],
     "./plugins/with-orangepos-native",
   ],

@@ -26,7 +26,9 @@ Expo 本機模組位於 `modules/orangepos-native`；Android 設定外掛位於 
 
 `.github/workflows/build-apk.yml` 在 push 事件中只會對包含 `[build-apk]` 的 commit 執行 Release APK 編譯，也可從 GitHub Actions 手動啟動。工作流程先完成 Expo Android prebuild，再下載 [Cloudflare 官方最新 Release](https://github.com/cloudflare/cloudflared/releases/latest) 的 `cloudflared-linux-arm64`，以 Release checksum 驗證後放入 `android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so`。APK 僅建置 ARM64，Release variant 使用預設 debug keystore 簽署；正式發佈需改用店家持有的簽章金鑰。
 
-Cloudflare [下載文件](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) 將該執行檔列為 Linux ARM64，未列 Android 為支援平台；相同的 ARM64 指令集不代表 Linux 執行檔相容 Android 的 linker 與系統函式庫。本實作只會嘗試從 APK 解出的 native library 目錄執行 `libcloudflared.so tunnel run --token <TOKEN>`，不代表已完成 Android 移植；能否在特定 Android 版本與 POS 機型運行，必須用實機測試。專案持有人需自行推送帶標記的 commit 或手動啟動 Actions；本次作業不會推送程式碼。
+依賴套件需維持 Expo SDK 58 相容版本（`expo-modules-core` 為 `~58.2.1`）；舊的 `3.0.30` 內含 Kotlin 2.1.20 Gradle plugin，會與 Gradle 9.4.1 的 Kotlin metadata 衝突。不要單純降級 Gradle：Android Gradle Plugin 9.2 要求 Gradle 9.4.1。參考 [Expo 的 Kotlin／Gradle 衝突調查](https://github.com/expo/expo/issues/49550)、[SDK 58 發佈說明](https://expo.dev/changelog/sdk-58)及 [AGP 9.2 相容性表](https://developer.android.com/build/releases/agp-9-2-0-release-notes)。
+
+Cloudflare [下載文件](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) 將該執行檔列為 Linux ARM64，未列 Android 為支援平台；相同的 ARM64 指令集不代表 Linux 執行檔相容 Android 的 linker 與系統函式庫。本實作只會嘗試從 APK 解出的 native library 目錄執行 `libcloudflared.so tunnel run --token <TOKEN>`，不代表已完成 Android 移植；能否在特定 Android 版本與 POS 機型運行，必須用實機測試。可用含 `[build-apk]` 的 commit 推送觸發，或手動啟動 Actions。
 
 ## USB 備份與換機還原
 
@@ -76,4 +78,4 @@ Android 11 的 POS 資料夾與 USB 備份授權由系統文件選擇器提供�
 
 已通過 `pnpm exec tsc --noEmit`、三份來源 HTML 與 APK 內嵌副本逐一比對及 JavaScript 語法檢查、Git whitespace 檢查和 `CI=1 pnpm exec expo prebuild --platform android --clean --no-install`。prebuild 產物確認 API 30、ARM64-only、legacy native library extraction 與 cloudflared strip exclusion。Cloudflare 最新官方資產的 SHA-256、AArch64 ELF 標頭及上游授權檔下載均已核對。
 
-此 Sandbox 沒有 Android SDK，因此未執行 Gradle APK 編譯；GitHub Actions 尚未執行，也沒有實機驗證 Android 上的 Linux cloudflared。Android USB SAF 權限流程亦需在目標 POS 實測。
+此 Sandbox 沒有 Android SDK，因此不在本機執行 Gradle APK 編譯；APK 建置與 cloudflared 封裝驗證由 GitHub Actions 處理。尚未實機驗證 Android 上的 Linux cloudflared，也需在目標 POS 測試 Android USB SAF 權限流程。
