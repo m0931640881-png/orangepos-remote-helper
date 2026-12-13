@@ -153,14 +153,21 @@ export default function HomeScreen() {
   }, [refresh]);
 
   useEffect(() => {
+    let active = true;
     const subscription = AppState.addEventListener("change", (state) => {
       if (state !== "active") return;
-      void OrangePOSNative.getEngineerConfig().then((saved) => {
-        setFolderUri(saved.folderUri || "");
-        setBackupFolderUri(saved.backupFolderUri || "");
-      });
+      void (async () => {
+        try {
+          const saved = await OrangePOSNative.getEngineerConfig();
+          if (!active) return;
+          setFolderUri(saved.folderUri || "");
+          setBackupFolderUri(saved.backupFolderUri || "");
+        } catch (error) {
+          console.warn("OrangePOS config refresh failed", error);
+        }
+      })();
     });
-    return () => subscription.remove();
+    return () => { active = false; subscription.remove(); };
   }, []);
 
   useEffect(() => {
@@ -234,11 +241,15 @@ export default function HomeScreen() {
   };
 
   const chooseFolder = async () => {
-    const result = await OrangePOSNative.pickSharedFolder();
-    if (result.launched) {
-      setFolderUri("selection-pending");
-      setFolderTest("請在系統選擇器選取 Download/OrangePOS 資料夾，返回後執行讀取測試。");
-    } else setFolderTest(`無法開啟系統資料夾選擇器：${result.error || "未知錯誤"}`);
+    try {
+      const result = await OrangePOSNative.pickSharedFolder();
+      if (result.launched) {
+        setFolderUri("selection-pending");
+        setFolderTest("請在系統選擇器選取 Download/OrangePOS 資料夾，返回後執行讀取測試。");
+      } else setFolderTest(`無法開啟系統資料夾選擇器：${result.error || "未知錯誤"}`);
+    } catch (error) {
+      setFolderTest(`無法開啟系統資料夾選擇器：${error instanceof Error ? error.message : "未知錯誤"}`);
+    }
   };
 
   const testFolder = async () => {
@@ -250,16 +261,22 @@ export default function HomeScreen() {
         ? result.menuReadable ? `測試成功：可讀取 ${result.displayName || "OrangePOS"} 中的 menu_sync.json，並可寫入接單檔案。`
           : `資料夾權限正常（${result.displayName || "OrangePOS"}），但目前找不到可讀取的 menu_sync.json。`
         : `測試失敗：${result.error || "資料夾尚未授權"}`);
+    } catch (error) {
+      setFolderTest(`測試失敗：${error instanceof Error ? error.message : "未知錯誤"}`);
     }
     finally { setBusy(false); }
   };
 
   const chooseUsbFolder = async () => {
-    const result = await OrangePOSNative.pickUsbBackupFolder();
-    if (result.launched) {
-      setBackupFolderUri("selection-pending");
-      setBackupStatus("請在系統選擇器側邊欄選取 USB 隨身碟，再選擇備份資料夾並授權持續存取。");
-    } else setBackupStatus(`無法開啟 USB 資料夾選擇器：${result.error || "未知錯誤"}`);
+    try {
+      const result = await OrangePOSNative.pickUsbBackupFolder();
+      if (result.launched) {
+        setBackupFolderUri("selection-pending");
+        setBackupStatus("請在系統選擇器側邊欄選取 USB 隨身碟，再選擇備份資料夾並授權持續存取。");
+      } else setBackupStatus(`無法開啟 USB 資料夾選擇器：${result.error || "未知錯誤"}`);
+    } catch (error) {
+      setBackupStatus(`無法開啟 USB 資料夾選擇器：${error instanceof Error ? error.message : "未知錯誤"}`);
+    }
   };
 
   const exportBackup = async () => {
@@ -384,8 +401,12 @@ export default function HomeScreen() {
   };
 
   const openBatterySettings = async () => {
-    const opened = await OrangePOSNative.openBatteryOptimizationSettings();
-    if (!opened) Alert.alert("無法開啟設定", "請在 Android 系統設定中手動調整電池最佳化。");
+    try {
+      const opened = await OrangePOSNative.openBatteryOptimizationSettings();
+      if (!opened) Alert.alert("無法開啟設定", "請在 Android 系統設定中手動調整電池最佳化。");
+    } catch (error) {
+      Alert.alert("無法開啟設定", error instanceof Error ? error.message : "請在 Android 系統設定中手動調整電池最佳化。");
+    }
   };
 
   const activate = async () => {
@@ -422,20 +443,39 @@ export default function HomeScreen() {
   const accept = async (order: RemoteOrder) => {
     Alert.alert("確認接單", `確認將訂單 #${orderNumber(order.id)} 送入主機？此操作不會自動列印。`, [
       { text: "取消", style: "cancel" },
-      { text: "確認接單", onPress: async () => { const ok = await OrangePOSNative.acceptOrder(order.id); if (!ok) Alert.alert("尚未送入", "請檢查共享資料夾權限與 Android 原生服務。"); await refresh(); } },
+      { text: "確認接單", onPress: async () => {
+        try {
+          const ok = await OrangePOSNative.acceptOrder(order.id);
+          if (!ok) Alert.alert("尚未送入", "請檢查共享資料夾權限與 Android 原生服務。");
+          await refresh();
+        } catch (error) {
+          Alert.alert("接單失敗", error instanceof Error ? error.message : "請檢查 Android 原生服務。");
+        }
+      } },
     ]);
   };
 
   const reject = (order: RemoteOrder, block: boolean) => {
     Alert.alert(block ? "拒單並封鎖電話" : "拒絕此訂單", block ? `拒單並封鎖 ${order.phone}？` : `確定拒絕訂單 #${orderNumber(order.id)}？`, [
       { text: "返回", style: "cancel" },
-      { text: "確認拒單", style: "destructive", onPress: async () => { await OrangePOSNative.rejectOrder(order.id, block); await refresh(); } },
+      { text: "確認拒單", style: "destructive", onPress: async () => {
+        try {
+          await OrangePOSNative.rejectOrder(order.id, block);
+          await refresh();
+        } catch (error) {
+          Alert.alert("拒單失敗", error instanceof Error ? error.message : "請檢查 Android 原生服務。");
+        }
+      } },
     ]);
   };
 
   const reSend = async (order: RemoteOrder) => {
-    const ok = await OrangePOSNative.acceptOrder(order.id);
-    Alert.alert(ok ? "已重新送入主機" : "重新送入失敗", ok ? `訂單 #${orderNumber(order.id)} 已再次寫入共享資料夾。` : "請檢查主機資料夾權限。");
+    try {
+      const ok = await OrangePOSNative.acceptOrder(order.id);
+      Alert.alert(ok ? "已重新送入主機" : "重新送入失敗", ok ? `訂單 #${orderNumber(order.id)} 已再次寫入共享資料夾。` : "請檢查主機資料夾權限。");
+    } catch (error) {
+      Alert.alert("重新送入失敗", error instanceof Error ? error.message : "請檢查主機資料夾權限。");
+    }
   };
 
   if (!ready) return <SafeAreaView style={styles.loading}><ActivityIndicator size="large" color="#F06B38" /></SafeAreaView>;

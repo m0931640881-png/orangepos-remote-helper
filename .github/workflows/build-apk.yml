@@ -41,6 +41,13 @@ jobs:
       - name: Generate Android project
         run: CI=1 pnpm exec expo prebuild --platform android --clean
 
+      - name: Verify release code and resource shrinking are disabled
+        run: |
+          set -euo pipefail
+          grep -qx 'android.enableMinifyInReleaseBuilds=false' android/gradle.properties
+          grep -qx 'android.enableShrinkResourcesInReleaseBuilds=false' android/gradle.properties
+          echo "Release R8/minification and resource shrinking are explicitly disabled for diagnosis." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Export release Android bundle and static assets
         run: |
           set -euo pipefail

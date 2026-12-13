@@ -32,7 +32,8 @@ const config: ExpoConfig = {
       android: {
         minSdkVersion: 30,
         buildArchs: ["arm64-v8a"],
-        enableMinifyInReleaseBuilds: true,
+        enableMinifyInReleaseBuilds: false,
+        enableShrinkResourcesInReleaseBuilds: false,
         extraProguardRules: [
           "-keep class com.facebook.react.bridge.** { *; }",
           "-keep class com.facebook.react.turbomodule.** { *; }",
