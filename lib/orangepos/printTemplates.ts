@@ -8,13 +8,16 @@ const currency = (value: number) => `NT$${Math.round(Number(value) || 0)}`;
 /** Text layout mirrors the requested eight-section thermal-receipt structure. Hardware printing requires a paired printer driver. */
 export function buildDeliveryReceipt(order: RemoteOrder, storeName: string) {
   const created = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : "時間未提供";
-  const rows = (order.items || []).map((item) => {
+  const items = (Array.isArray(order.items) ? order.items : []).filter((item) => item && typeof item === "object");
+  const rows = items.map((item) => {
     const name = safe(item.name);
     const amount = currency((Number(item.unitPrice) || 0) * (Number(item.quantity) || 0));
-    const customizations = (item.customizations || []).map((option) => `  ${safe(option.group)}${option.group ? "：" : ""}${safe(option.name)}`).filter((line) => line.trim().length > 2);
+    const customizations = (Array.isArray(item.customizations) ? item.customizations : [])
+      .filter((option) => option && typeof option === "object")
+      .map((option) => `  ${safe(option.group)}${option.group ? "：" : ""}${safe(option.name)}`).filter((line) => line.trim().length > 2);
     return [`${name}  ×${item.quantity}  ${amount}`, ...customizations].join("\n");
   });
-  const units = Number(order.units) || (order.items || []).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+  const units = Number(order.units) || items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
   return [
     `      ${platformName(order)}`,
     `      單號：${externalNumber(order)}`,
@@ -33,10 +36,12 @@ export function buildDeliveryLabels(order: RemoteOrder, storeName: string) {
   const lines: string[] = [];
   const shortId = externalNumber(order).slice(-4);
   const platform = platformName(order);
-  const items = order.items || [];
+  const items = (Array.isArray(order.items) ? order.items : []).filter((item) => item && typeof item === "object");
   items.forEach((item) => {
     const qty = Math.max(0, Number(item.quantity) || 0);
-    const options = (item.customizations || []).map((option) => `${safe(option.group)}${option.group ? "：" : ""}${safe(option.name)}`).filter(Boolean);
+    const options = (Array.isArray(item.customizations) ? item.customizations : [])
+      .filter((option) => option && typeof option === "object")
+      .map((option) => `${safe(option.group)}${option.group ? "：" : ""}${safe(option.name)}`).filter(Boolean);
     for (let index = 1; index <= qty; index += 1) {
       lines.push([
         `${platform}      單號:${shortId}`,

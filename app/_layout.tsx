@@ -1,6 +1,5 @@
-import { useState, useSyncExternalStore } from "react";
+import { Component, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
 import { Stack } from "expo-router";
-import type { ErrorBoundaryProps } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { Pressable, Text, View } from "react-native";
@@ -63,6 +62,66 @@ function StartupErrorScreen({ message, onRetry }: { message: string; onRetry: ()
   );
 }
 
+type StartupRenderErrorBoundaryState = {
+  error: Error | null;
+  componentStack: string;
+  retryKey: number;
+};
+
+type ErrorBoundaryProps = {
+  children?: ReactNode;
+  error?: Error;
+  retry?: () => void;
+};
+
+export class ErrorBoundary extends Component<ErrorBoundaryProps, StartupRenderErrorBoundaryState> {
+  state: StartupRenderErrorBoundaryState = { error: null, componentStack: "", retryKey: 0 };
+
+  static getDerivedStateFromError(error: Error): Partial<StartupRenderErrorBoundaryState> {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    const componentStack = info.componentStack || "（React 未提供元件堆疊）";
+    this.setState({ componentStack });
+    console.error("OrangePOS render error boundary caught an error", error, componentStack);
+  }
+
+  private retry = () => {
+    if (this.props.retry) {
+      this.props.retry();
+      return;
+    }
+    this.setState((state) => ({ error: null, componentStack: "", retryKey: state.retryKey + 1 }));
+  };
+
+  render() {
+    const error = this.props.error ?? this.state.error;
+    if (error) {
+      return (
+        <View style={{ flex: 1, backgroundColor: "#FFF5F5", justifyContent: "center", padding: 24 }}>
+          <Text style={{ color: "#B00020", fontSize: 22, fontWeight: "900", marginBottom: 14 }}>畫面渲染錯誤</Text>
+          <Text selectable style={{ color: "#B00020", fontSize: 15, fontWeight: "700", lineHeight: 22 }}>
+            {`error.message:\n${error.message || String(error)}`}
+          </Text>
+          {error.stack ? (
+            <Text selectable style={{ color: "#8A0018", fontSize: 11, lineHeight: 15, marginTop: 10 }}>
+              {`JavaScript stack:\n${error.stack}`.slice(0, 6000)}
+            </Text>
+          ) : null}
+          <Text selectable style={{ color: "#B00020", fontSize: 12, lineHeight: 17, marginTop: 14 }}>
+            {`componentStack:\n${this.state.componentStack}`.slice(0, 6000)}
+          </Text>
+          <Pressable onPress={this.retry} style={{ marginTop: 20, backgroundColor: "#B00020", borderRadius: 10, padding: 14, alignItems: "center" }}>
+            <Text style={{ color: "white", fontWeight: "800" }}>重試</Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return <View key={this.state.retryKey} style={{ flex: 1 }}>{this.props.children}</View>;
+  }
+}
+
 export default function RootLayout() {
   const error = useSyncExternalStore(subscribeToRuntimeError, getRuntimeError, getRuntimeError);
   const [mountKey, setMountKey] = useState(0);
@@ -72,19 +131,17 @@ export default function RootLayout() {
   };
 
   return (
-    <GestureHandlerRootView style={{ flex: 1, backgroundColor: "#F5F6F4" }}>
-      <StatusBar style="dark" />
-      {error ? (
-        <StartupErrorScreen message={`${error.isFatal ? "未捕捉的致命 JavaScript 錯誤" : "未捕捉的 JavaScript 錯誤"}\n\n${error.message}`} onRetry={retry} />
-      ) : (
-        <Stack key={mountKey} screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="(tabs)" />
-        </Stack>
-      )}
-    </GestureHandlerRootView>
+    <ErrorBoundary>
+      <GestureHandlerRootView style={{ flex: 1, backgroundColor: "#F5F6F4" }}>
+        <StatusBar style="dark" />
+        {error ? (
+          <StartupErrorScreen message={`${error.isFatal ? "未捕捉的致命 JavaScript 錯誤" : "未捕捉的 JavaScript 錯誤"}\n\n${error.message}`} onRetry={retry} />
+        ) : (
+          <Stack key={mountKey} screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="(tabs)" />
+          </Stack>
+        )}
+      </GestureHandlerRootView>
+    </ErrorBoundary>
   );
-}
-
-export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
-  return <StartupErrorScreen message={describeError(error)} onRetry={() => void retry()} />;
 }

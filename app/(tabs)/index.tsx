@@ -81,7 +81,10 @@ export default function HomeScreen() {
 
   const refresh = useCallback(async () => {
     try {
-      const [nextOrders, online] = await Promise.all([OrangePOSNative.getOrders(), OrangePOSNative.getServerStatus()]);
+      const [loadedOrders, online] = await Promise.all([OrangePOSNative.getOrders(), OrangePOSNative.getServerStatus()]);
+      const nextOrders = Array.isArray(loadedOrders)
+        ? loadedOrders.filter((order) => order && typeof order === "object" && typeof order.id === "string")
+        : [];
       setOrders(nextOrders);
       setServerOnline(online);
       const today = new Date();
@@ -533,8 +536,10 @@ function PendingOrder({ order, onAccept, onReject, onBlock }: { order: RemoteOrd
     <View style={styles.orderTop}><Text style={styles.orderNumber}>{order.sourceLabel ? `${order.sourceLabel} 外送單` : "新訂單"}　#{orderReference(order)}</Text><Text style={styles.orderTime}>{order.pickupTime || "待確認取餐時間"}</Text></View>
     {order.phone ? <Text style={styles.phone}>{order.phone}</Text> : <Text style={styles.importedNote}>店員明確匯入 · 請核對內容後再確認</Text>}
     <View style={styles.dashLine} />
-    {(order.items || []).map((line, index) => {
-      const options = line.options?.length ? line.options : (line.customizations || []).map((item) => `${item.group}：${item.name}`);
+    {(Array.isArray(order.items) ? order.items : []).filter((line) => line && typeof line === "object").map((line, index) => {
+      const lineOptions = Array.isArray(line.options) ? line.options.filter((option): option is string => typeof option === "string") : [];
+      const customizations = Array.isArray(line.customizations) ? line.customizations.filter((item) => item && typeof item === "object") : [];
+      const options = lineOptions.length ? lineOptions : customizations.map((item) => `${item.group ?? ""}：${item.name ?? ""}`);
       return <View key={`${line.itemId}-${index}`} style={styles.lineRow}><Text style={styles.lineName}>{line.name}{options.length ? `（${options.join("、")}）` : ""}</Text><Text style={styles.lineQuantity}>× {line.quantity}</Text></View>;
     })}
     <View style={styles.totalRow}><Text style={styles.totalLabel}>訂單金額</Text><Text style={styles.totalValue}>{money(order.total)}</Text></View>
