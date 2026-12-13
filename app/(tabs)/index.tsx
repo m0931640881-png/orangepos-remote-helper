@@ -50,6 +50,7 @@ function snapshotForPrint(order: RemoteOrder): RemoteOrder {
 
 export default function HomeScreen() {
   const [ready, setReady] = useState(false);
+  const [startupProblem, setStartupProblem] = useState<string | null>(null);
   const [configured, setConfigured] = useState(false);
   const [config, setConfig] = useState<EngineerConfig>({ cloudflareToken: "", folderUri: "", storeName: "橘點門市", publicUrl: "" });
   const [features, setFeatures] = useState({ singleDeviceEnabled: true, dualDeviceEnabled: true, uberEatsEnabled: false, foodpandaEnabled: false });
@@ -101,7 +102,16 @@ export default function HomeScreen() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    let settled = false;
+    const startupTimer = setTimeout(() => {
+      if (active && !settled) {
+        setStartupProblem("STARTUP_TIMEOUT：初始化超過 15 秒，請截圖回報此畫面。\n裝置：Android " + Platform.Version);
+        setReady(true);
+      }
+    }, 15000);
     (async () => {
+      let errorMessage: string | null = null;
       try {
         const isConfigured = (await AsyncStorage.getItem(SETUP_KEY)) === "yes";
         const rawSaved = await OrangePOSNative.getEngineerConfig();
@@ -124,10 +134,19 @@ export default function HomeScreen() {
           else await OrangePOSNative.stopServer();
           await refresh();
         }
+      } catch (error) {
+        errorMessage = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        console.error("OrangePOS startup failed", error);
       } finally {
-        setReady(true);
+        settled = true;
+        clearTimeout(startupTimer);
+        if (active) {
+          setStartupProblem(errorMessage);
+          setReady(true);
+        }
       }
     })();
+    return () => { active = false; clearTimeout(startupTimer); };
   }, [refresh]);
 
   useEffect(() => {
@@ -417,6 +436,16 @@ export default function HomeScreen() {
   };
 
   if (!ready) return <SafeAreaView style={styles.loading}><ActivityIndicator size="large" color="#F06B38" /></SafeAreaView>;
+
+  if (startupProblem) return (
+    <SafeAreaView style={styles.safe}>
+      <View style={{ flex: 1, justifyContent: "center", padding: 26 }}>
+        <Text style={styles.setupTitle}>啟動診斷</Text>
+        <Text selectable style={styles.bodyText}>{startupProblem.slice(0, 1200)}</Text>
+        <Text style={styles.helpText}>請截圖並回傳這個畫面；關閉 App 後重新開啟可再次嘗試。</Text>
+      </View>
+    </SafeAreaView>
+  );
 
   if (!configured) return (
     <SafeAreaView style={styles.safe}>
