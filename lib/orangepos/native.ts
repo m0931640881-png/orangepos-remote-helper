@@ -22,10 +22,28 @@ export type RemoteOrder = {
   items: OrderLine[];
   createdAt?: number | string;
   updatedAt?: string;
+  orderType?: string;
+  source?: "UberEats" | "foodpanda" | "QR" | string;
+  sourceType?: string;
+  sourceLabel?: string;
+  platformOrderId?: string;
+  units?: number;
+  snapshot?: Record<string, unknown>;
 };
-export type EngineerConfig = { cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string };
+export type EngineerConfig = {
+  cloudflareToken: string;
+  folderUri: string;
+  backupFolderUri?: string;
+  storeName: string;
+  publicUrl?: string;
+  singleDeviceEnabled?: boolean;
+  dualDeviceEnabled?: boolean;
+  uberEatsEnabled?: boolean;
+  foodpandaEnabled?: boolean;
+};
+export type DeliveryImportResult = { ok: boolean; order?: RemoteOrder; error?: string };
 export type FolderPickerResult = { launched: boolean; suggestedFolder?: string; error?: string };
-export type BackupResult = { ok: boolean; error?: string; detail?: string; fileName?: string; uri?: string; backupFolderUri?: string; storeName?: string; cloudflareToken?: string; publicUrl?: string; menuCategoryCount?: number; hasSharedFolderAccess?: boolean };
+export type BackupResult = { ok: boolean; error?: string; detail?: string; fileName?: string; uri?: string; backupFolderUri?: string; storeName?: string; cloudflareToken?: string; publicUrl?: string; menuCategoryCount?: number; hasSharedFolderAccess?: boolean; singleDeviceEnabled?: boolean; dualDeviceEnabled?: boolean; uberEatsEnabled?: boolean; foodpandaEnabled?: boolean };
 export type FolderTestResult = {
   ok: boolean;
   error?: string;
@@ -42,6 +60,7 @@ type NativeOrangePOS = {
   stopServer(): boolean;
   getPendingOrders(): RemoteOrder[];
   getOrderHistory(): RemoteOrder[];
+  importDeliveryOrder(rawJson: string): DeliveryImportResult;
   acceptOrder(id: string): boolean;
   rejectOrder(id: string, blockPhone: boolean): boolean;
   setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">): { ok: boolean; order?: RemoteOrder; error?: string };
@@ -53,6 +72,7 @@ type NativeOrangePOS = {
   saveEngineerConfig(config: EngineerConfig): { saved: boolean; hasTunnelToken: boolean };
   getEngineerConfig(): EngineerConfig;
   getServerStatus(): boolean;
+  openBatteryOptimizationSettings(): boolean;
 };
 
 let moduleInstance: NativeOrangePOS | null = null;
@@ -73,6 +93,7 @@ export const OrangePOSNative = {
   async stopServer(): Promise<boolean> { return getNative()?.stopServer() ?? false; },
   async getOrders(): Promise<RemoteOrder[]> { return getNative()?.getOrderHistory() ?? []; },
   async getPendingOrders(): Promise<RemoteOrder[]> { return getNative()?.getPendingOrders() ?? []; },
+  async importDeliveryOrder(rawJson: string): Promise<DeliveryImportResult> { return getNative()?.importDeliveryOrder(rawJson) ?? { ok: false, error: "native_module_unavailable" }; },
   async acceptOrder(id: string): Promise<boolean> { return getNative()?.acceptOrder(id) ?? false; },
   async rejectOrder(id: string, blockPhone = false): Promise<boolean> { return getNative()?.rejectOrder(id, blockPhone) ?? false; },
   async setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">) { return getNative()?.setOrderStatus(id, status) ?? { ok: false, error: "native_module_unavailable" }; },
@@ -84,4 +105,5 @@ export const OrangePOSNative = {
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },
   async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "" }; },
   async getServerStatus(): Promise<boolean> { return getNative()?.getServerStatus() ?? false; },
+  async openBatteryOptimizationSettings(): Promise<boolean> { return getNative()?.openBatteryOptimizationSettings() ?? false; },
 };

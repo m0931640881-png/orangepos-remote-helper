@@ -10,12 +10,14 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class LocalHttpServer(private val context: Context) {
-  companion object { private const val TAG = "OrangePOSHttp"; private const val PORT = 8080; private const val MAX_BODY = 1_048_576 }
+  companion object { private const val TAG = "OrangePOSHttp"; private const val PORT = 8080; private const val MAX_BODY = 1_048_576; private const val ORDER_POST_LIMIT = 30; private const val ORDER_POST_WINDOW_MS = 60_000L }
   private val store = LocalStore(context)
   private val running = AtomicBoolean(false)
+  private val orderPostWindows = ConcurrentHashMap<String, java.util.ArrayDeque<Long>>()
   @Volatile private var workers = Executors.newFixedThreadPool(8)
   @Volatile private var socket: ServerSocket? = null
 
@@ -51,7 +53,7 @@ internal class LocalHttpServer(private val context: Context) {
       client.soTimeout = 8000
       val input = BufferedInputStream(client.getInputStream())
       val request = readRequest(input) ?: return
-      val response = route(request)
+      val response = route(request, client.inetAddress?.hostAddress ?: "unknown")
       val body = response.body.toByteArray(StandardCharsets.UTF_8)
       val reason = when (response.status) { 200 -> "OK"; 201 -> "Created"; 204 -> "No Content"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 403 -> "Forbidden"; 404 -> "Not Found"; 405 -> "Method Not Allowed"; 409 -> "Conflict"; 413 -> "Payload Too Large"; 429 -> "Too Many Requests"; 423 -> "Locked"; else -> "Error" }
       val headers = "HTTP/1.1 ${response.status} $reason\r\n" +
@@ -97,7 +99,7 @@ internal class LocalHttpServer(private val context: Context) {
     return Request(parts[0].uppercase(), path, query, headers, String(raw, StandardCharsets.UTF_8))
   }
 
-  private fun route(req: Request): Response {
+  private fun route(req: Request, clientIp: String): Response {
     if (req.method == "OPTIONS") return Response(204, "text/plain; charset=utf-8", "")
     if (req.method == "GET") staticAsset(req.path)?.let { return Response(200, it.first, it.second) }
     if (req.path == "/api/ping" && req.method == "GET") return json(200, store.ping())
@@ -117,6 +119,7 @@ internal class LocalHttpServer(private val context: Context) {
       return json(200, JSONObject().put("orders", activeOrders()))
     }
     if (req.path == "/api/orders" && req.method == "POST") {
+      if (!allowOrderPost(clientIp)) return error(429, "order_rate_limited")
       val payload = parseBody(req) ?: return error(400, "invalid_json")
       val result = store.createOrder(payload)
       return json(result.status, result.json)
@@ -140,7 +143,7 @@ internal class LocalHttpServer(private val context: Context) {
         if (order.optString("status") !in setOf("pending", "preparing", "ready")) return error(409, "order_not_active")
         val hostOrder = JSONObject(order.toString())
         if (hostOrder.optString("status") == "pending") hostOrder.put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
-        if (!SafSync.writeIncomingOrder(context, hostOrder)) return error(409, "host_folder_write_failed")
+        if (store.engineerConfig().optBoolean("dualDeviceEnabled", true) && !SafSync.writeIncomingOrder(context, hostOrder)) return error(409, "host_folder_write_failed")
         val updated = if (order.optString("status") == "pending") store.updateStatus(id, "preparing") ?: return error(409, "order_state_changed") else order
         return json(200, JSONObject().put("ok", true).put("order", updated).put("resent", order.optString("status") != "pending"))
       }
@@ -159,6 +162,16 @@ internal class LocalHttpServer(private val context: Context) {
   }
   private fun fallbackPage(file: String) = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><title>OrangePOS</title><body><h1>OrangePOS Remote Helper</h1><p>Missing bundled page: ${file.replace("<", "")}</p></body></html>"
   private fun parseBody(req: Request): JSONObject? = try { JSONObject(req.body) } catch (_: Exception) { null }
+  private fun allowOrderPost(clientIp: String): Boolean {
+    val window = orderPostWindows.computeIfAbsent(clientIp) { java.util.ArrayDeque<Long>() }
+    synchronized(window) {
+      val now = System.currentTimeMillis()
+      while (window.peekFirst()?.let { now - it >= ORDER_POST_WINDOW_MS } == true) window.removeFirst()
+      if (window.size >= ORDER_POST_LIMIT) return false
+      window.addLast(now)
+      return true
+    }
+  }
   private fun json(status: Int, obj: JSONObject) = Response(status, "application/json; charset=utf-8", obj.toString())
   private fun error(status: Int, code: String) = json(status, JSONObject().put("error", code))
   private fun findOrder(id: String) = store.orders().let { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it) }.firstOrNull { it.optString("id") == id } }

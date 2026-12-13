@@ -21,6 +21,9 @@ class OrangePOSServerService : Service() {
     private const val CHANNEL_ID = "orangepos_remote_helper_server"
     private const val NOTIFICATION_ID = 8080
     fun start(context: Context) {
+      val config = LocalStore(context.applicationContext).engineerConfig()
+      if (config.length() == 0) return
+      if (!config.optBoolean("singleDeviceEnabled", true) && !config.optBoolean("dualDeviceEnabled", true)) return
       val intent = Intent(context, OrangePOSServerService::class.java).setAction(ACTION_START)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
     }
@@ -63,7 +66,7 @@ class OrangePOSServerService : Service() {
   private fun ensureCloudflareTunnel() = synchronized(tunnelLock) {
     val config = LocalStore(applicationContext).engineerConfig()
     val token = config.optString("cloudflareTunnelToken", config.optString("cloudflareToken")).trim()
-    if (token.isBlank()) {
+    if (!config.optBoolean("singleDeviceEnabled", true) || token.isBlank()) {
       stopCloudflareTunnelLocked()
       return@synchronized
     }

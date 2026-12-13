@@ -49,10 +49,62 @@ internal object SafSync {
     val name = "order_$id.json"
     incoming.findFile(name)?.delete()
     val output = incoming.createFile("application/json", name) ?: return false
-    context.contentResolver.openOutputStream(output.uri, "wt")?.bufferedWriter(StandardCharsets.UTF_8)?.use { it.write(order.toString(2)) } ?: return false
+    val source = when (order.optString("source")) { "UberEats", "foodpanda" -> order.optString("source"); else -> "QR" }
+    val safeItems = org.json.JSONArray()
+    var safeUnits = 0
+    val items = order.optJSONArray("items") ?: org.json.JSONArray()
+    for (index in 0 until items.length()) {
+      val item = items.optJSONObject(index) ?: continue
+      val customizations = org.json.JSONArray()
+      val safeOptions = org.json.JSONArray()
+      val options = item.optJSONArray("customizations")?.takeIf { it.length() > 0 }
+        ?: item.optJSONArray("options") ?: org.json.JSONArray()
+      for (optionIndex in 0 until options.length()) {
+        when (val option = options.opt(optionIndex)) {
+          is JSONObject -> {
+            val group = cleanForPos(option.optString("group"), 80)
+            val optionName = cleanForPos(option.optString("name", option.optString("label")), 120)
+            customizations.put(JSONObject().put("group", group).put("name", optionName)
+              .put("price", option.optDouble("price", 0.0).takeIf { it.isFinite() } ?: 0.0))
+            safeOptions.put(if (group.isBlank()) optionName else "$group：$optionName")
+          }
+          is String -> {
+            val optionName = cleanForPos(option, 120)
+            customizations.put(JSONObject().put("group", "").put("name", optionName).put("price", 0.0))
+            safeOptions.put(optionName)
+          }
+        }
+      }
+      val quantity = item.optInt("quantity", item.optInt("qty", 1)).coerceIn(1, 999)
+      val unitPrice = item.optDouble("unitPrice", item.optDouble("price", 0.0)).takeIf { it.isFinite() } ?: 0.0
+      safeUnits = (safeUnits + quantity).coerceAtMost(1000)
+      safeItems.put(JSONObject()
+        .put("id", cleanForPos(item.optString("id", item.optString("itemId")), 100))
+        .put("productId", cleanForPos(item.optString("productId", item.optString("id", item.optString("itemId"))), 100))
+        .put("name", cleanForPos(item.optString("name"), 160))
+        .put("quantity", quantity).put("qty", quantity).put("unitPrice", unitPrice).put("price", unitPrice)
+        .put("customizations", customizations).put("options", safeOptions))
+    }
+    val createdAt = cleanForPos(order.optString("createdAt"), 40).ifBlank { java.time.Instant.now().toString() }
+    val safeOrder = JSONObject()
+      .put("id", id).put("orderType", "REMOTE").put("source", source)
+      .put("sourceType", cleanForPos(order.optString("sourceType", if (source == "QR") "QR" else "MANUAL_IMPORT"), 40))
+      .put("sourceLabel", cleanForPos(order.optString("sourceLabel", when (source) { "UberEats" -> "Uber Eats"; "foodpanda" -> "foodpanda"; else -> "QR" }), 80))
+      .put("status", "preparing").put("items", safeItems)
+      .put("platformOrderId", cleanForPos(order.optString("platformOrderId"), 80))
+      .put("phone", cleanForPos(order.optString("phone"), 40))
+      .put("deviceId", cleanForPos(order.optString("deviceId"), 120))
+      .put("pickupTime", cleanForPos(order.optString("pickupTime"), 80))
+      .put("total", order.optDouble("total", 0.0).takeIf { it.isFinite() } ?: 0.0)
+      .put("amount", order.optDouble("total", order.optDouble("amount", 0.0)).takeIf { it.isFinite() } ?: 0.0)
+      .put("units", order.optInt("units", safeUnits).coerceIn(0, 1000))
+      .put("createdAt", createdAt).put("updatedAt", java.time.Instant.now().toString())
+    context.contentResolver.openOutputStream(output.uri, "wt")?.bufferedWriter(StandardCharsets.UTF_8)?.use { it.write(safeOrder.toString(2)) } ?: return false
     true
     } catch (e: Exception) { Log.w(TAG, "Could not write incoming order to SAF directory", e); false }
   }
+
+  private fun cleanForPos(value: String, maxLength: Int): String = value.filterNot { it.isISOControl() }.trim().take(maxLength)
 
   fun importMenuIfPresent(context: Context): Boolean {
     return try {

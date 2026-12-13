@@ -64,7 +64,29 @@ Cloudflare [下載文件](https://developers.cloudflare.com/cloudflare-one/netwo
 }
 ```
 
-店員確認或重新送入後，助手才會寫 `incoming_orders/order_{id}.json`。訂單物件含 `id`、`status`、`phone`、`deviceId`、`pickupTime`、`items`、`total`、`amount`、`units`、`createdAt` 及 `updatedAt`。每個明細含 `id`、`productId`、`name`、`quantity`、`qty`、`unitPrice`、`price` 及 `customizations`；客製項目含 `group`、`name`、`price`。初次確認寫入的 `status` 為 `preparing`。同一訂單重送會覆寫同名檔案，不會自動列印。
+店員確認或重新送入後，助手才會將經白名單重組的 `incoming_orders/order_{id}.json` 寫入 POS 共享資料夾。頂層欄位包括 `id`、`orderType: "REMOTE"`、`source`、`sourceType`、`sourceLabel`、`status: "preparing"`、`platformOrderId`、`phone`、`deviceId`、`pickupTime`、`items`、`total`、`amount`、`units`、`createdAt`、`updatedAt`；明細只保留 `id`、`productId`、`name`、`quantity`／`qty`、`unitPrice`／`price`、`customizations` 和舊版 `options` 字串陣列。若資料只帶 `options`，匯出時也會轉成 `customizations` 物件並保留相容別名。未定義欄位及控制字元會被丟棄。雙機關閉時只更新本機看板，不寫共享資料夾；同一訂單重送會覆寫同名檔案，不會改動訂單金額或對帳統計。
+
+## 外送訂單匯入、對帳與格式分享
+
+目前未接上 Uber Eats 或 foodpanda 官方 API／webhook。工程師面板的兩個平台開關只啟用店員明確貼入 JSON 的匯入入口；App 不會以 Android 無障礙服務讀取其他 App 畫面、通知或事件。匯入格式如下：
+
+```json
+{
+  "source": "UberEats",
+  "platformOrderId": "UE-12345",
+  "items": [{
+    "name": "紅茶",
+    "quantity": 1,
+    "unitPrice": 45,
+    "customizations": [{ "group": "甜度", "name": "半糖", "price": 0 }]
+  }],
+  "total": 45
+}
+```
+
+`source` 只接受 `UberEats`／`foodpanda`。匯入會驗證品項與金額：`unitPrice` 是單件基礎價，客製選項的 `price` 是每件加價，`total` 必須等於各品項（基礎價＋客製加價）乘數量後的總和（容許 0.01 元四捨五入差異）；匯出格式若含折扣或其他費用，須先把調整後金額反映在明細單價，避免錯誤對帳。匯入也會清除控制字元、保存本機快照，並以「平台＋平台訂單編號」執行 24 小時防重；匯入只會建立待確認訂單，不會自動接單或列印。訂單資料保留於 App 私有本機儲存，不會在補分享時再次計入報表。看板可按日、近 7 日、雙週、本月或自訂區間統計兩平台訂單，並分享 CSV。歷史訂單提供收據與逐件標籤的文字格式分享；目前倉庫沒有 ESC/POS／TSPL 印表機驅動，故這些格式不代表已實際傳送至印表機。
+
+工程師面板中的「單機接單服務」與「雙機 POS 拋單」可獨立搭配；兩者均關閉後，服務及 Tunnel 不啟動。`/api/orders` POST 對每個來源 IP 限制每分鐘 30 筆，以兼顧同一 Wi-Fi／電信 NAT 下的門市顧客；達上限時顧客頁會提示稍候再試。顧客等餐頁每 4 秒查詢一次，訂單完成或分頁進入背景時停止輪詢。
 
 POS 可在 `ready_orders/ready_{id}.json` 放置 JSON 狀態檔；內容提供 `id` 或 `orderId` 即可，例如 `{ "id": "abc123" }`。助手每兩秒掃描 `ready_*.json`，成功更新本機訂單為 `ready` 後刪除狀態檔。
 
@@ -76,6 +98,6 @@ Android 11 的 POS 資料夾與 USB 備份授權由系統文件選擇器提供�
 
 ## 驗證狀態
 
-已通過 `pnpm exec tsc --noEmit`、三份來源 HTML 與 APK 內嵌副本逐一比對及 JavaScript 語法檢查、Git whitespace 檢查和 `CI=1 pnpm exec expo prebuild --platform android --clean --no-install`。prebuild 產物確認 API 30、ARM64-only、legacy native library extraction 與 cloudflared strip exclusion。Cloudflare 最新官方資產的 SHA-256、AArch64 ELF 標頭及上游授權檔下載均已核對。
+已通過 `pnpm typecheck`、`pnpm prebuild:android`、顧客頁來源與 APK 內嵌副本比對、顧客頁 JavaScript `node --check` 及 `git diff --check`；`package.json` 與 `pnpm-lock.yaml` 未變更。prebuild 產物確認 API 30、ARM64-only、legacy native library extraction 與 cloudflared strip exclusion。Cloudflare 最新官方資產的 SHA-256、AArch64 ELF 標頭及上游授權檔下載均已核對。
 
-此 Sandbox 沒有 Android SDK，因此不在本機執行 Gradle APK 編譯；APK 建置與 cloudflared 封裝驗證由 GitHub Actions 處理。尚未實機驗證 Android 上的 Linux cloudflared，也需在目標 POS 測試 Android USB SAF 權限流程。
+此 Sandbox 沒有 Android SDK，因此不在本機執行 Gradle APK 編譯；`pnpm lint` 亦因未安裝專案所需 ESLint 而無法完成。APK 建置與 cloudflared 封裝驗證由 GitHub Actions 處理。尚未實機驗證 Android 上的 Linux cloudflared，也需在目標 POS 測試 Android USB SAF 權限流程。

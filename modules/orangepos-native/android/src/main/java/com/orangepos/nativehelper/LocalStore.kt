@@ -11,8 +11,9 @@ import java.security.SecureRandom
 
 /** All operational state is kept in app-private SharedPreferences; there is no remote database. */
 internal class LocalStore(context: Context) {
+  companion object { private val processLock = Any() }
   private val prefs = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
-  private val lock = Any()
+  private val lock = processLock
   private fun obj(key: String, fallback: JSONObject = JSONObject()): JSONObject = try { JSONObject(prefs.getString(key, fallback.toString()) ?: fallback.toString()) } catch (_: Exception) { JSONObject(fallback.toString()) }
   private fun arr(key: String): JSONArray = try { JSONArray(prefs.getString(key, "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
   private fun putObj(key: String, value: JSONObject) { prefs.edit().putString(key, value.toString()).apply() }
@@ -164,6 +165,101 @@ internal class LocalStore(context: Context) {
     allOrders.put(order); putArr("orders", allOrders)
     CreateResult(201, JSONObject().put("success", true).put("order", order))
   }
+
+  /** Imports only an operator-supplied order JSON; it never reads another app's screen or events. */
+  fun importDeliveryOrder(payload: JSONObject): JSONObject = synchronized(lock) {
+    val source = when (payload.optString("source").trim().lowercase()) {
+      "ubereats", "uber eats", "uber_eats" -> "UberEats"
+      "foodpanda", "food panda" -> "foodpanda"
+      else -> return@synchronized JSONObject().put("ok", false).put("error", "unsupported_source")
+    }
+    val config = engineerConfig()
+    val enabled = if (source == "UberEats") config.optBoolean("uberEatsEnabled", false) else config.optBoolean("foodpandaEnabled", false)
+    if (!enabled) return@synchronized JSONObject().put("ok", false).put("error", "source_disabled")
+    val platformOrderId = cleanText(payload.optString("platformOrderId", payload.optString("orderId")), 80)
+    if (platformOrderId.isBlank()) return@synchronized JSONObject().put("ok", false).put("error", "order_id_required")
+    val now = System.currentTimeMillis()
+    val lockKey = "$source:$platformOrderId"
+    val duplicateLocks = obj("external_order_locks")
+    duplicateLocks.keys().asSequence().toList().forEach { key ->
+      if (duplicateLocks.optLong(key, 0L) <= now - 24 * 60 * 60 * 1000L) duplicateLocks.remove(key)
+    }
+    if (duplicateLocks.optLong(lockKey, 0L) > now - 24 * 60 * 60 * 1000L) {
+      return@synchronized JSONObject().put("ok", false).put("error", "duplicate_order_24h")
+    }
+    val inputItems = payload.optJSONArray("items")
+      ?: return@synchronized JSONObject().put("ok", false).put("error", "items_required")
+    if (inputItems.length() !in 1..100) return@synchronized JSONObject().put("ok", false).put("error", "invalid_items")
+    val items = JSONArray()
+    var computedTotal = 0.0
+    var units = 0
+    for (index in 0 until inputItems.length()) {
+      val input = inputItems.optJSONObject(index)
+        ?: return@synchronized JSONObject().put("ok", false).put("error", "invalid_item")
+      val name = cleanText(input.optString("name", input.optString("productName")), 160)
+      val quantity = input.optInt("quantity", input.optInt("qty", 0))
+      val unitPrice = input.optDouble("unitPrice", input.optDouble("price", Double.NaN))
+      if (name.isBlank() || quantity !in 1..99 || !unitPrice.isFinite() || unitPrice < 0.0 || unitPrice > 100000.0) {
+        return@synchronized JSONObject().put("ok", false).put("error", "invalid_item_fields")
+      }
+      val customizations = JSONArray()
+      var customizationTotal = 0.0
+      val rawCustomizations = input.optJSONArray("customizations") ?: JSONArray()
+      if (rawCustomizations.length() > 50) return@synchronized JSONObject().put("ok", false).put("error", "too_many_customizations")
+      for (optionIndex in 0 until rawCustomizations.length()) {
+        val option = rawCustomizations.opt(optionIndex)
+        val normalized = when (option) {
+          is JSONObject -> {
+            val optionPrice = option.optDouble("price", 0.0)
+            if (!optionPrice.isFinite() || optionPrice !in -100000.0..100000.0) {
+              return@synchronized JSONObject().put("ok", false).put("error", "invalid_customization_price")
+            }
+            customizationTotal += optionPrice
+            JSONObject()
+              .put("group", cleanText(option.optString("group"), 80))
+              .put("name", cleanText(option.optString("name", option.optString("label")), 120))
+              .put("price", optionPrice)
+          }
+          is String -> JSONObject().put("group", "").put("name", cleanText(option, 120)).put("price", 0.0)
+          else -> return@synchronized JSONObject().put("ok", false).put("error", "invalid_customization")
+        }
+        customizations.put(normalized)
+      }
+      units += quantity
+      if (units > 1000) return@synchronized JSONObject().put("ok", false).put("error", "too_many_units")
+      computedTotal += (unitPrice + customizationTotal) * quantity
+      items.put(JSONObject()
+        .put("id", cleanText(input.optString("id", "${platformOrderId}_$index"), 100))
+        .put("productId", cleanText(input.optString("productId", input.optString("id", "")), 100))
+        .put("name", name).put("quantity", quantity).put("unitPrice", unitPrice)
+        .put("customizations", customizations))
+    }
+    val total = payload.optDouble("total", computedTotal)
+    if (!total.isFinite() || total <= 0.0 || total > 1_000_000.0) {
+      return@synchronized JSONObject().put("ok", false).put("error", "invalid_total")
+    }
+    if (kotlin.math.abs(total - computedTotal) > 0.01) {
+      return@synchronized JSONObject().put("ok", false).put("error", "total_mismatch")
+    }
+    val createdAt = java.time.Instant.now().toString()
+    val sourceLabel = if (source == "UberEats") "Uber Eats" else "foodpanda"
+    val order = JSONObject()
+      .put("id", "DLV${UUID.randomUUID().toString().replace("-", "").take(12)}")
+      .put("orderType", "REMOTE").put("source", source).put("sourceType", "MANUAL_IMPORT")
+      .put("sourceLabel", sourceLabel).put("platformOrderId", platformOrderId)
+      .put("status", "pending").put("phone", "").put("pickupTime", cleanText(payload.optString("pickupTime"), 80))
+      .put("items", items).put("total", total).put("units", units)
+      .put("createdAt", createdAt).put("updatedAt", createdAt).put("capturedAt", createdAt)
+    order.put("snapshot", JSONObject(order.toString()))
+    val allOrders = arr("orders").put(order)
+    duplicateLocks.put(lockKey, now)
+    val saved = prefs.edit().putString("orders", allOrders.toString()).putString("external_order_locks", duplicateLocks.toString()).commit()
+    if (!saved) return@synchronized JSONObject().put("ok", false).put("error", "local_save_failed")
+    JSONObject().put("ok", true).put("order", JSONObject(order.toString()))
+  }
+
+  private fun cleanText(value: String, maxLength: Int): String =
+    value.filterNot { it.isISOControl() }.trim().take(maxLength)
 
   fun updateStatus(id: String, status: String, blockPhone: Boolean = false): JSONObject? = synchronized(lock) {
     if (status !in setOf("preparing", "ready", "rejected")) return@synchronized null

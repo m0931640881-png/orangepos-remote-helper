@@ -32,6 +32,14 @@ class OrangePOSModule : Module() {
       jsonArrayToList(LocalStore(context).history())
     }
 
+    Function("importDeliveryOrder") { rawJson: String ->
+      if (rawJson.length > 256_000) return@Function mapOf("ok" to false, "error" to "payload_too_large")
+      val payload = try { JSONObject(rawJson) } catch (_: Exception) {
+        return@Function mapOf("ok" to false, "error" to "invalid_json")
+      }
+      jsonObjectToMap(LocalStore(context).importDeliveryOrder(payload))
+    }
+
     Function("acceptOrder") { id: String ->
       if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@Function false
       val store = LocalStore(context)
@@ -40,7 +48,7 @@ class OrangePOSModule : Module() {
       // The host-side JSON is created only after the employee explicitly accepts or re-sends.
       val hostOrder = JSONObject(order.toString())
       if (hostOrder.optString("status") == "pending") hostOrder.put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
-      if (!SafSync.writeIncomingOrder(context, hostOrder)) return@Function false
+      if (store.engineerConfig().optBoolean("dualDeviceEnabled", true) && !SafSync.writeIncomingOrder(context, hostOrder)) return@Function false
       if (order.optString("status") == "pending") store.updateStatus(id, "preparing") != null else true
     }
 
@@ -120,6 +128,13 @@ class OrangePOSModule : Module() {
           socket.connect(java.net.InetSocketAddress("127.0.0.1", 8080), 350)
           true
         }
+      } catch (_: Exception) { false }
+    }
+
+    Function("openBatteryOptimizationSettings") {
+      try {
+        context.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
       } catch (_: Exception) { false }
     }
   }
