@@ -34,6 +34,8 @@ internal object UsbBackupRestore {
     val store = LocalStore(context)
     val settings = store.settings()
     val engineer = store.engineerConfig()
+    val modes = store.modes()
+    val operationMode = if (modes.optBoolean("dual", false)) "dual" else "single"
     val token = engineer.optString("cloudflareTunnelToken", engineer.optString("cloudflareToken"))
     val backup = JSONObject()
       .put("backupType", "orangepos_helper_backup")
@@ -44,6 +46,13 @@ internal object UsbBackupRestore {
       .put("publicUrl", engineer.optString("publicUrl", ""))
       .put("redirectServerUrl", engineer.optString("redirectServerUrl", "https://orangepos.m0931640881.workers.dev"))
       .put("storeId", engineer.optString("storeId", "store01"))
+      .put("operationMode", operationMode)
+      .put("modes", JSONObject(modes.toString()))
+      // Keep the previous remote-helper flags readable by older backup consumers.
+      .put("singleDeviceEnabled", modes.optBoolean("single", false))
+      .put("dualDeviceEnabled", modes.optBoolean("dual", false))
+      .put("uberEatsEnabled", modes.optBoolean("uber", false))
+      .put("foodpandaEnabled", modes.optBoolean("foodpanda", false))
       .put("storeName", settings.optString("storeName", engineer.optString("storeName", "橘點門市")))
       .put("acceptingOrders", settings.optBoolean("acceptingOrders", true))
       .put("hqEnabled", settings.optBoolean("hqEnabled", true))
@@ -124,12 +133,26 @@ internal object UsbBackupRestore {
     val redirectServerUrl = backup.optString("redirectServerUrl", "https://orangepos.m0931640881.workers.dev").trim().take(2048)
       .ifBlank { "https://orangepos.m0931640881.workers.dev" }
     val storeId = backup.optString("storeId", "store01").trim().take(80).ifBlank { "store01" }
+    val legacyModeFallback = backup.optString("operationMode", "dual").takeIf { it in setOf("single", "dual") } ?: "dual"
+    val suppliedModes = backup.optJSONObject("modes")
+    val localModes = JSONObject()
+      .put("single", suppliedModes?.optBoolean("single", backup.optBoolean("singleDeviceEnabled", legacyModeFallback == "single"))
+        ?: backup.optBoolean("singleDeviceEnabled", legacyModeFallback == "single"))
+      .put("dual", suppliedModes?.optBoolean("dual", backup.optBoolean("dualDeviceEnabled", legacyModeFallback == "dual"))
+        ?: backup.optBoolean("dualDeviceEnabled", legacyModeFallback == "dual"))
+      .put("uber", suppliedModes?.optBoolean("uber", backup.optBoolean("uberEatsEnabled", false))
+        ?: backup.optBoolean("uberEatsEnabled", false))
+      .put("foodpanda", suppliedModes?.optBoolean("foodpanda", backup.optBoolean("foodpandaEnabled", false))
+        ?: backup.optBoolean("foodpandaEnabled", false))
+    val restoredOperationMode = if (localModes.optBoolean("dual", false)) "dual" else if (localModes.optBoolean("single", false)) "single" else legacyModeFallback
     val engineer = JSONObject()
       .put("cloudflareTunnelToken", token)
       .put("publicUrl", publicUrl)
       .put("redirectServerUrl", redirectServerUrl)
       .put("storeId", storeId)
       .put("storeName", storeName)
+      .put("operationMode", restoredOperationMode)
+      .put("modes", localModes)
 
     val store = LocalStore(context)
     store.saveSettings(settings)
@@ -137,6 +160,7 @@ internal object UsbBackupRestore {
     store.saveEngineerConfig(engineer)
     JSONObject().put("ok", true).put("storeName", storeName).put("cloudflareToken", token)
       .put("publicUrl", publicUrl).put("redirectServerUrl", redirectServerUrl).put("storeId", storeId)
+      .put("operationMode", restoredOperationMode).put("modes", JSONObject(localModes.toString()))
       .put("menuCategoryCount", restoredMenu.optJSONArray("categories")?.length() ?: 0)
       .put("hasSharedFolderAccess", SafSync.hasAccess(context)).put("backupFolderUri", uri.toString())
     } catch (e: Exception) {

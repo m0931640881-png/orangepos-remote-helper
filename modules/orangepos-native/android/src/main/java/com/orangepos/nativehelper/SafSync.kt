@@ -368,12 +368,20 @@ internal object SafSync {
     }
   }
 
+  private fun cleanForPos(value: String, maxLength: Int): String = value.filterNot { it.isISOControl() }.trim().take(maxLength)
+
   fun canonicalOrderPayload(context: Context, source: JSONObject): JSONObject? {
     return try {
       val id = source.optString("id", source.optString("orderId")).trim()
       if (!id.matches(Regex("[A-Za-z0-9._:-]{1,80}"))) return null
       val mode = source.optString("orderType").lowercase(java.util.Locale.ROOT)
       val serviceMode = source.optString("serviceMode").lowercase(java.util.Locale.ROOT)
+      val deliverySource = when (source.optString("source").trim().lowercase(java.util.Locale.ROOT)) {
+        "ubereats", "uber_eats", "uber" -> "UberEats"
+        "foodpanda", "food_panda" -> "foodpanda"
+        else -> ""
+      }
+      val isDeliveryOrder = serviceMode == "delivery" || deliverySource.isNotBlank()
       val orderType = when {
         mode in setOf("dine_in", "takeout") -> mode
         mode == "dine_in" || mode == "DINE_IN" -> "dine_in"
@@ -400,26 +408,68 @@ internal object SafSync {
         val subtotal = price * quantity
         if (!subtotal.isFinite()) return null
         val modifiers = JSONArray()
+        val customizations = JSONArray()
         val supplied = line.optJSONArray("modifiers") ?: line.optJSONArray("customizations") ?: line.optJSONArray("choices") ?: JSONArray()
-        for (mi in 0 until supplied.length()) {
+        for (mi in 0 until minOf(supplied.length(), 50)) {
           val value = supplied.opt(mi)
-          val text = if (value is JSONObject) {
-            val group = value.optString("group").trim()
-            val label = value.optString("name", value.optString("label")).trim()
-            if (group.isNotBlank() && label.isNotBlank()) "$group：$label" else label.ifBlank { group }
-          } else value?.toString()?.trim().orEmpty()
+          val option = value as? JSONObject
+          val group = cleanForPos(option?.optString("group").orEmpty(), 80)
+          val rawLabel = if (option != null) option.optString("name", option.optString("label")) else value?.toString().orEmpty()
+          val label = cleanForPos(rawLabel, 120)
+          val text = if (group.isNotBlank() && label.isNotBlank()) "$group：$label" else label.ifBlank { group }
           if (text.isNotBlank()) modifiers.put(text.take(200))
+          if (isDeliveryOrder && text.isNotBlank()) {
+            val optionPrice = option?.optDouble("price", 0.0)?.takeIf { it.isFinite() && it in 0.0..100000.0 } ?: 0.0
+            val customization = JSONObject().put("group", group).put("name", label).put("price", optionPrice)
+            if (option != null) {
+              val groupId = cleanForPos(option.optString("groupId"), 100)
+              val optionId = cleanForPos(option.optString("optionId"), 100)
+              if (groupId.isNotBlank()) customization.put("groupId", groupId)
+              if (optionId.isNotBlank()) customization.put("optionId", optionId)
+              customization.put("quantity", option.optInt("quantity", 1).coerceIn(1, 99))
+            }
+            customizations.put(customization)
+          }
         }
-        items.put(JSONObject().put("itemId", itemId).put("name", name).put("quantity", quantity)
-          .put("unitPrice", price).put("subtotal", subtotal).put("modifiers", modifiers))
+        val canonicalItem = JSONObject().put("itemId", itemId).put("name", name).put("quantity", quantity)
+          .put("unitPrice", price).put("subtotal", subtotal).put("modifiers", modifiers)
+        if (isDeliveryOrder) {
+          canonicalItem.put("id", itemId).put("productId", itemId).put("qty", quantity).put("price", price)
+            .put("customizations", customizations).put("choices", JSONArray(customizations.toString()))
+        }
+        items.put(canonicalItem)
         computedTotal += subtotal
       }
       val total = source.optDouble("totalAmount", source.optDouble("total", source.optDouble("amount", computedTotal)))
       if (!total.isFinite() || total < 0) return null
       val table = source.optString("tableNumber").trim().take(40)
       val note = source.optString("note", source.optString("remarks", "")).replace(Regex("[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"), " ").trim().take(2000)
-      JSONObject().put("id", id).put("orderType", orderType).put("tableNumber", table).put("createdAt", createdAt)
+      val canonical = JSONObject().put("id", id).put("orderType", orderType).put("tableNumber", table).put("createdAt", createdAt)
         .put("totalAmount", total).put("note", note).put("items", items)
+      if (isDeliveryOrder) {
+        if (deliverySource.isNotBlank()) canonical.put("source", deliverySource)
+        val sourceType = cleanForPos(source.optString("sourceType"), 40)
+        val sourceLabel = cleanForPos(source.optString("sourceLabel"), 80)
+        val platformOrderId = cleanForPos(source.optString("platformOrderId"), 80)
+        val phone = cleanForPos(source.optString("phone", source.optString("phoneNumber")), 40)
+        val deviceId = cleanForPos(source.optString("deviceId"), 120)
+        val pickupTime = cleanForPos(source.optString("pickupTime"), 80)
+        if (sourceType.isNotBlank()) canonical.put("sourceType", sourceType)
+        if (sourceLabel.isNotBlank()) canonical.put("sourceLabel", sourceLabel)
+        if (platformOrderId.isNotBlank()) canonical.put("platformOrderId", platformOrderId)
+        if (phone.isNotBlank()) canonical.put("phone", phone).put("phoneNumber", phone)
+        if (deviceId.isNotBlank()) canonical.put("deviceId", deviceId)
+        if (pickupTime.isNotBlank()) canonical.put("pickupTime", pickupTime)
+        val sourceTotal = source.optDouble("total", total).takeIf { it.isFinite() && it >= 0 } ?: total
+        val amount = source.optDouble("amount", sourceTotal).takeIf { it.isFinite() && it >= 0 } ?: sourceTotal
+        val units = source.optInt("units", (0 until items.length()).sumOf { items.optJSONObject(it)?.optInt("quantity", 0) ?: 0 }).coerceIn(0, 1000)
+        canonical.put("total", sourceTotal).put("amount", amount).put("units", units)
+        val status = cleanForPos(source.optString("status"), 24)
+        if (status in setOf("pending", "preparing", "ready", "rejected", "cancelled", "canceled")) canonical.put("status", status)
+        val updatedAt = cleanForPos(source.optString("updatedAt"), 40)
+        if (updatedAt.isNotBlank()) canonical.put("updatedAt", updatedAt)
+      }
+      canonical
     } catch (error: Exception) {
       Log.w(TAG, "Could not canonicalize incoming order", error)
       null

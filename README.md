@@ -20,7 +20,7 @@ Expo 本機模組位於 `modules/orangepos-native`；Android 設定外掛位於 
 
 店員看板及工程師首次開通／隱藏面板在單頁 `app/index.tsx`，以 React state 切換。顧客點餐頁、總部菜單管理頁及多分店監控頁分別位於 `web/customer.html`、`web/hq-orangepos.html`、`web/hq-monitor.html`。Android 本機 API、前景服務、開機接收器及共享資料夾存取由 Expo 原生模組提供。
 
-`/api/ping` 提供門市狀態，`/api/menu` 提供菜單，`/api/orders` 接收訂單，`/api/order-status` 回報製作狀態。總部頁使用 `/api/hq/*` 管理設定及菜單。API 使用本機 JSON／Android 儲存空間，不連接遠端資料庫。
+`/api/ping` 提供門市狀態，`/api/menu` 提供菜單，`/api/orders` 接收訂單，`/api/order-status` 回報製作狀態。總部頁使用 `/api/hq/*` 管理設定及菜單。API 使用本機 JSON／Android 儲存空間，不連接遠端資料庫。本機 `/api/orders` POST 依來源 IP 每分鐘最多接受 3 筆，超限回傳 `ip_rate_limit_exceeded`。
 
 ## APK 工作流程
 
@@ -64,9 +64,9 @@ Cloudflare [下載文件](https://developers.cloudflare.com/cloudflare-one/netwo
 }
 ```
 
-雙機模式收到訂單後會直接寫入 `incoming_orders/order_{id}.json`，單機模式則保存在本機。訂單物件含 `id`／`orderId`、`orderType`（`REMOTE`、`DINE_IN` 或 `TAKEOUT`）、`source`、`sourceType`、`sourceLabel`、`status`、`phone`／`phoneNumber`、`deviceId`、`pickupTime`、`tableNumber`、`carrierId`、`items`、`total`／`amount`、`units`、`createdAt` 及 `updatedAt`。每個明細含 `id`、`productId`、`name`、`quantity`／`qty`、`unitPrice`／`price` 及 `customizations`／`choices`；客製項目含 `group`／`groupId`、`name`／`optionId`、`price` 與 `quantity`。雙機寫入時狀態為 `preparing`。此為資料交付，不代表印表機已實際出紙。
+雙機模式收到訂單後會依設定寫入 POS 共享資料夾的 `incoming_orders/order_{id}_{timestamp}.json`，單機模式則保存在本機。訂單物件含 `id`／`orderId`、`orderType`（`REMOTE`、`DINE_IN` 或 `TAKEOUT`）、`source`、`sourceType`、`sourceLabel`、`status`、`phone`／`phoneNumber`、`deviceId`、`pickupTime`、`tableNumber`、`carrierId`、`items`、`total`／`amount`、`units`、`createdAt` 及 `updatedAt`。每個明細含 `id`、`productId`、`name`、`quantity`／`qty`、`unitPrice`／`price` 及 `customizations`／`choices`；客製項目含 `group`／`groupId`、`name`／`optionId`、`price` 與 `quantity`。自動接單啟用時狀態為 `preparing`，否則為待確認；此為資料交付，不代表印表機已實際出紙。
 
-POS 可在 `ready_orders/ready_{id}.json` 放置 JSON 狀態檔；內容提供 `id` 或 `orderId` 即可，例如 `{ "id": "abc123" }`。助手每兩秒掃描 `ready_*.json`，成功更新本機訂單為 `ready` 後刪除狀態檔。
+POS 可在 `ready_orders/ready_{id}.json` 放置 JSON 狀態檔；內容提供 `id` 或 `orderId` 即可，例如 `{ "id": "abc123" }`。助手每兩秒掃描 `ready_*.json`，成功更新本機訂單為 `ready` 後刪除狀態檔。顧客等餐頁每 4 秒查詢訂單狀態，訂單完成、取消或頁面進入背景時停止輪詢；頁面回到前景後才重新啟動。
 
 ## 裝置與安全設定
 

@@ -51,16 +51,19 @@ class OrangePOSServerService : Service() {
       private set
 
     fun start(context: Context) {
+      if (!LocalStore(context.applicationContext).shouldRunBackgroundService()) return
       val intent = Intent(context, OrangePOSServerService::class.java).setAction(ACTION_START)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
     }
 
     fun requestTunnelStatusReport(context: Context) {
+      if (!LocalStore(context.applicationContext).shouldRunBackgroundService()) return
       val intent = Intent(context, OrangePOSServerService::class.java).setAction(ACTION_REPORT_TUNNEL)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
     }
 
     fun requestTunnelReconnect(context: Context) {
+      if (!LocalStore(context.applicationContext).shouldRunBackgroundService()) return
       val intent = Intent(context, OrangePOSServerService::class.java).setAction(ACTION_RECONNECT_TUNNEL)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
     }
@@ -149,7 +152,11 @@ class OrangePOSServerService : Service() {
       }.onFailure { Log.w("OrangePOSSvc", "Could not play alarm tone", it) }
     }
 
-    fun stop(context: Context) { context.stopService(Intent(context, OrangePOSServerService::class.java)) }
+    fun stop(context: Context) {
+      if (!LocalStore(context.applicationContext).shouldRunBackgroundService()) {
+        context.stopService(Intent(context, OrangePOSServerService::class.java))
+      }
+    }
 
     fun reconcileNetworkService(context: Context) {
       val app = context.applicationContext
@@ -210,8 +217,12 @@ class OrangePOSServerService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
     val localStore = LocalStore(applicationContext)
+    if (intent?.action == ACTION_STOP) {
+      if (!localStore.shouldRunBackgroundService()) { stopSelf(); return START_NOT_STICKY }
+      return START_STICKY
+    }
+    if (!localStore.shouldRunBackgroundService()) { stopSelf(); return START_NOT_STICKY }
     if (localStore.shouldRunNetworkServer() && server == null) ensureHttpServer()
     else if (!localStore.shouldRunNetworkServer()) {
       scheduler.execute {

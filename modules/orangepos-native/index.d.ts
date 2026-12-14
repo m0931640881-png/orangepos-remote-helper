@@ -5,6 +5,7 @@ export function startServer(): Promise<boolean>;
 export function stopServer(): Promise<boolean>;
 export function getPendingOrders(): Promise<RemoteOrder[]>;
 export function getOrderHistory(): Promise<RemoteOrder[]>;
+export function importDeliveryOrder(rawJson: string): Promise<{ ok: boolean; order?: RemoteOrder; error?: string }>;
 export function acceptOrder(id: string): Promise<boolean>;
 export function rejectOrder(id: string, blockPhone?: boolean): Promise<boolean>;
 export function setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">): Promise<{ ok: boolean; order?: RemoteOrder; error?: string }>;
@@ -13,3 +14,4 @@ export function testSharedFolder(): Promise<{ ok: boolean; error?: string; uri?:
 export function saveEngineerConfig(config: EngineerConfig): Promise<{ saved: boolean; hasTunnelToken: boolean }>;
 export function getEngineerConfig(): Promise<EngineerConfig>;
 export function getServerStatus(): Promise<boolean>;
+export function openBatteryOptimizationSettings(): Promise<boolean>;

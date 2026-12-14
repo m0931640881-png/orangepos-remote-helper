@@ -29,7 +29,22 @@ const config: ExpoConfig = {
   plugins: [
     "expo-router",
     "expo-status-bar",
-    ["expo-build-properties", { android: { minSdkVersion: 30, buildArchs: ["arm64-v8a"] } }],
+    ["expo-build-properties", {
+      android: {
+        minSdkVersion: 30,
+        buildArchs: ["arm64-v8a"],
+        enableMinifyInReleaseBuilds: false,
+        enableShrinkResourcesInReleaseBuilds: false,
+        extraProguardRules: [
+          "-keep class com.facebook.react.bridge.** { *; }",
+          "-keep class com.facebook.react.turbomodule.** { *; }",
+          "-keep class expo.modules.** { *; }",
+          "-keep class com.orangepos.nativehelper.** { *; }",
+          "-keep class com.orangepos.printer.** { *; }",
+          "-keep class **.DeliveryOrderAccessibilityService { *; }",
+        ].join("\n"),
+      },
+    }],
     "./plugins/with-orangepos-native",
     "./plugins/withOrangePosPrinter.js",
   ],

@@ -81,6 +81,16 @@ class OrangePOSModule : Module() {
       true
     }
 
+    Function("importDeliveryOrder") { rawJson: String ->
+      if (rawJson.toByteArray(Charsets.UTF_8).size > 256 * 1024) {
+        return@Function mapOf("ok" to false, "error" to "payload_too_large")
+      }
+      val payload = try { JSONObject(rawJson) } catch (_: Exception) {
+        return@Function mapOf("ok" to false, "error" to "invalid_json")
+      }
+      jsonObjectToMap(LocalStore(context).importDeliveryOrder(payload))
+    }
+
     Function("acceptOrder") { id: String ->
       if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@Function false
       val store = LocalStore(context)
