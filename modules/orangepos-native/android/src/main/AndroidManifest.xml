@@ -6,6 +6,7 @@
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
   <application android:usesCleartextTraffic="true">
     <service
       android:name=".OrangePOSServerService"
@@ -16,12 +17,40 @@
         android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="Local POS order server and SAF order/menu synchronization" />
     </service>
-    <receiver android:name=".OrangePOSBootReceiver" android:enabled="true" android:exported="true">
+    <service
+      android:name=".NotificationReprintTaskService"
+      android:exported="false" />
+    <receiver
+      android:name=".NotificationReprintReceiver"
+      android:enabled="true"
+      android:exported="false" />
+    <service
+      android:name=".DeliveryOrderAccessibilityService"
+      android:label="OrangePOS 外送訂單擷取"
+      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.accessibilityservice.AccessibilityService" />
+      </intent-filter>
+      <meta-data android:name="android.accessibilityservice" android:resource="@xml/delivery_accessibility_service" />
+    </service>
+    <receiver
+      android:name=".OrangePOSBootReceiver"
+      android:enabled="true"
+      android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED" />
         <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
       </intent-filter>
     </receiver>
+    <activity
+      android:name=".QuickActionProxyActivity"
+      android:taskAffinity="com.orangepos.quickaction.isolated"
+      android:launchMode="singleInstance"
+      android:excludeFromRecents="true"
+      android:exported="false"
+      android:noHistory="true"
+      android:theme="@android:style/Theme.NoDisplay" />
     <activity
       android:name=".SharedFolderPickerActivity"
       android:exported="false"

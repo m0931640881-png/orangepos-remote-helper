@@ -41,7 +41,8 @@ jobs:
       - name: Generate Android project
         run: CI=1 pnpm exec expo prebuild --platform android --clean
 
-      - name: Download and verify official Cloudflare cloudflared ARM64 binary
+      - name: Fetch official cloudflared release source
+        id: cloudflared-source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -53,23 +54,44 @@ jobs:
             https://api.github.com/repos/cloudflare/cloudflared/releases/latest \
             --output "$RUNNER_TEMP/cloudflared-release.json"
           tag="$(jq -er '.tag_name' "$RUNNER_TEMP/cloudflared-release.json")"
-          expected_sha="$(jq -er '.body | capture("cloudflared-linux-arm64: (?<sha>[0-9a-fA-F]{64})").sha' "$RUNNER_TEMP/cloudflared-release.json")"
-          asset_url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/cloudflared-linux-arm64"
-          curl --fail --silent --show-error --location --retry 3 "$asset_url" --output "$RUNNER_TEMP/cloudflared-linux-arm64"
-          printf '%s  %s\n' "$expected_sha" "$RUNNER_TEMP/cloudflared-linux-arm64" | sha256sum --check --status
-          readelf -h "$RUNNER_TEMP/cloudflared-linux-arm64" | grep -Eq 'Machine:.*AArch64'
-          install -D -m 0755 "$RUNNER_TEMP/cloudflared-linux-arm64" android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          git clone --depth 1 --branch "$tag" https://github.com/cloudflare/cloudflared.git "$RUNNER_TEMP/cloudflared-src"
+          go_version="$(awk '$1 == "go" { print $2; exit }' "$RUNNER_TEMP/cloudflared-src/go.mod")"
+          test -n "$go_version"
+          echo "CLOUDFLARED_TAG=$tag" >> "$GITHUB_ENV"
+          echo "go_version=$go_version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go for Android cloudflared build
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.cloudflared-source.outputs.go_version }}
+
+      - name: Build Android-native cloudflared with Android system DNS
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$sdkmanager" --licenses >/dev/null
+          set -o pipefail
+          "$sdkmanager" --install "ndk;27.1.12297006"
+          export GOOS=android GOARCH=arm64 CGO_ENABLED=1
+          export CC="$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          (cd "$RUNNER_TEMP/cloudflared-src" && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/cloudflared-android-arm64" ./cmd/cloudflared)
+          readelf -l "$RUNNER_TEMP/cloudflared-android-arm64" | grep -Fq '/system/bin/linker64'
+          readelf -d "$RUNNER_TEMP/cloudflared-android-arm64" | grep -Fq 'libc.so'
+          install -D -m 0755 "$RUNNER_TEMP/cloudflared-android-arm64" android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           mkdir -p android/app/src/main/assets
           curl --fail --silent --show-error --location \
-            "https://raw.githubusercontent.com/cloudflare/cloudflared/${tag}/LICENSE" \
+            "https://raw.githubusercontent.com/cloudflare/cloudflared/${CLOUDFLARED_TAG}/LICENSE" \
             --output android/app/src/main/assets/cloudflared-LICENSE.txt
+          cloudflared_sha="$(sha256sum android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so | awk '{print $1}')"
           {
-            echo "Cloudflare cloudflared release: ${tag}"
-            echo "Official asset: ${asset_url}"
-            echo "SHA-256: ${expected_sha}"
+            echo "Cloudflare cloudflared source release: ${CLOUDFLARED_TAG}"
+            echo "Build target: Android ARM64, cgo, NDK API 30"
+            echo "Resolver: Android libc / system DNS"
+            echo "SHA-256: ${cloudflared_sha}"
             file android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "CLOUDFLARED_SHA256=${expected_sha}" >> "$GITHUB_ENV"
+          echo "CLOUDFLARED_SHA256=${cloudflared_sha}" >> "$GITHUB_ENV"
 
       - name: Build ARM64 release APK
         working-directory: android

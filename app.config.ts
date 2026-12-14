@@ -3,11 +3,12 @@ import type { ExpoConfig } from "expo/config";
 const config: ExpoConfig = {
   name: "橘點遠端接單助手",
   slug: "orangepos",
-  version: "1.0.0",
+  version: "8.9.4",
   scheme: "orangepos",
   orientation: "portrait",
   android: {
     package: "com.orangepos.remotehelper",
+    versionCode: 26,
     blockedPermissions: ["android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"],
     permissions: [
       "INTERNET",
@@ -30,6 +31,7 @@ const config: ExpoConfig = {
     "expo-status-bar",
     ["expo-build-properties", { android: { minSdkVersion: 30, buildArchs: ["arm64-v8a"] } }],
     "./plugins/with-orangepos-native",
+    "./plugins/withOrangePosPrinter.js",
   ],
   experiments: { typedRoutes: true },
 };

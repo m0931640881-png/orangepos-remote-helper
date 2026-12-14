@@ -4,6 +4,7 @@ const PLUGIN_NAME = 'with-orangepos-native';
 const PERMISSIONS = [
   'android.permission.INTERNET',
   'android.permission.ACCESS_NETWORK_STATE',
+  'android.permission.ACCESS_WIFI_STATE',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',
   'android.permission.RECEIVE_BOOT_COMPLETED',
@@ -15,6 +16,7 @@ function withOrangePOSNative(config) {
   config = withAndroidManifest(config, (mod) => {
     const manifest = mod.modResults.manifest;
     manifest['uses-permission'] = manifest['uses-permission'] || [];
+    manifest['uses-permission'] = manifest['uses-permission'].filter((item) => item.$?.['android:name'] !== 'android.permission.SYSTEM_ALERT_WINDOW');
     const existing = new Set((manifest['uses-permission'] || []).map((item) => item.$?.['android:name']));
     for (const permission of PERMISSIONS) {
       if (!existing.has(permission)) manifest['uses-permission'].push({ $: { 'android:name': permission } });

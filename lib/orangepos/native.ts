@@ -1,7 +1,7 @@
 import { Platform } from "react-native";
 import { requireNativeModule } from "expo-modules-core";
 
-export type OrderStatus = "pending" | "preparing" | "ready" | "rejected";
+export type OrderStatus = "pending" | "preparing" | "ready" | "rejected" | "cancelled" | "canceled";
 export type OrderLine = {
   id?: string;
   itemId?: string;
@@ -9,8 +9,12 @@ export type OrderLine = {
   name: string;
   quantity: number;
   unitPrice: number;
+  printLabel?: boolean;
+  isOrderExtra?: boolean;
+  orderExtraId?: string;
   options?: string[];
-  customizations?: { group: string; name: string; price: number }[];
+  customizations?: { group: string; groupId?: string; name: string; optionId?: string; price: number; quantity?: number }[];
+  modifiers?: { name: string; left?: number; top?: number }[];
 };
 export type RemoteOrder = {
   id: string;
@@ -22,10 +26,122 @@ export type RemoteOrder = {
   items: OrderLine[];
   createdAt?: number | string;
   updatedAt?: string;
+  source?: string;
+  sourceLabel?: string;
+  serviceMode?: "remote" | "instore_dinein" | "instore_takeout" | "delivery";
+  platformOrderId?: string;
+  customerName?: string;
+  cutleryRequired?: boolean;
+  historicalReprint?: boolean;
+  tableNumber?: string;
+  carrierId?: string;
+  note?: string;
+  ticketNumber?: string;
+  isAdditionalOrder?: boolean;
+  reprintFlag?: boolean;
+  reprintTarget?: "local" | "host";
+  reprintPrintSubmitted?: boolean;
+  printSubmitted?: boolean;
+  isTestOrder?: boolean;
+  totalEstimated?: boolean;
+  amountAvailable?: boolean;
+  capturedText?: string;
+  rawAccessibilityNodes?: { text: string; left: number; top: number }[];
 };
-export type EngineerConfig = { cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string };
+export type OperationMode = "dual" | "single";
+export type ModuleModes = { single: boolean; dual: boolean; uber: boolean; foodpanda: boolean };
+export type PrinterPurpose = "receipt" | "label" | "both";
+export type PrinterProfile = {
+  id: "bluetooth" | "network" | "usb";
+  connection: "network" | "bluetooth-spp" | "usb";
+  purpose: PrinterPurpose;
+  enabled: boolean;
+  host: string;
+  port: number;
+  bluetoothAddress: string;
+  usbDeviceId: string;
+  printerName?: string;
+  paperWidth: 58 | 80;
+  autoCut: boolean;
+  copies: number;
+  receiptHeader: string;
+  receiptFooter: string;
+  labelWidthMm: 40 | 50;
+  labelHeightMm: 30;
+};
+export type PrinterSettings = {
+  connection: "network" | "bluetooth-spp" | "usb";
+  host: string;
+  port: number;
+  bluetoothAddress: string;
+  usbDeviceId: string;
+  paperWidth: 58 | 80;
+  autoCut: boolean;
+  copies: number;
+  receiptHeader: string;
+  receiptFooter: string;
+  printerName?: string;
+  labelPrinter?: LabelPrinterSettings;
+  profiles?: PrinterProfile[];
+};
+export type LabelPrinterSettings = {
+  connection: "network" | "bluetooth-spp" | "usb";
+  host: string;
+  port: number;
+  bluetoothAddress: string;
+  usbDeviceId: string;
+  widthMm: 40 | 50;
+  heightMm: 30;
+  enabled: boolean;
+  printerName?: string;
+};
+export type EngineerConfig = {
+  cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
+  redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
+  autoAcceptOrders?: boolean;
+  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
+  tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
+  uberCommissionRate?: number; foodpandaCommissionRate?: number;
+  invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;
+  ecpayMerchantId?: string; ecpayHashKey?: string; ecpayHashIV?: string; amegoSellerTaxId?: string; amegoAppKey?: string;
+  mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
+  bossEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
+  businessLicenseCode?: string;
+  operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; activated?: boolean;
+  printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
+  lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosStatus?: { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
+};
+export type LicenseStatus = { machineCode: string; trialStartedAt: string; trialEndsAt: string; trialDaysRemaining: number; licensed: boolean; valid: boolean };
+export type DeliveryReportRow = {
+  snapshotId: string; orderId: string; platformOrderId: string; platform: "uber" | "foodpanda";
+  capturedAt: string; date: string; status: string; voided: boolean; originalAmount: number;
+  grossImpact: number; commissionRate: number; commissionAmount: number; netAmount: number; items: OrderLine[];
+};
+export type DeliveryReport = {
+  ok: boolean; error?: string; platform: "all" | "uber" | "foodpanda"; fromDate: string; toDate: string;
+  rates?: { uber: number; foodpanda: number };
+  totals?: { grossAmount: number; commissionAmount: number; netAmount: number; orderCount: number; voidedCount: number };
+  orders?: DeliveryReportRow[];
+  daily?: { date: string; grossAmount: number; commissionAmount: number; netAmount: number; orderCount: number; voidedCount: number }[];
+  csv?: string;
+};
+export type DeliveryReportExport = { ok: boolean; error?: string; fileName?: string; uri?: string; rowCount?: number };
+export type DeliveryOrderSnapshot = {
+  snapshotId: string; orderId: string; platform: "uber" | "foodpanda"; platformOrderId: string;
+  customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean;
+  capturedAt: string; capturedAtEpochMs: number; total: number; note?: string; items: OrderLine[];
+  amountAvailable?: boolean; totalEstimated?: boolean;
+  rawAccessibilityNodes?: { text: string; left: number; top: number }[]; capturedText?: string;
+  printSubmitted?: boolean; printSubmittedAt?: string; reprintClaimId?: string; reprintFlag?: boolean; isTestOrder?: boolean;
+};
+export type LocalOperations = {
+  temporaryClosed: boolean;
+  weeklyOpenDays: string[];
+  businessHours: { open: string; close: string };
+  todaySalesAmount: number;
+};
 export type FolderPickerResult = { launched: boolean; suggestedFolder?: string; error?: string };
-export type BackupResult = { ok: boolean; error?: string; detail?: string; fileName?: string; uri?: string; backupFolderUri?: string; storeName?: string; cloudflareToken?: string; publicUrl?: string; menuCategoryCount?: number; hasSharedFolderAccess?: boolean };
+export type BackupResult = { ok: boolean; error?: string; detail?: string; fileName?: string; uri?: string; backupFolderUri?: string; storeName?: string; cloudflareToken?: string; publicUrl?: string; redirectServerUrl?: string; storeId?: string; menuCategoryCount?: number; hasSharedFolderAccess?: boolean };
 export type FolderTestResult = {
   ok: boolean;
   error?: string;
@@ -34,14 +150,23 @@ export type FolderTestResult = {
   canRead?: boolean;
   canWrite?: boolean;
   menuFileFound?: boolean;
+  menuSourceFile?: string;
   menuReadable?: boolean;
+  menuBytes?: number;
+  menuCategoryCount?: number;
+  menuProductCount?: number;
+  menuGroupCount?: number;
 };
 
 type NativeOrangePOS = {
   startServer(): boolean;
   stopServer(): boolean;
+  reconnectTunnel(): boolean;
   getPendingOrders(): RemoteOrder[];
   getOrderHistory(): RemoteOrder[];
+  recordPrintedTestOrder(order: RemoteOrder): boolean;
+  recordPrintedDeliveryOrder(order: RemoteOrder): RemoteOrder | null;
+  markReprintPrintSubmitted(id: string): boolean;
   acceptOrder(id: string): boolean;
   rejectOrder(id: string, blockPhone: boolean): boolean;
   setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">): { ok: boolean; order?: RemoteOrder; error?: string };
@@ -50,9 +175,30 @@ type NativeOrangePOS = {
   exportBackupToUsb(): BackupResult;
   restoreBackupFromUsb(): BackupResult;
   testSharedFolder(): FolderTestResult;
+  scanLanPosHost(): { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
+  getLanPosStatus(): { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
   saveEngineerConfig(config: EngineerConfig): { saved: boolean; hasTunnelToken: boolean };
+  previewOrderSound(sound: string): boolean;
+  previewDeliveryTestAlert(): boolean;
   getEngineerConfig(): EngineerConfig;
   getServerStatus(): boolean;
+  getLanBaseUrl(): string;
+  getLocalOperations(): LocalOperations;
+  saveLocalOperations(config: { temporaryClosed?: boolean; weeklyOpenDays?: string[]; businessHours?: { open: string; close: string } }): LocalOperations;
+  getDeliveryReport(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search: string): DeliveryReport;
+  getDeliverySnapshot(orderId: string): DeliveryOrderSnapshot | null;
+  markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
+  claimLatestPrintedDeliverySnapshot(): DeliveryOrderSnapshot | null;
+  releaseLatestPrintedDeliverySnapshotClaim(claimId: string): boolean;
+  saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number): { ok: boolean; error?: string; uberCommissionRate?: number; foodpandaCommissionRate?: number };
+  exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search: string): DeliveryReportExport;
+  getLicenseStatus(): LicenseStatus;
+  getInvoiceQuotaWarnings(): { remaining: number; lowStock: boolean; periodChangeReminder: boolean; amegoUrl: string; ecpayUrl: string };
+  openAccessibilitySettings(): boolean;
+  openAppDetailsSettings(): boolean;
+  isDeliveryAccessibilityEnabled(): boolean;
+  openBatteryOptimizationSettings(): boolean;
+  isIgnoringBatteryOptimizations(): boolean;
 };
 
 let moduleInstance: NativeOrangePOS | null = null;
@@ -69,10 +215,15 @@ function getNative(): NativeOrangePOS | null {
 }
 
 export const OrangePOSNative = {
+  async isAvailable(): Promise<boolean> { return getNative() !== null; },
   async startServer(): Promise<boolean> { return getNative()?.startServer() ?? false; },
   async stopServer(): Promise<boolean> { return getNative()?.stopServer() ?? false; },
+  async reconnectTunnel(): Promise<boolean> { return getNative()?.reconnectTunnel() ?? false; },
   async getOrders(): Promise<RemoteOrder[]> { return getNative()?.getOrderHistory() ?? []; },
   async getPendingOrders(): Promise<RemoteOrder[]> { return getNative()?.getPendingOrders() ?? []; },
+  async recordPrintedTestOrder(order: RemoteOrder): Promise<boolean> { return getNative()?.recordPrintedTestOrder(order) ?? false; },
+  async recordPrintedDeliveryOrder(order: RemoteOrder): Promise<RemoteOrder | null> { return getNative()?.recordPrintedDeliveryOrder(order) ?? null; },
+  async markReprintPrintSubmitted(id: string): Promise<boolean> { return getNative()?.markReprintPrintSubmitted(id) ?? false; },
   async acceptOrder(id: string): Promise<boolean> { return getNative()?.acceptOrder(id) ?? false; },
   async rejectOrder(id: string, blockPhone = false): Promise<boolean> { return getNative()?.rejectOrder(id, blockPhone) ?? false; },
   async setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">) { return getNative()?.setOrderStatus(id, status) ?? { ok: false, error: "native_module_unavailable" }; },
@@ -81,7 +232,28 @@ export const OrangePOSNative = {
   async exportBackupToUsb(): Promise<BackupResult> { return getNative()?.exportBackupToUsb() ?? { ok: false, error: "native_module_unavailable" }; },
   async restoreBackupFromUsb(): Promise<BackupResult> { return getNative()?.restoreBackupFromUsb() ?? { ok: false, error: "native_module_unavailable" }; },
   async testSharedFolder(): Promise<FolderTestResult> { return getNative()?.testSharedFolder() ?? { ok: false, error: "Android 原生模組尚未安裝，請先建置 APK。" }; },
+  async scanLanPosHost() { return getNative()?.scanLanPosHost() ?? { enabled: false, hostIp: "", status: "native_module_unavailable", scanning: false }; },
+  async getLanPosStatus() { return getNative()?.getLanPosStatus() ?? { enabled: false, hostIp: "", status: "native_module_unavailable", scanning: false }; },
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },
-  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "" }; },
+  async previewOrderSound(sound: string): Promise<boolean> { return getNative()?.previewOrderSound(sound) ?? false; },
+  async previewDeliveryTestAlert(): Promise<boolean> { return getNative()?.previewDeliveryTestAlert() ?? false; },
+  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.m0931640881.workers.dev", storeId: "store01" }; },
   async getServerStatus(): Promise<boolean> { return getNative()?.getServerStatus() ?? false; },
+  async getLanBaseUrl(): Promise<string> { return getNative()?.getLanBaseUrl() ?? ""; },
+  async getLocalOperations(): Promise<LocalOperations> { return getNative()?.getLocalOperations() ?? { temporaryClosed: false, weeklyOpenDays: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], businessHours: { open: "09:00", close: "21:00" }, todaySalesAmount: 0 }; },
+  async saveLocalOperations(config: { temporaryClosed?: boolean; weeklyOpenDays?: string[]; businessHours?: { open: string; close: string } }): Promise<LocalOperations> { return getNative()?.saveLocalOperations(config) ?? { temporaryClosed: config.temporaryClosed ?? false, weeklyOpenDays: config.weeklyOpenDays ?? ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], businessHours: config.businessHours ?? { open: "09:00", close: "21:00" }, todaySalesAmount: 0 }; },
+  async getDeliveryReport(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search = ""): Promise<DeliveryReport> { return getNative()?.getDeliveryReport(platform, fromDate, toDate, search) ?? { ok: false, error: "native_module_unavailable", platform, fromDate, toDate }; },
+  async getDeliverySnapshot(orderId: string): Promise<DeliveryOrderSnapshot | null> { return getNative()?.getDeliverySnapshot(orderId) ?? null; },
+  async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
+  async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },
+  async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
+  async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },
+  async exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search = ""): Promise<DeliveryReportExport> { return getNative()?.exportDeliveryReportCsv(platform, fromDate, toDate, search) ?? { ok: false, error: "native_module_unavailable" }; },
+  async getLicenseStatus(): Promise<LicenseStatus> { return getNative()?.getLicenseStatus() ?? { machineCode: "", trialStartedAt: "", trialEndsAt: "", trialDaysRemaining: 0, licensed: false, valid: false }; },
+  async getInvoiceQuotaWarnings() { return getNative()?.getInvoiceQuotaWarnings() ?? { remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/" }; },
+  async openAccessibilitySettings(): Promise<boolean> { return getNative()?.openAccessibilitySettings() ?? false; },
+  async openAppDetailsSettings(): Promise<boolean> { return getNative()?.openAppDetailsSettings() ?? false; },
+  async isDeliveryAccessibilityEnabled(): Promise<boolean> { return getNative()?.isDeliveryAccessibilityEnabled() ?? false; },
+  async openBatteryOptimizationSettings(): Promise<boolean> { return getNative()?.openBatteryOptimizationSettings() ?? false; },
+  async isIgnoringBatteryOptimizations(): Promise<boolean> { return getNative()?.isIgnoringBatteryOptimizations() ?? false; },
 };

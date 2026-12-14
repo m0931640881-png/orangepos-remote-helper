@@ -7,15 +7,15 @@
   <title>OrangePOS｜總部管理</title>
   <style>
     :root{color-scheme:light;--orange:#ef6a24;--orange-dark:#c94c12;--ink:#22252b;--muted:#6c727e;--line:#e6e8ec;--soft:#fff7f1;--bg:#f5f6f8;--white:#fff;--green:#167647;--red:#b42318;--shadow:0 10px 30px rgba(22,27,36,.07)}
-    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans TC",sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #ffb47e;outline-offset:2px}.shell{max-width:1180px;margin:0 auto;padding:28px 22px 56px}.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:23px}.brand{display:flex;align-items:center;gap:12px}.brandmark{display:grid;place-items:center;width:46px;height:46px;border-radius:15px;background:var(--orange);color:#fff;font-weight:900;font-size:21px;box-shadow:0 6px 15px #ef6a2440}.brand h1{font-size:20px;line-height:1.2;margin:0}.brand p{margin:4px 0 0;color:var(--muted);font-size:13px}.secure-label{font-size:12px;color:var(--muted);border:1px solid var(--line);background:#fff;border-radius:999px;padding:7px 11px}.panel{background:var(--white);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}.login-wrap{max-width:480px;margin:8vh auto}.login-card{padding:30px}.eyebrow{font-size:12px;font-weight:750;letter-spacing:.08em;color:var(--orange-dark);text-transform:uppercase}.login-card h2{margin:7px 0 8px;font-size:24px}.login-card>p{color:var(--muted);margin:0 0 23px}.field{display:flex;flex-direction:column;gap:6px;min-width:0}.field label,.label{font-size:13px;font-weight:700;color:#454a54}.field input,.field select,.text-input{width:100%;min-height:42px;border:1px solid #d8dbe1;border-radius:10px;padding:9px 11px;background:#fff;color:var(--ink)}.field input[type=checkbox]{width:18px;height:18px;min-height:auto;accent-color:var(--orange)}.hint{font-size:12px;color:var(--muted)}.login-form{display:grid;gap:14px}.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid transparent;border-radius:10px;padding:9px 14px;min-height:40px;font-weight:700;transition:background .15s,border-color .15s}.btn-primary{background:var(--orange);color:#fff}.btn-primary:hover{background:var(--orange-dark)}.btn-secondary{background:#fff;border-color:var(--line);color:var(--ink)}.btn-secondary:hover{background:#f8f8f9}.btn-danger{background:#fff;color:var(--red);border-color:#f0c5c1}.btn-small{min-height:34px;padding:6px 10px;font-size:13px}.btn:disabled{opacity:.55;cursor:not-allowed}.status{min-height:22px;font-size:13px;color:var(--muted)}.status.error{color:var(--red)}.status.success{color:var(--green)}.hidden{display:none!important}.app-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin:0 0 20px}.app-head h2{font-size:24px;margin:0}.app-head p{margin:5px 0 0;color:var(--muted)}.head-actions{display:flex;gap:9px;flex-wrap:wrap}.notice{border:1px solid #f3d6c3;background:#fff8f3;color:#68442f;border-radius:12px;padding:11px 14px;margin-bottom:17px;font-size:13px}.tabs{display:flex;gap:7px;border-bottom:1px solid var(--line);padding:0 2px;margin-bottom:18px;overflow-x:auto}.tab{border:0;background:transparent;color:var(--muted);font-weight:700;padding:11px 14px;border-bottom:3px solid transparent;white-space:nowrap}.tab[aria-selected=true]{color:var(--orange-dark);border-color:var(--orange)}.tab-panel{display:none}.tab-panel.active{display:block}.section-card{padding:21px;margin-bottom:17px}.section-title{display:flex;align-items:flex-start;justify-content:space-between;gap:15px;margin-bottom:17px}.section-title h3{font-size:17px;margin:0}.section-title p{font-size:13px;color:var(--muted);margin:4px 0 0}.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.settings-grid .full{grid-column:1/-1}.inline-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.check-row{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:11px;background:#fff}.check-row input{accent-color:var(--orange);width:18px;height:18px}.check-row strong{display:block;font-size:14px}.check-row small{display:block;color:var(--muted);font-size:12px}.save-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px}.menu-layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:17px;align-items:start}.category-pane,.items-pane{padding:17px}.category-list{display:grid;gap:7px}.category-row{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid var(--line);border-radius:10px;background:#fff}.category-select{flex:1;text-align:left;border:0;background:none;color:var(--ink);font-weight:700;padding:5px 3px;min-width:0;overflow-wrap:anywhere}.category-row.selected{border-color:#f4a878;background:var(--soft)}.icon-btn{border:0;background:transparent;color:var(--muted);padding:6px;border-radius:7px;line-height:1}.icon-btn:hover{background:#f0f1f3;color:var(--ink)}.list-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:13px}.list-head h3{font-size:17px;margin:0}.item-card{border:1px solid var(--line);border-radius:13px;margin:0 0 11px;background:#fff;overflow:hidden}.item-summary{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 14px}.item-name{font-weight:750;overflow-wrap:anywhere}.item-meta{font-size:13px;color:var(--muted);margin-top:2px}.badges{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}.badge{font-size:11px;padding:2px 7px;border-radius:999px;background:#f1f2f4;color:#555}.badge.warn{background:#fff1e6;color:#99420f}.item-buttons{display:flex;gap:5px}.item-editor{border-top:1px solid var(--line);padding:14px;background:#fcfcfd}.editor-grid{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}.editor-flags{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0}.editor-flags label{display:flex;align-items:center;gap:7px;font-size:13px}.editor-flags input{accent-color:var(--orange)}.group-box{border:1px solid var(--line);border-radius:11px;padding:12px;margin-top:10px;background:#fff}.group-header{display:grid;grid-template-columns:2fr 1fr 1fr 1fr auto;gap:8px;align-items:end}.group-header .field input,.group-header .field select{min-height:38px;padding:7px 8px;font-size:13px}.choices{display:grid;gap:7px;margin-top:10px}.choice-row{display:grid;grid-template-columns:2fr 1fr auto;gap:8px;align-items:end}.choice-row .field input{min-height:36px;padding:6px 8px;font-size:13px}.editor-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px}.empty-state{padding:28px 14px;text-align:center;color:var(--muted);border:1px dashed #d9dce2;border-radius:12px}.bottom-note{text-align:center;color:var(--muted);font-size:12px;padding:17px 4px 0}.toast{position:fixed;z-index:5;right:20px;bottom:20px;max-width:min(400px,calc(100vw - 40px));padding:13px 16px;border-radius:12px;background:#22252b;color:white;box-shadow:var(--shadow)}.busy{opacity:.65;pointer-events:none}.import-label{display:inline-flex;align-items:center;gap:8px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-    @media(max-width:760px){.shell{padding:19px 14px 42px}.menu-layout{grid-template-columns:1fr}.category-pane{padding:14px}.category-list{grid-template-columns:repeat(auto-fit,minmax(155px,1fr))}.category-row{min-width:0}.items-pane{padding:14px}.settings-grid{grid-template-columns:1fr}.settings-grid .full{grid-column:auto}.app-head{flex-direction:column}.head-actions{width:100%}.head-actions .btn,.head-actions label{flex:1}.group-header{grid-template-columns:1fr 1fr}.group-header .field:first-child{grid-column:1/-1}.group-header .icon-btn{justify-self:end}.editor-grid{grid-template-columns:1fr 1fr}.editor-grid .field:first-child{grid-column:1/-1}}
-    @media(max-width:440px){.shell{padding-left:11px;padding-right:11px}.login-card{padding:23px}.topbar{align-items:flex-start}.secure-label{font-size:11px}.inline-fields{grid-template-columns:1fr 1fr;gap:8px}.item-summary{align-items:flex-start}.item-buttons{flex-direction:column}.choice-row{grid-template-columns:1fr 1fr auto}.choice-row .field:first-child{grid-column:1/-1}.editor-actions{align-items:flex-start;flex-direction:column}.save-row{align-items:flex-start;flex-direction:column}.save-row .btn{width:100%}}
-  </style>
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans TC",sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #ffb47e;outline-offset:2px}.shell{max-width:1180px;margin:0 auto;padding:28px 22px 56px}.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:23px}.brand{display:flex;align-items:center;gap:12px}.brandmark{display:grid;place-items:center;width:46px;height:46px;border-radius:15px;background:var(--orange);color:#fff;font-weight:900;font-size:21px;box-shadow:0 6px 15px #ef6a2440}.brand h1{font-size:20px;line-height:1.2;margin:0}.brand p{margin:4px 0 0;color:var(--muted);font-size:13px}.secure-label{font-size:12px;color:var(--muted);border:1px solid var(--line);background:#fff;border-radius:999px;padding:7px 11px}.panel{background:var(--white);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}.login-wrap{max-width:480px;margin:8vh auto}.login-card{padding:30px}.eyebrow{font-size:12px;font-weight:750;letter-spacing:.08em;color:var(--orange-dark);text-transform:uppercase}.login-card h2{margin:7px 0 8px;font-size:24px}.login-card>p{color:var(--muted);margin:0 0 23px}.field{display:flex;flex-direction:column;gap:6px;min-width:0}.field label,.label{font-size:13px;font-weight:700;color:#454a54}.field input,.field select,.text-input{width:100%;min-height:42px;border:1px solid #d8dbe1;border-radius:10px;padding:9px 11px;background:#fff;color:var(--ink)}.field input[type=checkbox]{width:18px;height:18px;min-height:auto;accent-color:var(--orange)}.hint{font-size:12px;color:var(--muted)}.login-form{display:grid;gap:14px}.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid transparent;border-radius:10px;padding:9px 14px;min-height:40px;font-weight:700;transition:background .15s,border-color .15s}.btn-primary{background:var(--orange);color:#fff}.btn-primary:hover{background:var(--orange-dark)}.btn-secondary{background:#fff;border-color:var(--line);color:var(--ink)}.btn-secondary:hover{background:#f8f8f9}.btn-danger{background:#fff;color:var(--red);border-color:#f0c5c1}.btn-small{min-height:34px;padding:6px 10px;font-size:13px}.btn:disabled{opacity:.55;cursor:not-allowed}.status{min-height:22px;font-size:13px;color:var(--muted)}.status.error{color:var(--red)}.status.success{color:var(--green)}.hidden{display:none!important}.app-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin:0 0 20px}.app-head h2{font-size:24px;margin:0}.app-head p{margin:5px 0 0;color:var(--muted)}.head-actions{display:flex;gap:9px;flex-wrap:wrap}.section-card{padding:21px;margin-bottom:17px}.section-title{display:flex;align-items:flex-start;justify-content:space-between;gap:15px;margin-bottom:17px}.section-title h3{font-size:17px;margin:0}.section-title p{font-size:13px;color:var(--muted);margin:4px 0 0}.branch-lamp{display:flex;align-items:center;gap:12px;padding:15px 16px;border-radius:13px;background:#f7f8fa;border:1px solid var(--line)}.branch-lamp strong,.branch-lamp small{display:block}.branch-lamp strong{font-size:16px}.branch-lamp small{margin-top:3px;color:var(--muted);font-size:13px}.lamp-dot{width:18px;height:18px;border-radius:50%;flex:none}.lamp-green{background:#19a45b;box-shadow:0 0 0 5px #19a45b22}.lamp-red{background:#d92d20;box-shadow:0 0 0 5px #d92d2022}.scan-control{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:14px 16px;border:1px solid var(--line);border-radius:13px;background:#fff}.scan-control strong{font-size:15px}.menu-layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:17px;align-items:start}.category-pane,.items-pane{padding:17px}.category-list{display:grid;gap:7px}.category-row{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid var(--line);border-radius:10px;background:#fff}.category-select{flex:1;text-align:left;border:0;background:none;color:var(--ink);font-weight:700;padding:5px 3px;min-width:0;overflow-wrap:anywhere}.category-row.selected{border-color:#f4a878;background:var(--soft)}.icon-btn{border:0;background:transparent;color:var(--muted);padding:6px;border-radius:7px;line-height:1}.icon-btn:hover{background:#f0f1f3;color:var(--ink)}.list-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:13px}.list-head h3{font-size:17px;margin:0}.item-card{border:1px solid var(--line);border-radius:13px;margin:0 0 11px;background:#fff;overflow:hidden}.item-summary{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 14px}.item-name{font-weight:750;overflow-wrap:anywhere}.item-meta{font-size:13px;color:var(--muted);margin-top:2px}.badges{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}.badge{font-size:11px;padding:2px 7px;border-radius:999px;background:#f1f2f4;color:#555}.badge.warn{background:#fff1e6;color:#99420f}.item-buttons{display:flex;gap:5px}.item-editor{border-top:1px solid var(--line);padding:14px;background:#fcfcfd}.editor-grid{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}.editor-flags{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0}.editor-flags label{display:flex;align-items:center;gap:7px;font-size:13px}.editor-flags input{accent-color:var(--orange)}.group-box{border:1px solid var(--line);border-radius:11px;padding:12px;margin-top:10px;background:#fff}.group-header{display:grid;grid-template-columns:2fr 1fr 1fr 1fr auto;gap:8px;align-items:end}.group-header .field input,.group-header .field select{min-height:38px;padding:7px 8px;font-size:13px}.choices{display:grid;gap:7px;margin-top:10px}.choice-row{display:grid;grid-template-columns:2fr 1fr auto;gap:8px;align-items:end}.choice-row .field input{min-height:36px;padding:6px 8px;font-size:13px}.editor-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px}.empty-state{padding:28px 14px;text-align:center;color:var(--muted);border:1px dashed #d9dce2;border-radius:12px}.bottom-note{text-align:center;color:var(--muted);font-size:12px;padding:17px 4px 0}.toast{position:fixed;z-index:5;right:20px;bottom:20px;max-width:min(400px,calc(100vw - 40px));padding:13px 16px;border-radius:12px;background:#22252b;color:white;box-shadow:var(--shadow)}.import-label{display:inline-flex;align-items:center;gap:8px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+    @media(max-width:760px){.shell{padding:19px 14px 42px}.menu-layout{grid-template-columns:1fr}.category-pane{padding:14px}.category-list{grid-template-columns:repeat(auto-fit,minmax(155px,1fr))}.category-row{min-width:0}.items-pane{padding:14px}.app-head{flex-direction:column}.head-actions{width:100%}.head-actions .btn,.head-actions label{flex:1}.group-header{grid-template-columns:1fr 1fr}.group-header .field:first-child{grid-column:1/-1}.group-header .icon-btn{justify-self:end}.editor-grid{grid-template-columns:1fr 1fr}.editor-grid .field:first-child{grid-column:1/-1}}
+    @media(max-width:440px){.shell{padding-left:11px;padding-right:11px}.login-card{padding:23px}.topbar{align-items:flex-start}.secure-label{font-size:11px}.scan-control{align-items:flex-start;flex-direction:column}.scan-control .btn{width:100%}.item-summary{align-items:flex-start}.item-buttons{flex-direction:column}.choice-row{grid-template-columns:1fr 1fr auto}.choice-row .field:first-child{grid-column:1/-1}.editor-actions{align-items:flex-start;flex-direction:column}}
+  .template-picker{position:fixed;inset:0;z-index:20;background:rgba(22,27,36,.58);display:grid;place-items:center;padding:16px}.template-card{width:min(760px,100%);max-height:90vh;overflow:auto;background:#fff;border-radius:16px;padding:20px;box-shadow:var(--shadow)}.template-card-head,.template-actions,.template-group-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.template-card-head{margin-bottom:12px}.template-card-head p{margin:4px 0 0;color:var(--muted);font-size:13px}.template-group-card{border:1px solid var(--line);border-radius:11px;padding:11px;margin:9px 0;background:#fff}.template-group-head{justify-content:flex-start}.template-group-head input,.template-choice input{accent-color:var(--orange);width:18px;height:18px;flex:none}.template-expand{flex:1;text-align:left;justify-content:flex-start;overflow-wrap:anywhere}.template-details{border-top:1px solid var(--line);margin-top:10px;padding-top:9px}.template-choice{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 3px;border-bottom:1px solid #f0f1f3}.template-choice:last-child{border-bottom:0}.template-actions{justify-content:flex-end;margin-top:12px}.order-extras-box{margin-top:16px}.order-extra-row{display:grid;grid-template-columns:minmax(0,2fr) minmax(120px,1fr) auto;gap:10px;align-items:end;padding:11px;border:1px solid var(--line);border-radius:10px;background:#fff;margin-top:9px}.order-extra-row .field input{min-height:38px}.order-extra-note{margin:4px 0 0;color:var(--muted);font-size:12px}@media(max-width:560px){.order-extra-row{grid-template-columns:1fr auto;gap:8px}.order-extra-row .field:first-child{grid-column:1/-1}.order-extra-row .btn{align-self:end}}</style>
 </head>
 <body>
   <main class="shell">
     <header class="topbar">
-      <div class="brand"><div class="brandmark" aria-hidden="true">橙</div><div><h1>OrangePOS 總部管理</h1><p>門市營運與菜單設定</p></div></div>
+      <div class="brand"><div class="brandmark" aria-hidden="true">橙</div><div><h1>OrangePOS 總部管理</h1><p>門市狀態、掃碼開關與菜單</p></div></div>
       <span class="secure-label" id="sessionBadge">需登入</span>
     </header>
 
@@ -32,27 +32,17 @@
     </section>
 
     <section id="appView" class="hidden" aria-labelledby="appTitle">
-      <div class="app-head"><div><h2 id="appTitle">門市管理</h2><p>調整營運參數、分類與餐點選項。</p></div><div class="head-actions"><button class="btn btn-secondary" id="logoutButton" type="button">登出</button></div></div>
-      <div class="notice">設定與菜單儲存在門市裝置本機。顧客端不提供帳戶／設定管理選項；此頁僅供總部管理。</div>
-      <nav class="tabs" role="tablist" aria-label="管理項目">
-        <button class="tab" id="tab-settings" type="button" role="tab" aria-selected="true" aria-controls="panel-settings">營運設定</button>
-        <button class="tab" id="tab-menu" type="button" role="tab" aria-selected="false" aria-controls="panel-menu">菜單管理</button>
-      </nav>
-      <section id="panel-settings" class="tab-panel active" role="tabpanel" aria-labelledby="tab-settings">
-        <form id="settingsForm" class="panel section-card">
-          <div class="section-title"><div><h3>門市營運設定</h3><p>店名、營業時間與訂單上限。</p></div></div>
-          <div class="settings-grid">
-            <label class="check-row full" for="hqEnabled"><input id="hqEnabled" type="checkbox"><span><strong>啟用總部管理設定</strong><small>關閉後依伺服器端行為停用總部功能。</small></span></label>
-            <div class="field full"><label for="storeName">門市名稱</label><input id="storeName" maxlength="120" autocomplete="organization" placeholder="例如：OrangePOS 示範店"></div>
-            <div class="field full"><span class="label">營業時間</span><div class="inline-fields"><div class="field"><label for="openTime">開始營業</label><input id="openTime" type="time" value="09:00"></div><div class="field"><label for="closeTime">結束營業</label><input id="closeTime" type="time" value="21:00"></div></div></div>
-            <div class="field"><label for="maxOrderAmount">單筆最高金額</label><input id="maxOrderAmount" type="number" min="0" step="1" value="1500"><span class="hint">預設 1500</span></div>
-            <div class="field"><label for="maxOrderUnits">單筆最高數量</label><input id="maxOrderUnits" type="number" min="1" step="1" value="15"><span class="hint">預設 15 件</span></div>
-          </div>
-          <div class="save-row"><div class="status" id="settingsStatus" role="status" aria-live="polite"></div><button class="btn btn-primary" type="submit">儲存營運設定</button></div>
-        </form>
+      <div class="app-head"><div><h2 id="appTitle">門市管理</h2></div><div class="head-actions"><button class="btn btn-secondary" id="logoutButton" type="button">登出</button></div></div>
+      <section class="panel section-card" aria-labelledby="branchStatusTitle">
+        <div class="section-title"><div><h3 id="branchStatusTitle">營業燈號</h3><p>綠燈表示門市連線且可線上接單；休息、停單或離線顯示紅燈。</p></div></div>
+        <div class="branch-lamp" role="status" aria-live="polite"><span id="branchLampDot" class="lamp-dot lamp-red" aria-hidden="true"></span><span><strong id="branchLampLabel">正在查詢門市狀態…</strong><small id="branchLampDetail">讀取連線與營業狀態</small></span></div>
       </section>
-      <section id="panel-menu" class="tab-panel" role="tabpanel" aria-labelledby="tab-menu">
-        <div class="app-head" style="margin-bottom:15px"><div><h3 style="margin:0;font-size:18px">分類與餐點</h3><p style="margin-top:4px">管理價格、供應狀態、時段價格及客製選項。</p></div><div class="head-actions">
+      <section class="panel section-card" aria-labelledby="scanControlTitle">
+        <div class="section-title"><div><h3 id="scanControlTitle">掃碼開關</h3><p>關閉時顧客點餐頁即時停用；本機臨時休息與每週營業日由門市平板設定。</p></div></div>
+        <div class="scan-control"><strong>分店掃碼與線上點餐</strong><button class="btn btn-primary" id="scanToggle" type="button" aria-pressed="true">讀取中…</button></div>
+      </section>
+      <section class="panel section-card" aria-labelledby="menuManagementTitle">
+        <div class="app-head" style="margin-bottom:15px"><div><h3 id="menuManagementTitle" style="margin:0;font-size:18px">修改菜單</h3><p style="margin-top:4px">分類、餐點與客製化群組；儲存後同步至共用資料夾。</p></div><div class="head-actions">
           <button class="btn btn-secondary" id="exportButton" type="button">匯出 JSON</button>
           <label class="btn btn-secondary import-label" for="importFile">匯入 JSON<input id="importFile" class="sr-only" type="file" accept=".json,application/json"></label>
           <button class="btn btn-primary" id="saveMenuButton" type="button">儲存菜單</button>
@@ -61,19 +51,24 @@
           <aside class="panel category-pane" aria-label="菜單分類"><div class="list-head"><h3>分類</h3><button class="btn btn-secondary btn-small" id="addCategoryButton" type="button">＋ 新增</button></div><div class="category-list" id="categoryList"></div></aside>
           <section class="panel items-pane" aria-label="餐點與客製選項"><div id="itemsContent"></div></section>
         </div>
+        <div class="group-box order-extras-box" aria-labelledby="orderExtrasTitle"><div class="list-head"><div><h3 id="orderExtrasTitle" style="margin:0;font-size:16px">整單選項</h3><p class="order-extra-note">加購套用整張訂單；價格大於 0 為收費加購，0 元為免費備註。</p></div><button class="btn btn-secondary btn-small" id="addOrderExtraButton" type="button">＋ 新增選項</button></div><div id="orderExtrasList"></div></div>
         <div class="save-row"><div class="status" id="menuStatus" role="status" aria-live="polite"></div></div>
       </section>
-      <p class="bottom-note">管理操作需經伺服器驗證。變更儲存於門市裝置本機。</p>
+      <p class="bottom-note">菜單儲存成功後會寫入 menu_sync.json，並標記 updatedBy: helper。</p>
     </section>
   </main>
+  <div id="templatePicker" class="template-picker hidden" role="dialog" aria-modal="true" aria-labelledby="templatePickerTitle"><section class="template-card"><header class="template-card-head"><div><strong id="templatePickerTitle">匯入客製化模板</strong><p>模板來自整份菜單中已建立的有效群組；勾選群組或細項後確認加入。</p></div><button class="btn btn-secondary btn-small" id="templatePickerClose" type="button" aria-label="關閉">×</button></header><div id="templateGroups"></div><div class="status" id="templateStatus" role="status" aria-live="polite"></div><div class="template-actions"><button class="btn btn-secondary" id="templatePickerCancel" type="button">取消</button><button class="btn btn-primary" id="templatePickerConfirm" type="button">確認加入</button></div></section></div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script>
 (() => {
   'use strict';
   const TOKEN_KEY = 'orangepos_hq_token';
   const $ = (id) => document.getElementById(id);
-  const state = { token: '', config: {}, menu: { categories: [] }, activeCategoryId: null, editingItemId: null };
-  let toastTimer;
+  const storePathMatch = window.location.pathname.match(/^\/(store[a-z0-9_-]*)(?:\/|$)/i);
+  const BASE_PREFIX = storePathMatch ? '/' + storePathMatch[1] : '';
+  function apiPath(path) { return path.startsWith('/api/') ? BASE_PREFIX + path : path; }
+  const state = { token: '', config: {}, menu: { categories: [], orderExtras: [] }, activeCategoryId: null, editingItemId: null, templateTargetItemId: null, templateCache: [] };
+  let toastTimer, branchPollTimer;
 
   function node(tag, text, className) {
     const el = document.createElement(tag);
@@ -94,7 +89,7 @@
     const headers = new Headers(options.headers || {});
     if (state.token) headers.set('Authorization', 'Bearer ' + state.token);
     if (options.body !== undefined) headers.set('Content-Type', 'application/json');
-    const response = await fetch(path, { ...options, headers, credentials: 'same-origin' });
+    const response = await fetch(apiPath(path), { ...options, headers, credentials: 'same-origin' });
     const text = await response.text();
     let data = {};
     if (text) { try { data = JSON.parse(text); } catch { throw new Error('伺服器回應格式不是有效 JSON。'); } }
@@ -118,25 +113,64 @@
     }
     return (err.message || '密碼錯誤或登入失敗。') + suffix;
   }
+  function friendlyMenuError(err) {
+    const messages = {
+      shared_folder_not_selected: '尚未選擇共用資料夾；請先到助手設定授權 OrangePOS 資料夾。',
+      shared_folder_permission_unavailable: '共用資料夾授權已失效或無法讀取，請重新選擇 Download/OrangePOS。',
+      shared_folder_read_only: '共用資料夾目前不可寫入；請在 Android 資料夾選擇器重新授權可讀寫權限。',
+      menu_sync_target_invalid: '共用資料夾內的 menu_sync.json 名稱目前被資料夾占用，請先移除該同名資料夾。',
+      menu_sync_create_failed: '無法在共用資料夾建立 menu_sync.json，請檢查資料夾權限及剩餘空間。',
+      menu_sync_read_only: '現有 menu_sync.json 無法寫入，請確認它不是唯讀檔案並重新授權共用資料夾。',
+      menu_sync_open_failed: '無法開啟 menu_sync.json 寫入，請重新授權共用資料夾。',
+      menu_sync_write_failed: '寫入 menu_sync.json 失敗；本次菜單未儲存，請檢查共用資料夾權限。',
+      menu_sync_too_large: '菜單資料超過可安全寫入的大小，請減少菜單內容後重試。',
+      invalid_menu: '菜單欄位不完整或價格無效，請檢查分類、商品及客製選項。'
+    };
+    return messages[err?.message] || err?.message || '菜單儲存失敗。';
+  }
   function showApp(on) {
     $('loginView').classList.toggle('hidden', on); $('appView').classList.toggle('hidden', !on);
     $('sessionBadge').textContent = on ? '已驗證工作階段' : '需登入';
+    if (branchPollTimer) { clearInterval(branchPollTimer); branchPollTimer = null; }
+    if (on) { void refreshBranchStatus(); branchPollTimer = setInterval(() => { void refreshBranchStatus(); }, 3000); }
   }
   function cleanId(prefix) { return prefix + '-' + (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 8)); }
   function asArray(value) { return Array.isArray(value) ? value : []; }
-  function normalizeChoice(value) { return { id: String(value?.id || cleanId('choice')), label: String(value?.label ?? value?.name ?? ''), price: numberOr(value?.price, 0) }; }
+  function normalizePrintLabel(value) {
+    const raw = value?.printLabel ?? value?.printLabels ?? value?.printSticker;
+    if (raw === undefined || raw === null) return true;
+    if (typeof raw === 'string') return !['false', '0', 'off', 'no'].includes(raw.trim().toLowerCase());
+    return Boolean(raw);
+  }
+  function normalizeOrderExtra(value) { return { id: String(value?.id || cleanId('order-extra')), name: String(value?.name ?? ''), price: value?.price ?? 0 }; }
+  function normalizeChoice(value) { return { id: String(value?.id || value?.optionId || cleanId('choice')), label: String(value?.label ?? value?.name ?? ''), price: numberOr(value?.price, 0) }; }
   function numberOr(value, fallback) { const n = Number(value); return Number.isFinite(n) ? n : fallback; }
   function normalizeGroup(value) {
-    const mode = value?.mode === 'multiple' ? 'multiple' : 'single';
-    return { id: String(value?.id || cleanId('group')), name: String(value?.name || ''), mode, min: Math.max(0, numberOr(value?.min, mode === 'single' ? 0 : 0)), max: Math.max(0, numberOr(value?.max, mode === 'single' ? 1 : 0)), choices: asArray(value?.choices).map(normalizeChoice) };
+    const mode = value?.mode === 'multiple' || value?.multi === true || Number(value?.maxSelect ?? value?.max) > 1 ? 'multiple' : 'single';
+    const minDefault = value?.required === true ? 1 : 0;
+    return { id: String(value?.id || cleanId('group')), name: String(value?.name || ''), mode, min: Math.max(0, numberOr(value?.min, minDefault)), max: Math.max(0, numberOr(value?.max ?? value?.maxSelect, mode === 'single' ? 1 : 0)), choices: asArray(value?.choices ?? value?.options).map(normalizeChoice) };
   }
-  function normalizeItem(value) {
-    return { id: String(value?.id || cleanId('item')), name: String(value?.name || ''), price: numberOr(value?.price, 0), soldOut: Boolean(value?.soldOut), timePrice: Boolean(value?.timePrice), options: asArray(value?.options).map(normalizeGroup) };
+  function normalizeItem(value, globalGroups = new Map()) {
+    const refs = asArray(value?.modifierGroupIds).map(id => globalGroups.get(String(id))).filter(Boolean);
+    const embedded = asArray(value?.options ?? value?.modifierGroups).map(normalizeGroup);
+    const options = refs.length ? refs.map(normalizeGroup) : embedded;
+    return { id: String(value?.id || value?.productId || cleanId('item')), categoryId: String(value?.categoryId || ''), name: String(value?.name || ''), subtitle: String(value?.subtitle || ''), price: numberOr(value?.price, 0), soldOut: Boolean(value?.soldOut || value?.available === false || value?.active === false), available: value?.available !== false && value?.active !== false && !value?.soldOut, isMarketPrice: Boolean(value?.isMarketPrice || value?.timePrice || value?.isVariablePrice), timePrice: Boolean(value?.isMarketPrice || value?.timePrice || value?.isVariablePrice), kitchenStation: ['kitchen','kitchen1','kitchen2','kitchen3'].includes(value?.kitchenStation) ? value.kitchenStation : (value?.kitchenPrinter || 'kitchen'), printLabel: normalizePrintLabel(value), options };
   }
   function normalizeMenu(value) {
     const data = value && typeof value === 'object' ? value : {};
-    return { categories: asArray(data.categories).map(cat => ({ id: String(cat?.id || cleanId('category')), name: String(cat?.name || ''), items: asArray(cat?.items).map(normalizeItem) })) };
+    const products = asArray(data.items ?? data.products);
+    const modifierGroups = asArray(data.modifierGroups ?? data.groups);
+    const groupsById = new Map(modifierGroups.map(group => [String(group?.id || group?.groupId || ''), group]).filter(([id]) => id));
+    const orderExtras = asArray(data.addons ?? data.orderExtras).map(normalizeOrderExtra);
+    const categories = asArray(data.categories).map((cat, index) => {
+      const id = String(cat?.id || cat?.categoryId || cleanId('category'));
+      const nested = asArray(cat?.items ?? cat?.products ?? cat?.menuItems);
+      const rows = nested.length ? nested : products.filter(item => !item?.categoryId || String(item.categoryId) === id || String(item?.category ?? item?.categoryName ?? '') === String(cat?.name || ''));
+      return { id, name: String(cat?.name || cat?.label || ''), sort: numberOr(cat?.sortOrder ?? cat?.sort, index + 1), color: String(cat?.color || '#F28C28'), items: rows.map(item => normalizeItem(item, groupsById)) };
+    });
+    return { updatedAt: numberOr(data.updatedAt, Date.now()), updatedBy: data.updatedBy === 'pos' ? 'pos' : 'hq', tables: asArray(data.tables).map(table => String(typeof table === 'object' ? (table?.number ?? table?.tableNumber ?? table?.name ?? table?.id ?? '') : table)).filter(Boolean), kitchenPrinters: asArray(data.kitchenPrinters).map(value => String(typeof value === 'object' ? (value?.name ?? value?.id ?? '') : value)).filter(Boolean), categories, orderExtras };
   }
+
   function activeCategory() { return state.menu.categories.find(c => c.id === state.activeCategoryId) || null; }
 
   async function loadData() {
@@ -145,16 +179,44 @@
     const incoming = menu && Array.isArray(menu.categories) ? menu : (menu?.menu || menu || {});
     state.menu = normalizeMenu(incoming);
     state.activeCategoryId = state.menu.categories[0]?.id || null;
-    populateSettings(); renderMenu();
+    renderScanToggle(); renderMenu();
   }
-  function populateSettings() {
-    const c = state.config;
-    $('hqEnabled').checked = c.hqEnabled !== false;
-    $('storeName').value = c.storeName ?? '';
-    $('openTime').value = c.businessHours?.open || '09:00';
-    $('closeTime').value = c.businessHours?.close || '21:00';
-    $('maxOrderAmount').value = numberOr(c.maxOrderAmount, 1500);
-    $('maxOrderUnits').value = numberOr(c.maxOrderUnits, 15);
+  function renderScanToggle() {
+    const enabled = state.config.acceptingOrders !== false;
+    const toggle = $('scanToggle');
+    toggle.textContent = enabled ? '掃碼已開啟' : '掃碼已關閉';
+    toggle.setAttribute('aria-pressed', String(enabled));
+    toggle.className = enabled ? 'btn btn-primary' : 'btn btn-danger';
+  }
+  async function refreshBranchStatus() {
+    const dot = $('branchLampDot');
+    try {
+      const status = await request('/api/ping', { cache: 'no-store' });
+      const online = status?.status === 'online';
+      const enabled = online && (status.scanEnabled === true || status.acceptingOrders === true);
+      dot.className = 'lamp-dot ' + (enabled ? 'lamp-green' : 'lamp-red');
+      $('branchLampLabel').textContent = !online ? '分店離線' : enabled ? '正常營業' : '休息或已停止接單';
+      $('branchLampDetail').textContent = !online ? '無法連線至門市 HTTP Server' : enabled ? '門市連線正常，掃碼與線上點餐已開啟' : status.temporaryClosed ? '門市本機設定為臨時休息' : status.withinBusinessHours === false ? '目前不在每週營業時段內' : state.config.acceptingOrders === false ? '總部已關閉掃碼開關' : '目前無法線上接單';
+    } catch (_) {
+      dot.className = 'lamp-dot lamp-red';
+      $('branchLampLabel').textContent = '分店離線';
+      $('branchLampDetail').textContent = '無法連線至門市 HTTP Server';
+    }
+  }
+  async function toggleScanOrders() {
+    const toggle = $('scanToggle');
+    const next = state.config.acceptingOrders === false;
+    toggle.disabled = true;
+    try {
+      await request('/api/hq/settings', { method: 'POST', body: JSON.stringify({ acceptingOrders: next }) });
+      state.config = { ...state.config, acceptingOrders: next };
+      renderScanToggle();
+      showToast(next ? '已開啟分店掃碼與線上點餐。' : '已關閉分店掃碼與線上點餐。');
+      await refreshBranchStatus();
+    } catch (err) {
+      showToast('掃碼開關更新失敗：' + (err.message || '未知錯誤'));
+      if (err.status === 401) logout();
+    } finally { toggle.disabled = false; }
   }
   async function login(password) {
     const result = await request('/api/hq/login', { method: 'POST', body: JSON.stringify({ password }) });
@@ -175,11 +237,6 @@
     $('password').value = ''; setStatus($('loginStatus'), '已登出。'); showApp(false); $('password').focus();
   }
 
-  function setTab(tab) {
-    const menu = tab === 'menu';
-    $('tab-settings').setAttribute('aria-selected', String(!menu)); $('tab-menu').setAttribute('aria-selected', String(menu));
-    $('panel-settings').classList.toggle('active', !menu); $('panel-menu').classList.toggle('active', menu);
-  }
   function field(labelText, value, options = {}) {
     const wrap = node('div', null, 'field'); const label = node('label', labelText); const input = node('input');
     input.type = options.type || 'text'; input.value = value ?? ''; if (options.min !== undefined) input.min = options.min;
@@ -191,7 +248,21 @@
     const b = node('button', text, className || 'btn btn-secondary btn-small'); b.type = 'button'; if (ariaLabel) b.setAttribute('aria-label', ariaLabel); b.addEventListener('click', handler); return b;
   }
   function renderMenu() {
-    renderCategories(); renderItems();
+    renderCategories(); renderItems(); renderOrderExtras();
+  }
+  function renderOrderExtras() {
+    const host = $('orderExtrasList'); host.replaceChildren();
+    state.menu.orderExtras.forEach(extra => {
+      const row = node('div', null, 'order-extra-row');
+      const name = field('名稱', extra.name, {maxlength:100, placeholder:'例如：餐具／加購醬料'});
+      const price = field('價格（元）', extra.price, {type:'number', min:'0', step:'any', placeholder:'0'});
+      name.input.addEventListener('input', () => extra.name = name.input.value);
+      price.input.addEventListener('input', () => extra.price = price.input.value);
+      const remove = button('刪除', 'btn btn-danger btn-small', () => { state.menu.orderExtras = state.menu.orderExtras.filter(rowExtra => rowExtra.id !== extra.id); renderOrderExtras(); }, `刪除整單選項 ${extra.name || '未命名'}`);
+      row.append(name.wrap, price.wrap, remove); host.append(row);
+      extra._inputs = { name: name.input, price: price.input };
+    });
+    if (!state.menu.orderExtras.length) host.append(node('div', '尚未設定整單選項。', 'hint'));
   }
   function renderCategories() {
     const list = $('categoryList'); list.replaceChildren();
@@ -242,7 +313,64 @@
   }
   function check(labelText, checked, onChange) {
     const label = node('label'); const input = node('input'); input.type = 'checkbox'; input.checked = Boolean(checked); input.addEventListener('change', () => onChange(input.checked));
-    label.append(input, document.createTextNode(' ' + labelText)); return label;
+    label.input = input; label.append(input, document.createTextNode(' ' + labelText)); return label;
+  }
+  function collectGroupTemplates() {
+    const byName = new Map();
+    state.menu.categories.forEach(category => category.items.forEach(item => (item.options || []).forEach(group => {
+      const name = String(group.name || '').trim();
+      const choices = (group.choices || []).filter(choice => String(choice.label || '').trim()).map(choice => ({ label: String(choice.label).trim(), price: numberOr(choice.price, 0) }));
+      if (!name || !choices.length) return;
+      const mode = group.mode === 'multiple' ? 'multiple' : 'single';
+      const min = Math.max(0, numberOr(group.min, 0)); const max = Math.max(0, numberOr(group.max, mode === 'single' ? 1 : 0));
+      const source = `${category.name || '未命名分類'}／${item.name || '未命名餐點'}`;
+      let template = byName.get(name);
+      if (!template) { template = { name, mode, min, max, choices: [], choiceKeys: new Set(), sources: [] }; byName.set(name, template); }
+      if (mode === 'multiple') template.mode = 'multiple';
+      template.min = Math.min(template.min, min);
+      template.max = template.max === 0 || max === 0 ? 0 : Math.max(template.max, max);
+      if (!template.sources.includes(source)) template.sources.push(source);
+      choices.forEach(choice => { const key = JSON.stringify([choice.label, choice.price]); if (!template.choiceKeys.has(key)) { template.choiceKeys.add(key); template.choices.push(choice); } });
+    })));
+    return [...byName.values()].map(({ choiceKeys, sources, ...template }) => ({ ...template, source: sources.join('、') }));
+  }
+  function closeTemplatePicker() { $('templatePicker').classList.add('hidden'); state.templateTargetItemId = null; }
+  function openTemplatePicker(item) {
+    state.templateTargetItemId = item.id; state.templateCache = collectGroupTemplates();
+    const host = $('templateGroups'); host.replaceChildren(); setStatus($('templateStatus'), '');
+    if (!state.templateCache.length) host.append(node('div', '目前整份菜單沒有可匯入的有效群組（空白名稱或無選項的群組會略過）。', 'empty-state'));
+    state.templateCache.forEach((template, templateIndex) => {
+      const card = node('section', null, 'template-group-card'); card.dataset.templateIndex = String(templateIndex);
+      const head = node('div', null, 'template-group-head'); const groupCheck = node('input'); groupCheck.type = 'checkbox'; groupCheck.setAttribute('aria-label', `全選群組 ${template.name}`);
+      const detail = node('div', null, 'template-details hidden');
+      const expand = button(`${template.name}　·　${template.source}`, 'btn btn-secondary template-expand', () => { detail.classList.toggle('hidden'); expand.setAttribute('aria-expanded', String(!detail.classList.contains('hidden'))); }); expand.setAttribute('aria-expanded', 'false');
+      const selectAll = button('全選', 'btn btn-secondary btn-small', () => { const options = [...detail.querySelectorAll('[data-template-choice]')]; const checked = !options.every(option => option.checked); options.forEach(option => option.checked = checked); updateTemplateGroupCheck(); });
+      const choices = node('div', null, 'template-choice-list');
+      template.choices.forEach((choice, choiceIndex) => {
+        const label = node('label', null, 'template-choice'); const input = node('input'); input.type = 'checkbox'; input.dataset.templateChoice = '1'; input.dataset.choiceIndex = String(choiceIndex);
+        const description = node('span', `${choice.label}　${choice.price > 0 ? `+ NT$ ${choice.price.toLocaleString('zh-TW')}` : '不加價'}`);
+        input.addEventListener('change', updateTemplateGroupCheck); label.append(input, description); choices.append(label);
+      });
+      detail.append(choices);
+      function updateTemplateGroupCheck() { const options = [...detail.querySelectorAll('[data-template-choice]')]; const selected = options.filter(option => option.checked).length; groupCheck.checked = selected === options.length && selected > 0; groupCheck.indeterminate = selected > 0 && selected < options.length; selectAll.textContent = selected === options.length && selected > 0 ? '取消全選' : '全選'; }
+      groupCheck.addEventListener('change', () => { detail.querySelectorAll('[data-template-choice]').forEach(option => option.checked = groupCheck.checked); updateTemplateGroupCheck(); });
+      head.append(groupCheck, expand, selectAll); card.append(head, detail); host.append(card);
+    });
+    $('templatePickerConfirm').disabled = !state.templateCache.length;
+    $('templatePicker').classList.remove('hidden');
+  }
+  function confirmTemplateImport() {
+    const item = state.menu.categories.flatMap(category => category.items).find(candidate => candidate.id === state.templateTargetItemId);
+    if (!item) { closeTemplatePicker(); return; }
+    const imported = [];
+    $('templateGroups').querySelectorAll('.template-group-card').forEach(card => {
+      const template = state.templateCache[Number(card.dataset.templateIndex)]; if (!template) return;
+      const selected = [...card.querySelectorAll('[data-template-choice]:checked')].map(input => template.choices[Number(input.dataset.choiceIndex)]).filter(Boolean);
+      if (!selected.length) return;
+      imported.push({ id: cleanId('group'), name: template.name, mode: template.mode, min: Math.min(template.min, selected.length), max: template.max > 0 ? Math.min(template.max, selected.length) : 0, choices: selected.map(choice => ({ id: cleanId('choice'), label: choice.label, price: choice.price })) });
+    });
+    if (!imported.length) { setStatus($('templateStatus'), '請至少勾選一個群組選項。', 'error'); return; }
+    item.options.push(...imported); state.editingItemId = item.id; closeTemplatePicker(); renderItems(); showToast(`已匯入 ${imported.length} 個客製化群組；手動新增的群組已保留。`);
   }
   function renderItemEditor(item) {
     const editor = node('div', null, 'item-editor');
@@ -251,16 +379,19 @@
     const grid = node('div', null, 'editor-grid'); grid.append(name.wrap, price.wrap);
     name.input.addEventListener('input', () => item.name = name.input.value);
     price.input.addEventListener('input', () => item.price = Math.max(0, numberOr(price.input.value, 0)));
-    const flags = node('div', null, 'editor-flags'); flags.append(check('售完／暫停供應', item.soldOut, v => { item.soldOut = v; }), check('啟用時段價格', item.timePrice, v => { item.timePrice = v; }));
+    const flags = node('div', null, 'editor-flags'); const printLabel = check('列印標籤貼紙', item.printLabel, v => { item.printLabel = v; }); flags.append(check('售完／暫停供應', item.soldOut, v => { item.soldOut = v; }), check('時價商品（下單停用）', item.timePrice, v => { item.timePrice = v; }), printLabel);
+    const kitchenWrap = node('div', null, 'field'); kitchenWrap.append(node('label', '廚房機分向')); const kitchen = node('select');
+    [['kitchen','預設廚房'],['kitchen1','廚房機 1'],['kitchen2','廚房機 2'],['kitchen3','廚房機 3']].forEach(([value,label]) => { const option=node('option',label); option.value=value; kitchen.append(option); });
+    kitchen.value = item.kitchenStation || 'kitchen'; kitchen.addEventListener('change', () => { item.kitchenStation = kitchen.value; }); kitchenWrap.append(kitchen);
     const groups = node('div');
     const groupHeader = node('div', null, 'list-head'); groupHeader.append(node('strong', '客製化選項群組'));
-    groupHeader.append(button('＋ 新增群組', 'btn btn-secondary btn-small', () => { item.options.push({id:cleanId('group'),name:'',mode:'single',min:0,max:1,choices:[]}); renderItems(); }));
+    groupHeader.append(button('匯入客製化模板', 'btn btn-secondary btn-small', () => openTemplatePicker(item)), button('＋ 新增群組', 'btn btn-secondary btn-small', () => { item.options.push({id:cleanId('group'),name:'',mode:'single',min:0,max:1,choices:[]}); renderItems(); }));
     groups.append(groupHeader);
     item.options.forEach(group => groups.append(renderGroup(group)));
     const actions = node('div', null, 'editor-actions');
     actions.append(node('span', '編輯內容會在按「儲存菜單」後送出。', 'hint'), button('完成編輯', 'btn btn-secondary btn-small', () => { item.name = name.input.value.trim(); item.price = Math.max(0, numberOr(price.input.value,0)); renderItems(); }));
-    editor.append(grid, flags, groups, actions);
-    item._editorInputs = { name: name.input, price: price.input };
+    editor.append(grid, flags, kitchenWrap, groups, actions);
+    item._editorInputs = { name: name.input, price: price.input, printLabel: printLabel.input };
     return editor;
   }
   function renderGroup(group) {
@@ -293,15 +424,18 @@
     return box;
   }
   function syncEditors() {
-    const category = activeCategory(); if (!category) return;
-    category.items.forEach(item => {
+    const category = activeCategory();
+    if (category) category.items.forEach(item => {
       const inputs = item._editorInputs;
-      if (inputs) { item.name = inputs.name.value.trim(); item.price = Math.max(0,numberOr(inputs.price.value,0)); delete item._editorInputs; }
+      if (inputs) { item.name = inputs.name.value.trim(); item.price = Math.max(0,numberOr(inputs.price.value,0)); item.printLabel = Boolean(inputs.printLabel.checked); delete item._editorInputs; }
       item.options.forEach(group => {
         if (group._inputs) { group.name = group._inputs.name.value.trim(); group.mode = group._inputs.mode.value === 'multiple' ? 'multiple' : 'single'; group.min = Math.max(0,numberOr(group._inputs.min.value,0)); group.max = Math.max(0,numberOr(group._inputs.max.value,group.mode==='single'?1:0)); delete group._inputs; }
         group.choices.forEach(choice => { if(choice._inputs){choice.label=choice._inputs.label.value.trim();choice.price=numberOr(choice._inputs.price.value,0);delete choice._inputs;} });
         delete group._choiceHost;
       });
+    });
+    state.menu.orderExtras.forEach(extra => {
+      if (extra._inputs) { extra.name = extra._inputs.name.value.trim(); extra.price = extra._inputs.price.value; delete extra._inputs; }
     });
   }
   function addItem(categoryId) {
@@ -310,9 +444,25 @@
   }
   function publicMenu() {
     syncEditors();
-    return { categories: state.menu.categories.map(c => ({ id:c.id, name:c.name, items:c.items.map(i => ({ id:i.id,name:i.name,price:i.price,soldOut:i.soldOut,timePrice:i.timePrice,options:i.options.map(g=>({id:g.id,name:g.name,mode:g.mode,min:g.min,max:g.max,choices:g.choices.map(ch=>({id:ch.id,label:ch.label,price:ch.price}))})) })) })) };
+    const categories = state.menu.categories.map((category, index) => ({ id: category.id, name: category.name, sortOrder: numberOr(category.sort, index + 1) }));
+    const allItems = [];
+    const groupMap = new Map();
+    state.menu.categories.forEach(category => category.items.forEach(item => {
+      const modifierGroupIds = [];
+      (item.options || []).filter(group => String(group.name || '').trim() && (group.choices || []).some(choice => String(choice.label || '').trim())).forEach(group => {
+        const id = String(group.id || cleanId('group'));
+        modifierGroupIds.push(id);
+        if (!groupMap.has(id)) groupMap.set(id, { id, name: String(group.name).trim(), required: Number(group.min) > 0, maxSelect: Math.max(0, Number(group.max) || 1), options: (group.choices || []).filter(choice => String(choice.label || '').trim()).map(choice => ({ id: String(choice.id), name: String(choice.label).trim(), price: Number(choice.price) || 0 })) });
+      });
+      allItems.push({ id: item.id, categoryId: category.id, name: item.name, price: Number(item.price) || 0, isMarketPrice: Boolean(item.isMarketPrice || item.timePrice), kitchenPrinter: item.kitchenStation === 'kitchen' ? '' : item.kitchenStation, printLabel: Boolean(item.printLabel), available: !item.soldOut && item.available !== false, modifierGroupIds });
+    }));
+    return { updatedAt: Date.now(), updatedBy: 'hq', tables: [...(state.menu.tables || [])], kitchenPrinters: [...(state.menu.kitchenPrinters || [])], categories, items: allItems, modifierGroups: [...groupMap.values()], addons: state.menu.orderExtras.map(extra => ({ id: extra.id, name: String(extra.name || '').trim(), price: Number(extra.price) })) };
   }
 
+  $('templatePickerClose').addEventListener('click', closeTemplatePicker);
+  $('templatePickerCancel').addEventListener('click', closeTemplatePicker);
+  $('templatePickerConfirm').addEventListener('click', confirmTemplateImport);
+  $('templatePicker').addEventListener('click', event => { if (event.target === $('templatePicker')) closeTemplatePicker(); });
   $('loginForm').addEventListener('submit', async event => {
     event.preventDefault(); const password=$('password').value; if(!password) return;
     const btn=$('loginButton'); btn.disabled=true; setStatus($('loginStatus'),'正在驗證…');
@@ -321,43 +471,36 @@
     finally { btn.disabled=false; }
   });
   $('logoutButton').addEventListener('click',logout);
-  $('tab-settings').addEventListener('click',()=>setTab('settings')); $('tab-menu').addEventListener('click',()=>setTab('menu'));
-  $('tab-settings').addEventListener('keydown',event=>{if(event.key==='ArrowRight'){setTab('menu');$('tab-menu').focus();}});
-  $('tab-menu').addEventListener('keydown',event=>{if(event.key==='ArrowLeft'){setTab('settings');$('tab-settings').focus();}});
-  $('settingsForm').addEventListener('submit',async event=>{
-    event.preventDefault(); const status=$('settingsStatus');
-    const amount=Number($('maxOrderAmount').value), units=Number($('maxOrderUnits').value);
-    if(!Number.isFinite(amount)||amount<0||!Number.isInteger(units)||units<1){setStatus(status,'請確認金額不得小於 0，數量須為至少 1 的整數。','error');return;}
-    const payload={hqEnabled:$('hqEnabled').checked,storeName:$('storeName').value.trim(),businessHours:{open:$('openTime').value,close:$('closeTime').value},maxOrderAmount:amount,maxOrderUnits:units};
-    const submit=event.submitter; if(submit)submit.disabled=true; setStatus(status,'正在儲存…');
-    try{await request('/api/hq/settings',{method:'POST',body:JSON.stringify(payload)});state.config=payload;setStatus(status,'營運設定已儲存至門市裝置。','success');showToast('營運設定已儲存。');}
-    catch(err){setStatus(status,err.message,'error');if(err.status===401)logout();}
-    finally{if(submit)submit.disabled=false;}
-  });
+  $('scanToggle').addEventListener('click',toggleScanOrders);
+  $('addOrderExtraButton').addEventListener('click', () => { state.menu.orderExtras.push(normalizeOrderExtra({id:cleanId('order-extra'),name:'',price:0})); renderOrderExtras(); const rows = $('orderExtrasList').querySelectorAll('.order-extra-row'); rows[rows.length - 1]?.querySelector('input')?.focus(); });
   $('addCategoryButton').addEventListener('click',()=>{
     const name=prompt('新分類名稱','新分類'); if(name===null)return;
     const category={id:cleanId('category'),name:name.trim(),items:[]};state.menu.categories.push(category);state.activeCategoryId=category.id;state.editingItemId=null;renderMenu();
   });
   $('saveMenuButton').addEventListener('click',async()=>{
-    const status=$('menuStatus');const payload=publicMenu();
+    const status=$('menuStatus');const payload=publicMenu();const ignoredEmptyGroups=state.menu.categories.reduce((sum,category)=>sum+category.items.reduce((n,item)=>n+(item.options||[]).filter(group=>!String(group.name||'').trim()||!(group.choices||[]).some(choice=>String(choice.label||'').trim())).length,0),0);
     if(payload.categories.some(c=>!c.name.trim())){setStatus(status,'請先為所有分類填寫名稱。','error');return;}
-    for(const category of payload.categories){if(category.items.some(i=>!i.name.trim())){setStatus(status,`請先為「${category.name}」中的所有餐點填寫名稱。`,'error');return;}}
+    for(const category of state.menu.categories){if(category.items.some(i=>!i.name.trim())){setStatus(status,`請先為「${category.name}」中的所有餐點填寫名稱。`,'error');return;}}
+    const invalidExtraIndex=state.menu.orderExtras.findIndex(extra=>!String(extra.name||'').trim()||String(extra.price??'').trim()===''||!Number.isFinite(Number(extra.price))||Number(extra.price)<0);
+    if(invalidExtraIndex>=0){setStatus(status,`請檢查第 ${invalidExtraIndex+1} 筆整單選項：名稱不可空白，價格須為 0 或以上的有效數字。`,'error');return;}
     $('saveMenuButton').disabled=true;setStatus(status,'正在儲存菜單…');
-    try{await request('/api/hq/menu',{method:'POST',body:JSON.stringify(payload)});setStatus(status,'菜單已儲存至門市裝置。','success');showToast('菜單已儲存。');renderMenu();}
-    catch(err){setStatus(status,err.message,'error');if(err.status===401)logout();}
+    try{await request('/api/hq/menu',{method:'POST',body:JSON.stringify(payload)});const skipped=ignoredEmptyGroups?`（已自動略過 ${ignoredEmptyGroups} 個空白客製群組）`:'';setStatus(status,`菜單已儲存並同步至 POS 主機（Wi‑Fi 或共用資料夾）。${skipped}`,'success');showToast('菜單已同步至 POS 主機。');renderMenu();}
+    catch(err){setStatus(status,friendlyMenuError(err),'error');if(err.status===401)logout();}
     finally{$('saveMenuButton').disabled=false;}
   });
   $('exportButton').addEventListener('click',()=>{
-    const payload=publicMenu();const blob=new Blob([JSON.stringify(payload,null,2)+'\n'],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const link=node('a');link.href=url;link.download='orangepos-menu.json';document.body.append(link);link.click();link.remove();URL.revokeObjectURL(url);showToast('菜單 JSON 已匯出。');
+    const payload=publicMenu();const invalidExtra=state.menu.orderExtras.findIndex(extra=>!String(extra.name||'').trim()||String(extra.price??'').trim()===''||!Number.isFinite(Number(extra.price))||Number(extra.price)<0);if(invalidExtra>=0){setStatus($('menuStatus'),`無法匯出：第 ${invalidExtra+1} 筆整單選項名稱不可空白，價格須為 0 或以上的有效數字。`,'error');return;}const blob=new Blob([JSON.stringify(payload,null,2)+'\n'],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const link=node('a');link.href=url;link.download='orangepos-menu.json';document.body.append(link);link.click();URL.revokeObjectURL(url);showToast('菜單 JSON 已匯出。');
   });
   $('importFile').addEventListener('change',async event=>{
     const file=event.target.files?.[0];event.target.value='';if(!file)return;
     try{
       const parsed=JSON.parse(await file.text());const imported=normalizeMenu(parsed);
       if(!Array.isArray(parsed?.categories))throw new Error('JSON 頂層必須包含 categories 陣列。');
+      if(!Array.isArray(parsed.addons ?? parsed.orderExtras ?? []))throw new Error('addons 必須為陣列。');
+      if(asArray(parsed.addons ?? parsed.orderExtras).some(extra=>!String(extra?.name??'').trim()||String(extra?.price??'').trim()===''||!Number.isFinite(Number(extra.price))||Number(extra.price)<0))throw new Error('整單選項名稱不可空白，價格須為 0 或以上的有效數字。');
       const invalid=imported.categories.some(c=>!c.name.trim()||c.items.some(i=>!i.name.trim()||!Number.isFinite(i.price)||i.price<0||i.options.some(g=>!g.name.trim()||g.choices.some(ch=>!ch.label.trim()||!Number.isFinite(ch.price)))));
       if(invalid)throw new Error('分類、餐點、客製群組與選項皆須有名稱，價格須為有效數字。');
-      if(!confirm(`匯入 ${imported.categories.length} 個分類？這會取代目前頁面上的菜單；按「儲存菜單」後才會送至門市伺服器。`))return;
+      if(!confirm(`匯入 ${imported.categories.length} 個分類及 ${imported.orderExtras.length} 筆整單選項？這會取代目前頁面上的菜單；按「儲存菜單」後才會送至門市伺服器。`))return;
       state.menu=imported;state.activeCategoryId=imported.categories[0]?.id||null;state.editingItemId=null;renderMenu();setStatus($('menuStatus'),'JSON 已載入；請檢查後按「儲存菜單」套用。','success');showToast('JSON 匯入完成，尚未儲存至伺服器。');
     }catch(err){setStatus($('menuStatus'),'匯入失敗：'+err.message,'error');}
   });

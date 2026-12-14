@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="delivery_accessibility_description">僅在 Uber Eats 與 foodpanda 商家頁面監聽訂單內容，以擷取並驗證外送訂單。</string>
+</resources>

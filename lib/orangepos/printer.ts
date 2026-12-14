@@ -1,0 +1,55 @@
+import { requireNativeModule } from "expo-modules-core";
+import { OrangePOSNative } from "./native";
+
+export type PrinterConnection = "network" | "bluetooth-spp" | "usb";
+
+export type PrinterTarget = {
+  connection: PrinterConnection;
+  host?: string;
+  port?: number;
+  bluetoothAddress?: string;
+  usbDeviceId?: string;
+  paperWidth?: number;
+  mode?: string;
+  fontMode?: "traditional-big5" | "simplified-gbk" | "utf8" | "raster";
+};
+
+export type PrinterDevice = {
+  id: string;
+  name: string;
+  address?: string;
+  vendorId?: number;
+  productId?: number;
+  hasPermission?: boolean;
+};
+
+type PrinterJob = { id: string; payload: string; profile: PrinterTarget };
+export type PrinterResult = { id: string; success: boolean; bytesWritten?: number; error?: string };
+type PrinterModule = {
+  getPairedBluetoothDevices(): Promise<{ devices: PrinterDevice[]; bluetoothEnabled?: boolean }>;
+  scanUsbDevices(): Promise<{ devices: PrinterDevice[] }>;
+  scanNetworkPrinters(): Promise<{ devices: PrinterDevice[]; port?: number; subnet?: string }>;
+  requestUsbPermission(deviceId: string): Promise<boolean>;
+  printBatch(jobs: PrinterJob[]): Promise<PrinterResult[]>;
+};
+
+let cached: PrinterModule | null = null;
+function nativePrinter(): PrinterModule {
+  if (!cached) cached = requireNativeModule<PrinterModule>("OrangePosPrinter");
+  return cached;
+}
+
+export const listPairedPrinters = () => nativePrinter().getPairedBluetoothDevices();
+export const scanUsbPrinters = () => nativePrinter().scanUsbDevices();
+export const scanNetworkPrinters = () => nativePrinter().scanNetworkPrinters();
+export const requestPrinterUsbPermission = (deviceId: string) => nativePrinter().requestUsbPermission(deviceId);
+export const printRawBatch = async (jobs: PrinterJob[]): Promise<PrinterResult[]> => {
+  if (jobs.length === 0) return [];
+  try {
+    const config = await OrangePOSNative.getEngineerConfig();
+    if (config.printerModuleEnabled === false) return jobs.map(({ id }) => ({ id, success: false, error: "印表機模組已停用" }));
+  } catch {
+    return jobs.map(({ id }) => ({ id, success: false, error: "無法確認印表機模組狀態，已停止送印" }));
+  }
+  return nativePrinter().printBatch(jobs);
+};

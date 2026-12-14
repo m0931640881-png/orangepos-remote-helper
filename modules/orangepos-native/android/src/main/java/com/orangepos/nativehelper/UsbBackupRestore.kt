@@ -42,6 +42,8 @@ internal object UsbBackupRestore {
       .put("cloudflareToken", token)
       .put("cloudflareTunnelToken", token)
       .put("publicUrl", engineer.optString("publicUrl", ""))
+      .put("redirectServerUrl", engineer.optString("redirectServerUrl", "https://orangepos.m0931640881.workers.dev"))
+      .put("storeId", engineer.optString("storeId", "store01"))
       .put("storeName", settings.optString("storeName", engineer.optString("storeName", "橘點門市")))
       .put("acceptingOrders", settings.optBoolean("acceptingOrders", true))
       .put("hqEnabled", settings.optBoolean("hqEnabled", true))
@@ -119,9 +121,14 @@ internal object UsbBackupRestore {
     val restoredMenu = JSONObject(menu.toString()).put("storeName", storeName)
     val token = backup.optString("cloudflareToken", backup.optString("cloudflareTunnelToken"))
     val publicUrl = backup.optString("publicUrl", "").trim().take(2048)
+    val redirectServerUrl = backup.optString("redirectServerUrl", "https://orangepos.m0931640881.workers.dev").trim().take(2048)
+      .ifBlank { "https://orangepos.m0931640881.workers.dev" }
+    val storeId = backup.optString("storeId", "store01").trim().take(80).ifBlank { "store01" }
     val engineer = JSONObject()
       .put("cloudflareTunnelToken", token)
       .put("publicUrl", publicUrl)
+      .put("redirectServerUrl", redirectServerUrl)
+      .put("storeId", storeId)
       .put("storeName", storeName)
 
     val store = LocalStore(context)
@@ -129,7 +136,8 @@ internal object UsbBackupRestore {
     store.saveMenu(restoredMenu)
     store.saveEngineerConfig(engineer)
     JSONObject().put("ok", true).put("storeName", storeName).put("cloudflareToken", token)
-      .put("publicUrl", publicUrl).put("menuCategoryCount", restoredMenu.optJSONArray("categories")?.length() ?: 0)
+      .put("publicUrl", publicUrl).put("redirectServerUrl", redirectServerUrl).put("storeId", storeId)
+      .put("menuCategoryCount", restoredMenu.optJSONArray("categories")?.length() ?: 0)
       .put("hasSharedFolderAccess", SafSync.hasAccess(context)).put("backupFolderUri", uri.toString())
     } catch (e: Exception) {
       Log.w(TAG, "USB backup restore failed", e)

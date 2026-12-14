@@ -1,0 +1,239 @@
+package com.orangepos.nativehelper
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.util.Log
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletionService
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** LAN sync client for the independent POS host contract. It never writes imported menus back. */
+internal object LanPosSync {
+  private const val TAG = "OrangePOSLanSync"
+  private const val PREFS = "orangepos_remote_helper"
+  private const val HOST_KEY = "lan_pos_host_ip"
+  private const val STATUS_KEY = "lan_pos_status"
+  private const val LAST_SYNC_KEY = "lan_pos_last_sync_at"
+  private const val FAILURES_KEY = "lan_pos_failures"
+  private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+  private val scanning = AtomicBoolean(false)
+  private val scanExecutor = Executors.newSingleThreadExecutor { task -> Thread(task, "OrangePOS-LAN-Host-Scan").apply { isDaemon = true } }
+  private val menuSyncing = AtomicBoolean(false)
+
+  private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+  fun enabled(context: Context): Boolean = LocalStore(context.applicationContext).engineerConfig().optBoolean("lanPosEnabled", false)
+  fun rememberedHost(context: Context): String = prefs(context).getString(HOST_KEY, "")?.takeIf(::isPrivateIpv4).orEmpty()
+  fun setHost(context: Context, host: String): Boolean {
+    val value = host.trim()
+    if (value.isNotEmpty() && !isPrivateIpv4(value)) return false
+    prefs(context).edit().putString(HOST_KEY, value).putInt(FAILURES_KEY, 0)
+      .putString(STATUS_KEY, if (value.isBlank()) "not_configured" else "saved").apply()
+    return true
+  }
+
+  fun status(context: Context): Map<String, Any?> {
+    val p = prefs(context)
+    return mapOf(
+      "enabled" to enabled(context),
+      "hostIp" to rememberedHost(context),
+      "status" to (p.getString(STATUS_KEY, "not_configured") ?: "not_configured"),
+      "lastSyncAt" to (p.getString(LAST_SYNC_KEY, "") ?: ""),
+      "scanning" to scanning.get(),
+    )
+  }
+
+  fun startScan(context: Context): Boolean {
+    if (!scanning.compareAndSet(false, true)) return false
+    prefs(context).edit().putString(STATUS_KEY, "searching").apply()
+    val app = context.applicationContext
+    scanExecutor.execute {
+      try {
+        val network = currentWifiSubnet(app)
+        if (network == null) {
+          prefs(app).edit().putString(STATUS_KEY, "wifi_unavailable").apply()
+          return@execute
+        }
+        val ips = network.hosts.filter { it != network.localIp }
+        val executor = Executors.newFixedThreadPool(96)
+        try {
+          val completion: CompletionService<Pair<String, JSONObject?>> = ExecutorCompletionService(executor)
+          ips.forEach { ip -> completion.submit(Callable { ip to readMenu(ip, 350, 350) }) }
+          val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2400)
+          var remaining = ips.size
+          while (remaining > 0 && System.nanoTime() < deadline) {
+            val future = completion.poll(80, TimeUnit.MILLISECONDS) ?: continue
+            remaining--
+            val result = runCatching { future.get() }.getOrNull() ?: continue
+            val (ip, menu) = result
+            if (menu != null) {
+              if (setHost(app, ip)) {
+                applyMenu(app, menu)
+                prefs(app).edit().putString(STATUS_KEY, "connected").putString(LAST_SYNC_KEY, java.time.Instant.now().toString()).apply()
+              }
+              return@execute
+            }
+          }
+          prefs(app).edit().putString(STATUS_KEY, "not_found").apply()
+        } finally {
+          executor.shutdownNow()
+        }
+      } catch (error: Exception) {
+        Log.w(TAG, "LAN host scan failed", error)
+        prefs(app).edit().putString(STATUS_KEY, "scan_error").apply()
+      } finally {
+        scanning.set(false)
+      }
+    }
+    return true
+  }
+
+  /** A single saved-host probe; two consecutive failures trigger one bounded subnet scan. */
+  fun syncMenu(context: Context): Boolean {
+    if (!enabled(context) || !LocalStore(context.applicationContext).dualModeEnabled() || !menuSyncing.compareAndSet(false, true)) return false
+    val app = context.applicationContext
+    try {
+      val host = rememberedHost(app)
+      if (host.isBlank()) {
+        startScan(app)
+        return false
+      }
+      val menu = readMenu(host, 650, 750)
+      if (menu == null) {
+        val count = prefs(app).getInt(FAILURES_KEY, 0) + 1
+        prefs(app).edit().putInt(FAILURES_KEY, count).putString(STATUS_KEY, "connection_failed").apply()
+        if (count >= 2) {
+          prefs(app).edit().putInt(FAILURES_KEY, 0).apply()
+          startScan(app)
+        }
+        return false
+      }
+      applyMenu(app, menu)
+      prefs(app).edit().putInt(FAILURES_KEY, 0).putString(STATUS_KEY, "connected")
+        .putString(LAST_SYNC_KEY, java.time.Instant.now().toString()).apply()
+      return true
+    } catch (error: Exception) {
+      Log.w(TAG, "LAN menu refresh failed", error)
+      return false
+    } finally {
+      menuSyncing.set(false)
+    }
+  }
+
+  fun sendOrder(context: Context, order: JSONObject): Boolean {
+    if (!enabled(context)) return false
+    val host = rememberedHost(context)
+    if (host.isBlank()) { startScan(context); return false }
+    val canonical = SafSync.canonicalOrderPayload(context, order) ?: return false
+    return postJson(context.applicationContext, host, "/api/lan/incoming-order", canonical)
+  }
+
+  fun sendMenu(context: Context, menu: JSONObject): Boolean {
+    if (!enabled(context)) return false
+    val host = rememberedHost(context)
+    if (host.isBlank()) { startScan(context); return false }
+    val canonical = SafSync.canonicalMenu(menu, "hq", LocalStore(context).menu()) ?: return false
+    return postJson(context.applicationContext, host, "/api/lan/incoming-menu", canonical)
+  }
+
+  private fun applyMenu(context: Context, source: JSONObject) {
+    val canonical = SafSync.canonicalMenu(source, "pos", LocalStore(context).menu()) ?: return
+    // Import is deliberately one-way; saving the canonical menu does not create an HQ event.
+    LocalStore(context).saveMenu(canonical)
+  }
+
+  private fun readMenu(host: String, connectMs: Int, readMs: Int): JSONObject? {
+    if (!isPrivateIpv4(host)) return null
+    val connection = (URL("http://$host:8899/api/lan/menu-sync").openConnection() as HttpURLConnection).apply {
+      requestMethod = "GET"
+      connectTimeout = connectMs
+      readTimeout = readMs
+      useCaches = false
+      setRequestProperty("Accept", "application/json")
+      setRequestProperty("Cache-Control", "no-store")
+    }
+    return try {
+      if (connection.responseCode !in 200..299) return null
+      val bytes = connection.inputStream.use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+          val count = input.read(buffer)
+          if (count < 0) break
+          total += count
+          if (total > MAX_RESPONSE_BYTES) return null
+          out.write(buffer, 0, count)
+        }
+        out.toByteArray()
+      }
+      val result = JSONObject(String(bytes, StandardCharsets.UTF_8))
+      SafSync.canonicalMenu(result, "pos", null)?.let { result }
+    } catch (_: Exception) { null }
+    finally { connection.disconnect() }
+  }
+
+  private fun postJson(context: Context, host: String, path: String, body: JSONObject): Boolean {
+    if (!isPrivateIpv4(host)) return false
+    val connection = (URL("http://$host:8899$path").openConnection() as HttpURLConnection).apply {
+      requestMethod = "POST"
+      connectTimeout = 1200
+      readTimeout = 1800
+      doOutput = true
+      useCaches = false
+      setRequestProperty("Content-Type", "application/json; charset=utf-8")
+      setRequestProperty("Accept", "application/json")
+    }
+    return try {
+      val bytes = body.toString().toByteArray(StandardCharsets.UTF_8)
+      if (bytes.size > MAX_RESPONSE_BYTES) return false
+      connection.outputStream.use { it.write(bytes) }
+      val ok = connection.responseCode in 200..299
+      if (ok) prefs(context).edit().putInt(FAILURES_KEY, 0).apply() else notePostFailure(context)
+      ok
+    } catch (error: Exception) {
+      Log.w(TAG, "LAN POST $path failed", error)
+      notePostFailure(context)
+      false
+    } finally { connection.disconnect() }
+  }
+
+  private fun notePostFailure(context: Context) {
+    val p = prefs(context)
+    val failures = p.getInt(FAILURES_KEY, 0) + 1
+    p.edit().putInt(FAILURES_KEY, if (failures >= 2) 0 else failures).putString(STATUS_KEY, "connection_failed").apply()
+    if (failures >= 2) startScan(context)
+  }
+
+  private data class WifiSubnet(val localIp: String, val hosts: List<String>)
+  @Suppress("DEPRECATION")
+  private fun currentWifiSubnet(context: Context): WifiSubnet? {
+    val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+    val dhcp = wifi.dhcpInfo ?: return null
+    val ip = dhcp.ipAddress
+    val mask = dhcp.netmask
+    if (ip == 0 || mask == 0) return null
+    val local = ipv4(ip)
+    val octets = local.split('.').map { it.toInt() }
+    val hosts = (1..254).map { "${octets[0]}.${octets[1]}.${octets[2]}.$it" }.filter { it != local && isPrivateIpv4(it) }
+    return WifiSubnet(local, hosts)
+  }
+
+  private fun ipv4(rawLittleEndian: Int): String = listOf(rawLittleEndian and 0xff, rawLittleEndian ushr 8 and 0xff, rawLittleEndian ushr 16 and 0xff, rawLittleEndian ushr 24 and 0xff).joinToString(".")
+
+  private fun isPrivateIpv4(value: String): Boolean {
+    val bytes = value.split('.').takeIf { it.size == 4 }?.map { it.toIntOrNull() ?: return false } ?: return false
+    if (bytes.any { it !in 0..255 }) return false
+    return bytes[0] == 10 || (bytes[0] == 172 && bytes[1] in 16..31) || (bytes[0] == 192 && bytes[1] == 168)
+  }
+}

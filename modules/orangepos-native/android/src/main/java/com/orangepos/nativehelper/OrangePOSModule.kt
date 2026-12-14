@@ -1,11 +1,20 @@
 package com.orangepos.nativehelper
 
+import android.content.ComponentName
 import android.content.Intent
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.Settings
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.net.Socket
+import java.util.Collections
 
 class OrangePOSModule : Module() {
   private val context get() = appContext.reactContext?.applicationContext
@@ -24,6 +33,21 @@ class OrangePOSModule : Module() {
       true
     }
 
+    Function("reconnectTunnel") {
+      OrangePOSServerService.requestTunnelReconnect(context)
+      true
+    }
+
+    Function("previewOrderSound") { sound: String ->
+      OrangePOSServerService.previewOrderAlert(context, sound)
+      true
+    }
+
+    Function("previewDeliveryTestAlert") {
+      OrangePOSServerService.announceDeliveryTest(context)
+      true
+    }
+
     Function("getPendingOrders") {
       jsonArrayToList(LocalStore(context).pending())
     }
@@ -32,16 +56,45 @@ class OrangePOSModule : Module() {
       jsonArrayToList(LocalStore(context).history())
     }
 
+    Function("recordPrintedTestOrder") { order: Map<String, Any?> ->
+      LocalStore(context).recordPrintedTestOrder(mapToJsonObject(order))
+    }
+
+    Function("recordPrintedDeliveryOrder") { order: Map<String, Any?> ->
+      LocalStore(context).recordPrintedDeliveryOrder(mapToJsonObject(order))?.let(::jsonObjectToMap)
+    }
+
+    Function("markReprintPrintSubmitted") { id: String ->
+      LocalStore(context).markReprintPrintSubmitted(id)
+    }
+
+    Function("markDeliverySnapshotPrintSubmitted") { id: String ->
+      LocalStore(context).markDeliverySnapshotPrintSubmitted(id)
+    }
+
+    Function("claimLatestPrintedDeliverySnapshot") {
+      LocalStore(context).claimLatestPrintedDeliverySnapshot()?.let(::jsonObjectToMap)
+    }
+
+    Function("releaseLatestPrintedDeliverySnapshotClaim") { claimId: String ->
+      LocalStore(context).releaseLatestPrintedDeliverySnapshotClaim(claimId)
+      true
+    }
+
     Function("acceptOrder") { id: String ->
       if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@Function false
       val store = LocalStore(context)
       val order = store.order(id) ?: return@Function false
-      if (order.optString("status") !in setOf("pending", "preparing", "ready")) return@Function false
-      // The host-side JSON is created only after the employee explicitly accepts or re-sends.
-      val hostOrder = JSONObject(order.toString())
-      if (hostOrder.optString("status") == "pending") hostOrder.put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
-      if (!SafSync.writeIncomingOrder(context, hostOrder)) return@Function false
-      if (order.optString("status") == "pending") store.updateStatus(id, "preparing") != null else true
+      if (order.optString("status") != "pending") return@Function false
+      val accepted = JSONObject(order.toString()).put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
+      if (store.operationMode() == "dual" && !SafSync.writeIncomingOrder(context, accepted)) return@Function false
+      val updated = store.updateStatus(id, "preparing") ?: return@Function false
+      val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
+      if (invoiceOrder.has("invoiceStatus")) {
+        store.saveInvoiceResult(invoiceOrder)
+        if (store.operationMode() == "dual") SafSync.writeIncomingOrder(context, invoiceOrder)
+      }
+      true
     }
 
     Function("rejectOrder") { id: String, blockPhone: Boolean ->
@@ -50,12 +103,20 @@ class OrangePOSModule : Module() {
     }
 
     Function("setOrderStatus") { id: String, status: String ->
-      if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}")) || status !in setOf("preparing", "ready", "rejected")) {
+      if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}")) || status !in setOf("preparing", "ready", "rejected", "cancelled")) {
         mapOf("ok" to false, "error" to "invalid_order_or_status")
       } else {
-        val order = LocalStore(context).updateStatus(id, status)
+        val store = LocalStore(context)
+        val order = store.updateStatus(id, status)
         if (order == null) mapOf("ok" to false, "error" to "order_not_found_or_invalid_transition")
-        else mapOf("ok" to true, "order" to jsonObjectToMap(order))
+        else {
+          val voidResult = if (status in setOf("cancelled", "canceled")) EInvoiceService.voidIfIssued(context, order, "訂單取消") else org.json.JSONObject().put("ok", true)
+          val resultOrder = if (status in setOf("cancelled", "canceled")) JSONObject(order.toString()).put("invoiceStatus", voidResult.optString("invoiceStatus", "not_issued")).also { updated ->
+            if (voidResult.has("error")) updated.put("invoiceError", voidResult.optString("error"))
+            store.saveInvoiceResult(updated)
+          } else order
+          mapOf("ok" to true, "order" to jsonObjectToMap(resultOrder), "invoiceVoid" to jsonObjectToMap(voidResult))
+        }
       }
     }
 
@@ -93,6 +154,15 @@ class OrangePOSModule : Module() {
       jsonObjectToMap(SafSync.test(context))
     }
 
+    Function("scanLanPosHost") {
+      LanPosSync.startScan(context)
+      LanPosSync.status(context)
+    }
+
+    Function("getLanPosStatus") {
+      LanPosSync.status(context)
+    }
+
     Function("saveEngineerConfig") { config: Map<String, Any?> ->
       // The tunnel token remains in app-private storage and is never written to the POS host folder.
       val json = mapToJsonObject(config)
@@ -101,16 +171,29 @@ class OrangePOSModule : Module() {
       json.put("cloudflareTunnelToken", token)
       // The authoritative folder grant is the persisted SAF URI, not a URI supplied by JavaScript.
       json.put("folderUri", SafSync.folderUri(context)?.toString() ?: "")
+      if (!json.has("stealthModeEnabled")) json.put("stealthModeEnabled", LocalStore(context).engineerConfig().optBoolean("stealthModeEnabled", false))
+      val configuredHost = json.optString("lanPosHostIp", "").trim()
+      if (configuredHost.isNotBlank() && !LanPosSync.setHost(context, configuredHost)) throw IllegalArgumentException("lan_pos_ip_must_be_private_ipv4")
       LocalStore(context).saveEngineerConfig(json)
+      applyLauncherIconVisibility(context, json.optBoolean("stealthModeEnabled", false))
+      OrangePOSServerService.reconcileNetworkService(context)
       mapOf("saved" to true, "hasTunnelToken" to token.isNotBlank())
     }
 
     Function("getEngineerConfig") {
       val saved = LocalStore(context).engineerConfig()
+      applyLauncherIconVisibility(context, saved.optBoolean("stealthModeEnabled", false))
       val result = jsonObjectToMap(saved).toMutableMap()
       result["cloudflareToken"] = saved.optString("cloudflareTunnelToken", saved.optString("cloudflareToken"))
       result["folderUri"] = SafSync.folderUri(context)?.toString() ?: ""
       result["backupFolderUri"] = UsbBackupRestore.folderUri(context)?.toString() ?: ""
+      result["lanPosHostIp"] = LanPosSync.rememberedHost(context)
+      result["lanPosStatus"] = LanPosSync.status(context)
+      result["latestTunnelUrl"] = OrangePOSServerService.latestTunnelUrl
+      result["tunnelReportStatus"] = OrangePOSServerService.tunnelReportStatus
+      result["tunnelReportAt"] = OrangePOSServerService.tunnelReportAt
+      result["tunnelReportMessage"] = OrangePOSServerService.tunnelReportMessage
+      result["tunnelLogTail"] = OrangePOSServerService.tunnelLogTail
       result
     }
 
@@ -122,10 +205,129 @@ class OrangePOSModule : Module() {
         }
       } catch (_: Exception) { false }
     }
+
+    Function("getLanBaseUrl") {
+      runCatching {
+        val address = Collections.list(NetworkInterface.getNetworkInterfaces())
+          .asSequence()
+          .filter { it.isUp && !it.isLoopback }
+          .flatMap { Collections.list(it.inetAddresses).asSequence() }
+          .filterIsInstance<Inet4Address>()
+          .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress && it.isSiteLocalAddress }
+          ?.hostAddress
+        address?.let { "http://$it:8080" } ?: ""
+      }.getOrDefault("")
+    }
+
+    Function("getLocalOperations") {
+      jsonObjectToMap(LocalStore(context).localOperations())
+    }
+
+    Function("saveLocalOperations") { config: Map<String, Any?> ->
+      jsonObjectToMap(LocalStore(context).saveLocalOperations(mapToJsonObject(config)))
+    }
+
+    Function("getDeliveryReport") { platform: String, fromDate: String, toDate: String, search: String ->
+      jsonObjectToMap(LocalStore(context).deliveryReport(platform, fromDate, toDate, search))
+    }
+
+    Function("getDeliverySnapshot") { orderId: String ->
+      LocalStore(context).deliverySnapshot(orderId)?.let(::jsonObjectToMap)
+    }
+
+    Function("saveDeliveryCommissionRates") { uberRate: Double, foodpandaRate: Double ->
+      jsonObjectToMap(LocalStore(context).saveDeliveryCommissionRates(uberRate, foodpandaRate))
+    }
+
+    Function("exportDeliveryReportCsv") { platform: String, fromDate: String, toDate: String, search: String ->
+      val report = LocalStore(context).deliveryReport(platform, fromDate, toDate, search)
+      if (!report.optBoolean("ok")) return@Function jsonObjectToMap(report)
+      val fileName = "OrangePOS_delivery_${platform}_${fromDate}_${toDate}_${System.currentTimeMillis()}.csv"
+      val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+        put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/OrangePOS/Reports")
+          put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+      }
+      var uri: android.net.Uri? = null
+      try {
+        uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+          ?: return@Function mapOf("ok" to false, "error" to "csv_destination_unavailable")
+        val csv = report.optString("csv")
+        context.contentResolver.openOutputStream(uri, "w")?.use { output -> output.write(csv.toByteArray(Charsets.UTF_8)) }
+          ?: throw IllegalStateException("csv_output_stream_unavailable")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        }
+        mapOf("ok" to true, "fileName" to fileName, "uri" to uri.toString(), "rowCount" to (report.optJSONArray("orders")?.length() ?: 0))
+      } catch (error: Exception) {
+        uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        mapOf("ok" to false, "error" to (error.message ?: "csv_export_failed"))
+      }
+    }
+
+    Function("getLicenseStatus") {
+      jsonObjectToMap(LocalStore(context).licenseStatus())
+    }
+
+    Function("getInvoiceQuotaWarnings") {
+      jsonObjectToMap(EInvoiceService.quotaWarnings(context))
+    }
+
+
+    Function("openAccessibilitySettings") {
+      runCatching {
+        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+      }.getOrDefault(false)
+    }
+
+    Function("isDeliveryAccessibilityEnabled") {
+      val manager = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
+      val expected = "${context.packageName}/${DeliveryOrderAccessibilityService::class.java.name}"
+      manager.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        .any { info -> info.resolveInfo.serviceInfo.let { service -> "${service.packageName}/${service.name}" == expected } }
+    }
+
+    Function("openAppDetailsSettings") {
+      runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:${context.packageName}"))
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        true
+      }.getOrDefault(false)
+    }
+
+    Function("openBatteryOptimizationSettings") {
+      runCatching {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) else Intent(Settings.ACTION_SETTINGS)
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+      }.getOrDefault(false)
+    }
+
+    Function("isIgnoringBatteryOptimizations") {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) true
+      else {
+        val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        powerManager.isIgnoringBatteryOptimizations(context.packageName)
+      }
+    }
   }
 
   private fun jsonArrayToList(value: JSONArray): List<Map<String, Any?>> =
     (0 until value.length()).mapNotNull { value.optJSONObject(it)?.let(::jsonObjectToMap) }
+
+  private fun applyLauncherIconVisibility(context: android.content.Context, hidden: Boolean) {
+    val component = ComponentName(context.packageName, "${context.packageName}.LauncherAlias")
+    context.packageManager.setComponentEnabledSetting(
+      component,
+      if (hidden) android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED else android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+      android.content.pm.PackageManager.DONT_KILL_APP,
+    )
+  }
 
   private fun jsonObjectToMap(value: JSONObject): Map<String, Any?> {
     val output = mutableMapOf<String, Any?>()

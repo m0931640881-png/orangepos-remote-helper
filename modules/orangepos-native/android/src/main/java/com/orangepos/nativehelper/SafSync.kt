@@ -4,20 +4,46 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 internal object SafSync {
   private const val TAG = "OrangePOSSaf"
   private const val PREFS = "orangepos_remote_helper"
   private const val URI_KEY = "shared_folder_tree_uri"
+  private const val MAX_MENU_BYTES = 10 * 1_048_576
+  private val BACKUP_NAME_PATTERN = Regex("^OrangePOS_FullBackup_(\\d{8})_(\\d{4})\\.json$", RegexOption.IGNORE_CASE)
 
   fun folderUri(context: Context): Uri? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(URI_KEY, null)?.let(Uri::parse)
   fun saveFolderUri(context: Context, uri: Uri) { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(URI_KEY, uri.toString()).apply() }
   fun hasAccess(context: Context): Boolean = runCatching { folder(context) != null }.getOrDefault(false)
   private fun folder(context: Context): DocumentFile? = folderUri(context)?.let { DocumentFile.fromTreeUri(context, it) }?.takeIf { it.exists() && it.isDirectory && it.canRead() }
+  private fun backupTimestamp(file: DocumentFile): Long? {
+    val match = BACKUP_NAME_PATTERN.matchEntire(file.name ?: return null) ?: return null
+    val localTimestamp = "${match.groupValues[1]}_${match.groupValues[2]}"
+    return runCatching {
+      LocalDateTime.parse(localTimestamp, DateTimeFormatter.ofPattern("uuuuMMdd_HHmm"))
+        .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    }.getOrNull()
+  }
+
+  private fun menuSourceFile(context: Context, root: DocumentFile): DocumentFile? {
+    root.findFile("menu_sync.json")?.takeIf { it.isFile && it.canRead() && it.length() <= MAX_MENU_BYTES }?.let { return it }
+    val backups = root.listFiles()
+      .filter { it.isFile && it.canRead() && it.length() in 1..MAX_MENU_BYTES }
+      .mapNotNull { file -> backupTimestamp(file)?.let { file to it } }
+    val now = System.currentTimeMillis()
+    val notFutureDated = backups.filter { it.second <= now + 10 * 60_000L }
+    val selected = notFutureDated.maxByOrNull { it.second }
+    return selected?.first
+  }
   private fun readBounded(context: Context, file: DocumentFile, limit: Int): String? {
     val input = context.contentResolver.openInputStream(file.uri) ?: return null
     input.use { source ->
@@ -31,40 +57,407 @@ internal object SafSync {
     }
   }
 
+  private fun menuProjection(source: JSONObject): JSONObject? {
+    val candidates = listOfNotNull(source.optJSONObject("payload")?.optJSONObject("state"), source.optJSONObject("state"), source.optJSONObject("data"), source.optJSONObject("menu"), source)
+    val state = candidates.firstOrNull { it.optJSONArray("categories") != null } ?: return null
+    return canonicalMenu(state, "pos", source)
+  }
+
+  /** Project any supported legacy/editor input onto the POS-owned canonical menu dictionary. */
+  fun canonicalMenu(source: JSONObject, defaultUpdatedBy: String = "pos", fallback: JSONObject? = null): JSONObject? {
+    return try {
+      val wrappers = listOfNotNull(source.optJSONObject("payload")?.optJSONObject("state"), source.optJSONObject("state"), source.optJSONObject("data"), source.optJSONObject("menu"), source)
+      val state = wrappers.firstOrNull { it.optJSONArray("categories") != null } ?: return null
+      val sourceCategories = state.optJSONArray("categories") ?: return null
+      val previous = fallback ?: JSONObject()
+      val sourceItems = state.optJSONArray("items") ?: state.optJSONArray("products") ?: JSONArray()
+      val sourceGroups = state.optJSONArray("modifierGroups") ?: state.optJSONArray("groups") ?: JSONArray()
+      val categories = JSONArray()
+      val categoryIds = mutableSetOf<String>()
+      for (index in 0 until sourceCategories.length()) {
+        val original = sourceCategories.optJSONObject(index) ?: return null
+        val id = original.optString("id", original.optString("categoryId")).trim()
+        val name = original.optString("name", original.optString("label")).trim()
+        if (id.isBlank() || name.isBlank() || !categoryIds.add(id)) return null
+        categories.put(JSONObject().put("id", id).put("name", name)
+          .put("sortOrder", original.optInt("sortOrder", original.optInt("sort", index + 1))))
+      }
+      val items = JSONArray()
+      val seenItems = mutableSetOf<String>()
+      val nestedItems = sourceItems.length() == 0
+      for (ci in 0 until sourceCategories.length()) {
+        val category = sourceCategories.optJSONObject(ci) ?: continue
+        val categoryId = category.optString("id", category.optString("categoryId"))
+        val candidates = if (nestedItems) {
+          category.optJSONArray("items") ?: category.optJSONArray("products") ?: category.optJSONArray("menuItems") ?: JSONArray()
+        } else JSONArray().also { matched ->
+          for (index in 0 until sourceItems.length()) {
+            val item = sourceItems.optJSONObject(index) ?: continue
+            if (item.optString("categoryId") == categoryId || item.optString("category") == category.optString("name")) matched.put(item)
+          }
+        }
+        for (index in 0 until candidates.length()) {
+          val item = candidates.optJSONObject(index) ?: return null
+          val id = item.optString("id", item.optString("itemId", item.optString("productId"))).trim()
+          val name = item.optString("name", item.optString("productName")).trim()
+          val price = item.optDouble("price", item.optDouble("unitPrice", 0.0))
+          if (id.isBlank() || name.isBlank() || !price.isFinite() || price < 0 || !seenItems.add(id)) return null
+          val groupIds = item.optJSONArray("modifierGroupIds") ?: JSONArray()
+          val refs = JSONArray()
+          for (gi in 0 until groupIds.length()) if (groupIds.optString(gi).isNotBlank()) refs.put(groupIds.optString(gi))
+          if (refs.length() == 0) {
+            val embedded = item.optJSONArray("options") ?: item.optJSONArray("modifierGroups") ?: JSONArray()
+            for (gi in 0 until embedded.length()) {
+              val group = embedded.optJSONObject(gi) ?: continue
+              val groupId = group.optString("id", "${id}-group-$gi")
+              if (groupId.isNotBlank()) refs.put(groupId)
+            }
+          }
+          val available = item.optBoolean("available", item.optBoolean("active", !item.optBoolean("soldOut", item.optBoolean("unavailable", false)))) &&
+            !item.optBoolean("soldOut", false) && !item.optBoolean("unavailable", false)
+          items.put(JSONObject().put("id", id).put("categoryId", item.optString("categoryId", categoryId))
+            .put("name", name).put("price", price)
+            .put("isMarketPrice", item.optBoolean("isMarketPrice", item.optBoolean("isVariablePrice", item.optBoolean("timePrice", false))))
+            .put("kitchenPrinter", item.optString("kitchenPrinter", item.optString("kitchenStation", item.optString("kitchen", ""))))
+            .put("printLabel", item.optBoolean("printLabel", item.optBoolean("printLabels", item.optBoolean("printSticker", true))))
+            .put("available", available).put("modifierGroupIds", refs))
+        }
+      }
+      // Top-level items not linked to a category are retained with an empty categoryId.
+      if (!nestedItems) for (index in 0 until sourceItems.length()) {
+        val item = sourceItems.optJSONObject(index) ?: continue
+        val id = item.optString("id", item.optString("itemId", item.optString("productId"))).trim()
+        if (id.isBlank() || id in seenItems) continue
+        val name = item.optString("name").trim()
+        val price = item.optDouble("price", 0.0)
+        if (name.isBlank() || !price.isFinite() || price < 0) return null
+        val available = item.optBoolean("available", item.optBoolean("active", !item.optBoolean("soldOut", item.optBoolean("unavailable", false)))) &&
+          !item.optBoolean("soldOut", false) && !item.optBoolean("unavailable", false)
+        items.put(JSONObject().put("id", id).put("categoryId", item.optString("categoryId").ifBlank { "" })
+          .put("name", name).put("price", price)
+          .put("isMarketPrice", item.optBoolean("isMarketPrice", item.optBoolean("isVariablePrice", item.optBoolean("timePrice", false))))
+          .put("kitchenPrinter", item.optString("kitchenPrinter", item.optString("kitchenStation", "")))
+          .put("printLabel", item.optBoolean("printLabel", item.optBoolean("printLabels", true))).put("available", available)
+          .put("modifierGroupIds", JSONArray(item.optJSONArray("modifierGroupIds")?.toString() ?: "[]")))
+      }
+      val groupMap = linkedMapOf<String, JSONObject>()
+      fun addGroup(group: JSONObject, fallbackId: String = "") {
+        val id = group.optString("id", group.optString("groupId", fallbackId)).trim()
+        val name = group.optString("name", group.optString("title")).trim()
+        if (id.isBlank() || name.isBlank() || groupMap.containsKey(id)) return
+        val choices = group.optJSONArray("options") ?: group.optJSONArray("choices") ?: JSONArray()
+        val options = JSONArray()
+        for (oi in 0 until choices.length()) {
+          val choice = choices.optJSONObject(oi) ?: continue
+          val optionName = choice.optString("name", choice.optString("label")).trim()
+          if (optionName.isBlank()) continue
+          val optionId = choice.optString("id", choice.optString("optionId", "$id-option-$oi")).ifBlank { "$id-option-$oi" }
+          val optionPrice = choice.optDouble("price", choice.optDouble("extraPrice", 0.0))
+          if (!optionPrice.isFinite() || optionPrice < 0) continue
+          options.put(JSONObject().put("id", optionId).put("name", optionName).put("price", optionPrice))
+        }
+        groupMap[id] = JSONObject().put("id", id).put("name", name)
+          .put("required", group.optBoolean("required", group.optInt("min", group.optInt("minSelect", 0)) > 0))
+          .put("maxSelect", group.optInt("maxSelect", group.optInt("max", 1)).coerceAtLeast(0)).put("options", options)
+      }
+      for (index in 0 until sourceGroups.length()) sourceGroups.optJSONObject(index)?.let { addGroup(it) }
+      for (index in 0 until sourceItems.length()) {
+        val item = sourceItems.optJSONObject(index) ?: continue
+        val groups = item.optJSONArray("modifierGroups") ?: item.optJSONArray("options") ?: JSONArray()
+        for (gi in 0 until groups.length()) groups.optJSONObject(gi)?.let { addGroup(it, "${item.optString("id", "item")}-group-$gi") }
+      }
+      val modifierGroups = JSONArray().also { out -> groupMap.values.forEach(out::put) }
+      val addonsSource = state.optJSONArray("addons") ?: state.optJSONArray("orderExtras") ?: JSONArray()
+      val addons = JSONArray()
+      for (index in 0 until addonsSource.length()) {
+        val addon = addonsSource.optJSONObject(index) ?: return null
+        val id = addon.optString("id", addon.optString("orderExtraId")).trim()
+        val name = addon.optString("name", addon.optString("label")).trim()
+        val price = addon.optDouble("price", 0.0)
+        if (id.isBlank() || name.isBlank() || !price.isFinite() || price < 0) return null
+        addons.put(JSONObject().put("id", id).put("name", name).put("price", price))
+      }
+      fun stringArray(current: JSONArray?, old: JSONArray?): JSONArray {
+        val src = current ?: old ?: JSONArray()
+        val out = JSONArray(); val seen = mutableSetOf<String>()
+        for (i in 0 until src.length()) {
+          val value = src.opt(i)
+          val text = if (value is JSONObject) value.optString("name", value.optString("number", value.optString("tableNumber"))) else value?.toString().orEmpty()
+          if (text.isNotBlank() && seen.add(text)) out.put(text)
+        }
+        return out
+      }
+      val updatedByRaw = state.optString("updatedBy", defaultUpdatedBy)
+      val updatedBy = if (updatedByRaw in setOf("pos", "hq")) updatedByRaw else defaultUpdatedBy
+      val updatedRaw = state.opt("updatedAt")
+      val updatedAt = when (updatedRaw) {
+        is Number -> updatedRaw.toLong()
+        is String -> updatedRaw.toLongOrNull() ?: runCatching { Instant.parse(updatedRaw).toEpochMilli() }.getOrDefault(System.currentTimeMillis())
+        else -> state.optLong("version", System.currentTimeMillis())
+      }
+      JSONObject().put("updatedAt", updatedAt).put("updatedBy", updatedBy)
+        .put("tables", stringArray(state.optJSONArray("tables"), previous.optJSONArray("tables")))
+        .put("kitchenPrinters", stringArray(state.optJSONArray("kitchenPrinters"), previous.optJSONArray("kitchenPrinters")))
+        .put("categories", categories).put("items", items).put("modifierGroups", modifierGroups).put("addons", addons)
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not canonicalize menu dictionary", error)
+      null
+    }
+  }
+
+  private fun productCount(menu: JSONObject): Int {
+    menu.optJSONArray("items")?.let { return it.length() }
+    menu.optJSONArray("products")?.let { return it.length() }
+    val categories = menu.optJSONArray("categories") ?: return 0
+    return (0 until categories.length()).sumOf { i ->
+      val category = categories.optJSONObject(i) ?: return@sumOf 0
+      (category.optJSONArray("items") ?: category.optJSONArray("products") ?: category.optJSONArray("menuItems"))?.length() ?: 0
+    }
+  }
+
   fun test(context: Context): JSONObject {
     val uri = folderUri(context) ?: return JSONObject().put("ok", false).put("error", "folder_not_selected")
     val root = folder(context) ?: return JSONObject().put("ok", false).put("error", "folder_permission_unavailable")
-    val menuFile = root.findFile("menu_sync.json")?.takeIf { it.isFile && it.canRead() }
-    val menuReadable = menuFile?.let { it.length() <= 1_048_576 && readBounded(context, it, 1_048_576) != null } ?: false
+    val menuFile = menuSourceFile(context, root)
+    val text = menuFile?.takeIf { it.length() <= MAX_MENU_BYTES }?.let { readBounded(context, it, MAX_MENU_BYTES) }
+    val parsed = text?.let { runCatching { menuProjection(JSONObject(it)) }.getOrNull() }
+    val menuReadable = parsed != null
     return JSONObject().put("ok", true).put("uri", uri.toString()).put("displayName", root.name ?: "OrangePOS")
       .put("canRead", root.canRead()).put("canWrite", root.canWrite()).put("menuFileFound", menuFile != null)
-      .put("menuReadable", menuReadable)
+      .put("menuSourceFile", menuFile?.name ?: "")
+      .put("menuReadable", menuReadable).put("menuBytes", menuFile?.length() ?: 0)
+      .put("menuCategoryCount", parsed?.optJSONArray("categories")?.length() ?: 0)
+      .put("menuProductCount", parsed?.let(::productCount) ?: 0)
+      .put("menuGroupCount", parsed?.optJSONArray("modifierGroups")?.length() ?: 0)
+  }
+
+  fun menuSyncPayload(editorMenu: JSONObject, settings: JSONObject, previousMenu: JSONObject): JSONObject? {
+    return try {
+      val editor = JSONObject(editorMenu.toString())
+      if (!editor.has("tables") && previousMenu.has("tables")) editor.put("tables", previousMenu.get("tables"))
+      if (!editor.has("kitchenPrinters") && previousMenu.has("kitchenPrinters")) editor.put("kitchenPrinters", previousMenu.get("kitchenPrinters"))
+      editor.put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")
+      val canonical = canonicalMenu(editor, "hq", previousMenu) ?: return null
+      // The canonical sync document contains menu dictionary keys only; operational metadata stays in settings.
+      canonical.put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not convert HQ menu to canonical format", error)
+      null
+    }
+  }
+
+  fun writeMenuSync(context: Context, menu: JSONObject): String? {
+    return try {
+      if (menu.toString().toByteArray(StandardCharsets.UTF_8).size > MAX_MENU_BYTES) return "menu_sync_too_large"
+      if (folderUri(context) == null) return "shared_folder_not_selected"
+      val root = folder(context) ?: return "shared_folder_permission_unavailable"
+      if (!root.canWrite()) return "shared_folder_read_only"
+      val matches = root.listFiles().filter { it.name == "incoming_menus" }
+      if (matches.size > 1) return "incoming_menus_duplicate_directories"
+      val invalidAlternative = root.listFiles().any { Regex("^incoming_menus(?:\\s+\\(\\d+\\))?$", RegexOption.IGNORE_CASE).matches(it.name.orEmpty()) && it.name != "incoming_menus" }
+      if (invalidAlternative) return "incoming_menus_duplicate_directory_detected"
+      val incoming = matches.singleOrNull() ?: root.createDirectory("incoming_menus") ?: return "incoming_menus_create_failed"
+      if (!incoming.isDirectory || !incoming.canWrite() || incoming.name != "incoming_menus") return "incoming_menus_unavailable"
+      incoming.listFiles().filter { it.isFile && it.name?.matches(Regex("menu_\\d+\\.json")) == true }.forEach { previous ->
+        if (!previous.delete()) Log.w(TAG, "Could not remove previous unread menu file ${previous.name}")
+      }
+      val fileName = "menu_${System.currentTimeMillis()}.json"
+      val target = incoming.createFile("application/json", fileName) ?: return "incoming_menu_create_failed"
+      if (!target.canWrite()) return "incoming_menu_read_only"
+      context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("last_incoming_menu_file", "incoming_menus/$fileName").apply()
+      val output = context.contentResolver.openOutputStream(target.uri, "wt") ?: return "menu_sync_open_failed"
+      output.bufferedWriter(StandardCharsets.UTF_8).use { it.write(menu.toString(2)); it.write("\n") }
+      context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove("menu_sync_sha256").apply()
+      null
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not write menu_sync.json to SAF directory", e)
+      "menu_sync_write_failed"
+    }
   }
 
   fun writeIncomingOrder(context: Context, order: JSONObject): Boolean {
     return try {
     val root = folder(context) ?: return false
-    val id = order.optString("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,80}")) } ?: return false
-    val incoming = root.findFile("incoming_orders")?.takeIf { it.isDirectory } ?: root.createDirectory("incoming_orders") ?: return false
-    val name = "order_$id.json"
+    val cleanOrder = cleanIncomingOrder(context, order) ?: return false
+    val id = cleanOrder.optString("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,50}")) } ?: return false
+    val entries = root.listFiles()
+    val exactMatches = entries.filter { it.name == "incoming_orders" }
+    val incoming = when {
+      exactMatches.size > 1 -> return false
+      exactMatches.size == 1 -> exactMatches.single().takeIf { it.isDirectory && it.canWrite() } ?: return false
+      entries.any { Regex("^incoming_orders(?:\\s+\\(\\d+\\))?$", RegexOption.IGNORE_CASE).matches(it.name.orEmpty()) } -> return false
+      else -> {
+        val created = root.createDirectory("incoming_orders") ?: return false
+        if (created.name != "incoming_orders" || !created.isDirectory || !created.canWrite()) {
+          runCatching { created.delete() }
+          return false
+        }
+        created
+      }
+    }
+    val timestamp = cleanOrder.optLong("createdAt", System.currentTimeMillis())
+    val name = "order_${id}_$timestamp.json"
     incoming.findFile(name)?.delete()
     val output = incoming.createFile("application/json", name) ?: return false
-    context.contentResolver.openOutputStream(output.uri, "wt")?.bufferedWriter(StandardCharsets.UTF_8)?.use { it.write(order.toString(2)) } ?: return false
+    context.contentResolver.openOutputStream(output.uri, "wt")?.bufferedWriter(StandardCharsets.UTF_8)?.use { it.write(cleanOrder.toString(2)); it.write("\n") } ?: return false
     true
     } catch (e: Exception) { Log.w(TAG, "Could not write incoming order to SAF directory", e); false }
   }
 
-  fun importMenuIfPresent(context: Context): Boolean {
+  private fun writeHostMenuSnapshot(context: Context, menu: JSONObject): String? {
+    return try {
+      val bytes = (menu.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
+      if (bytes.size > MAX_MENU_BYTES) return "menu_sync_too_large"
+      val root = folder(context) ?: return "shared_folder_permission_unavailable"
+      if (!root.canWrite()) return "shared_folder_read_only"
+      val matches = root.listFiles().filter { it.name == "menu_sync.json" }
+      if (matches.size > 1) return "menu_sync_duplicate_files"
+      val existing = matches.singleOrNull()
+      if (existing != null && !existing.isFile) return "menu_sync_invalid_file"
+      val target = existing ?: root.createFile("application/json", "menu_sync.json") ?: return "menu_sync_create_failed"
+      val output = context.contentResolver.openOutputStream(target.uri, "wt") ?: return "menu_sync_open_failed"
+      output.use { stream -> stream.write(bytes); stream.flush() }
+      val digest = MessageDigest.getInstance("SHA-256")
+        .digest("menu_sync.json\n${String(bytes, StandardCharsets.UTF_8)}".toByteArray(StandardCharsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+      context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("menu_sync_sha256", digest).apply()
+      null
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not publish host-compatible menu_sync.json", e)
+      "menu_sync_write_failed"
+    }
+  }
+
+  /** Write the requested HQ event and a host-readable snapshot. Importing menu_sync.json
+   * only updates the local menu; it never queues another HQ event, preventing echo loops.
+   */
+  fun writeMenuUpdate(context: Context, menu: JSONObject): String? {
+    var createdFile: DocumentFile? = null
+    return try {
+      val canonical = canonicalMenu(menu, "hq", LocalStore(context).menu()) ?: return "invalid_menu"
+      val bytes = (canonical.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
+      if (bytes.size > MAX_MENU_BYTES) return "menu_update_too_large"
+      val root = folder(context) ?: return "shared_folder_permission_unavailable"
+      if (!root.canWrite()) return "shared_folder_read_only"
+      val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+      val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+      if (prefs.getString("last_hq_menu_update_content_hash", null) == digest) return null
+      val entries = root.listFiles()
+      val exact = entries.filter { it.name == "incoming_menus" }
+      if (exact.size > 1) return "incoming_menus_duplicate_directories"
+      if (exact.isEmpty() && entries.any { Regex("^incoming_menus(?:\\s+\\(\\d+\\))?$", RegexOption.IGNORE_CASE).matches(it.name.orEmpty()) }) return "incoming_menus_duplicate_directory_detected"
+      val incoming = exact.singleOrNull() ?: root.createDirectory("incoming_menus") ?: return "incoming_menus_create_failed"
+      if (!incoming.isDirectory || !incoming.canWrite() || incoming.name != "incoming_menus") return "incoming_menus_unavailable"
+      var stamp = System.currentTimeMillis()
+      var name = "menu_$stamp.json"
+      while (incoming.findFile(name) != null) { stamp++; name = "menu_$stamp.json" }
+      val target = incoming.createFile("application/json", name) ?: return "menu_update_create_failed"
+      createdFile = target
+      val output = context.contentResolver.openOutputStream(target.uri, "wt") ?: return "menu_update_open_failed"
+      output.use { it.write(bytes); it.flush() }
+      val snapshotError = writeHostMenuSnapshot(context, canonical)
+      if (snapshotError != null) { runCatching { target.delete() }; return snapshotError }
+      prefs.edit().putString("last_hq_menu_update_content_hash", digest)
+        .putString("last_hq_menu_update_version", canonical.optLong("updatedAt").toString())
+        .putString("last_hq_menu_update_file", "incoming_menus/$name").apply()
+      null
+    } catch (error: Exception) {
+      runCatching { createdFile?.delete() }
+      Log.w(TAG, "Could not write canonical HQ menu to incoming_menus", error)
+      "menu_update_write_failed"
+    }
+  }
+
+  fun canonicalOrderPayload(context: Context, source: JSONObject): JSONObject? {
+    return try {
+      val id = source.optString("id", source.optString("orderId")).trim()
+      if (!id.matches(Regex("[A-Za-z0-9._:-]{1,80}"))) return null
+      val mode = source.optString("orderType").lowercase(java.util.Locale.ROOT)
+      val serviceMode = source.optString("serviceMode").lowercase(java.util.Locale.ROOT)
+      val orderType = when {
+        mode in setOf("dine_in", "takeout") -> mode
+        mode == "dine_in" || mode == "DINE_IN" -> "dine_in"
+        serviceMode == "instore_dinein" || mode == "dine_in" -> "dine_in"
+        else -> "takeout"
+      }
+      val createdRaw = source.opt("createdAt")
+      val createdAt = when (createdRaw) {
+        is Number -> createdRaw.toLong()
+        is String -> createdRaw.toLongOrNull() ?: runCatching { Instant.parse(createdRaw).toEpochMilli() }.getOrDefault(System.currentTimeMillis())
+        else -> System.currentTimeMillis()
+      }
+      val lines = source.optJSONArray("items") ?: return null
+      if (lines.length() !in 1..100) return null
+      val items = JSONArray()
+      var computedTotal = 0.0
+      for (index in 0 until lines.length()) {
+        val line = lines.optJSONObject(index) ?: return null
+        val itemId = line.optString("itemId", line.optString("productId", line.optString("id"))).trim()
+        val name = line.optString("name", line.optString("productName")).replace(Regex("[\\u0000-\\u001f\\u007f]"), " ").trim().take(200)
+        val quantity = line.optInt("quantity", line.optInt("qty", 0))
+        val price = line.optDouble("unitPrice", line.optDouble("price", Double.NaN))
+        if (itemId.isBlank() || name.isBlank() || quantity !in 1..99 || !price.isFinite() || price < 0) return null
+        val subtotal = price * quantity
+        if (!subtotal.isFinite()) return null
+        val modifiers = JSONArray()
+        val supplied = line.optJSONArray("modifiers") ?: line.optJSONArray("customizations") ?: line.optJSONArray("choices") ?: JSONArray()
+        for (mi in 0 until supplied.length()) {
+          val value = supplied.opt(mi)
+          val text = if (value is JSONObject) {
+            val group = value.optString("group").trim()
+            val label = value.optString("name", value.optString("label")).trim()
+            if (group.isNotBlank() && label.isNotBlank()) "$group：$label" else label.ifBlank { group }
+          } else value?.toString()?.trim().orEmpty()
+          if (text.isNotBlank()) modifiers.put(text.take(200))
+        }
+        items.put(JSONObject().put("itemId", itemId).put("name", name).put("quantity", quantity)
+          .put("unitPrice", price).put("subtotal", subtotal).put("modifiers", modifiers))
+        computedTotal += subtotal
+      }
+      val total = source.optDouble("totalAmount", source.optDouble("total", source.optDouble("amount", computedTotal)))
+      if (!total.isFinite() || total < 0) return null
+      val table = source.optString("tableNumber").trim().take(40)
+      val note = source.optString("note", source.optString("remarks", "")).replace(Regex("[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"), " ").trim().take(2000)
+      JSONObject().put("id", id).put("orderType", orderType).put("tableNumber", table).put("createdAt", createdAt)
+        .put("totalAmount", total).put("note", note).put("items", items)
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not canonicalize incoming order", error)
+      null
+    }
+  }
+
+  private fun cleanIncomingOrder(context: Context, source: JSONObject): JSONObject? = canonicalOrderPayload(context, source)
+
+  fun writeHelperStatus(context: Context): Boolean {
+    return try {
+      val root = folder(context) ?: return false
+      if (!root.canWrite()) return false
+      val name = "helper_status.json"
+      val existing = root.findFile(name)
+      if (existing != null && !existing.isFile) return false
+      val target = existing ?: root.createFile("application/json", name) ?: return false
+      if (!target.canWrite()) return false
+      val storeName = LocalStore(context).settings().optString("storeName").ifBlank { "橘點 OrangePOS" }
+      val status = JSONObject().put("status", "online").put("storeName", storeName).put("updatedAt", java.time.Instant.now().toString())
+      val output = context.contentResolver.openOutputStream(target.uri, "wt") ?: return false
+      output.bufferedWriter(StandardCharsets.UTF_8).use { it.write(status.toString(2)); it.write("\n") }
+      true
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not write helper_status.json to SAF directory", e)
+      false
+    }
+  }
+
+  fun importMenuIfPresent(context: Context, force: Boolean = false): Boolean {
     return try {
     val root = folder(context) ?: return false
-    val file = root.findFile("menu_sync.json") ?: return false
-    if (!file.isFile || !file.canRead() || file.length() > 1_048_576) return false
-    val text = readBounded(context, file, 1_048_576) ?: return false
-    val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    val file = menuSourceFile(context, root) ?: return false
+    if (!file.isFile || !file.canRead() || file.length() > MAX_MENU_BYTES) return false
+    val text = readBounded(context, file, MAX_MENU_BYTES) ?: return false
+    val digest = MessageDigest.getInstance("SHA-256").digest("${file.name}\n$text".toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    if (prefs.getString("menu_sync_sha256", null) == digest) return false
-    val menu = JSONObject(text)
-    if (menu.optJSONArray("categories") == null) return false
+    if (!force && prefs.getString("menu_sync_sha256", null) == digest) return false
+    val menu = menuProjection(JSONObject(text)) ?: return false
     LocalStore(context).saveMenu(menu)
     prefs.edit().putString("menu_sync_sha256", digest).apply()
     true
