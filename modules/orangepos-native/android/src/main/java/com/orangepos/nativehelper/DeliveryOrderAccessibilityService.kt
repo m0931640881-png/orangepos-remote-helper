@@ -315,11 +315,6 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
           else resetScan()
           return
         }
-        if (activeAutoOpenKey.isNotBlank() && activeAutoOpenKey.substringBefore('|') == platform &&
-          pendingAutoReturnPlatformOrderId.isNotBlank()) {
-          scheduleCapture(AUTO_OPEN_DETAIL_VERIFY_DELAY_MS)
-          return
-        }
       }
       if (isNonOrderScreen(visibleText)) {
         if (manual) finishManualCapture("抓到文字：${rawTextSnippet(lines)}")
