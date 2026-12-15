@@ -32,7 +32,7 @@ const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev";
 const DEFAULT_STORE_ID = "store01";
 type EngineerModuleKey = "single" | "dual" | "uber" | "foodpanda" | "printer" | "invoice" | "reconciliation" | "stealth";
 type EngineerModuleSelection = Record<EngineerModuleKey, boolean>;
-const DEFAULT_ENGINEER_MODULES: EngineerModuleSelection = { single: true, dual: true, uber: true, foodpanda: true, printer: true, invoice: true, reconciliation: true, stealth: true };
+const DEFAULT_ENGINEER_MODULES: EngineerModuleSelection = { single: false, dual: true, uber: true, foodpanda: true, printer: true, invoice: true, reconciliation: true, stealth: true };
 const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: string }[] = [
   { key: "single", label: "單機掃碼", detail: "Port 8080／Tunnel" },
   { key: "dual", label: "雙機拋單", detail: "POS 共用資料夾" },
@@ -76,9 +76,10 @@ function visibleOrderNumber(order: RemoteOrder) { return order.ticketNumber || (
 
 function engineerModuleSelectionFromConfig(config: EngineerConfig): EngineerModuleSelection {
   const modes = config.modes || { single: config.operationMode === "single", dual: config.operationMode !== "single", uber: false, foodpanda: false };
+  const dual = modes.dual === true;
   return {
-    single: modes.single === true,
-    dual: modes.dual === true,
+    single: modes.single === true && !dual,
+    dual,
     uber: modes.uber === true,
     foodpanda: modes.foodpanda === true,
     printer: config.printerModuleEnabled !== false,
@@ -263,7 +264,7 @@ export default function HomeScreen() {
           });
         }
         {
-          const printCandidates = added.filter((order) => order.status === "preparing" && !autoPrintedOrderIds.current.has(order.id) &&
+          const printCandidates = added.filter((order) => order.status === "preparing" && !order.nativePrintPending && !autoPrintedOrderIds.current.has(order.id) &&
             (order.reprintFlag ? order.reprintTarget === "local" && !order.reprintPrintSubmitted : autoAcceptOrdersRef.current) && shouldPrintLocally(order));
           printCandidates.forEach((order) => {
             autoPrintedOrderIds.current.add(order.id);
@@ -484,6 +485,18 @@ export default function HomeScreen() {
     }
   };
 
+  const changeAutoOpenDeliveryDetails = async (enabled: boolean) => {
+    try {
+      const native = await loadNativeBridge();
+      const current = await native.getEngineerConfig();
+      const result = await native.saveEngineerConfig({ ...current, autoOpenDeliveryOrderDetails: enabled });
+      if (!result.saved) throw new Error("列表自動點開設定未能保存");
+      setConfig((value) => ({ ...value, ...current, autoOpenDeliveryOrderDetails: enabled }));
+    } catch (error) {
+      Alert.alert("設定保存失敗", errorText(error));
+    }
+  };
+
   const saveLocalOperations = useCallback(async (next: Partial<Pick<LocalOperations, "temporaryClosed" | "weeklyOpenDays" | "businessHours">>) => {
     setOperationsSaving(true);
     setLocalOperations((current) => ({ ...current, ...next }));
@@ -548,7 +561,8 @@ export default function HomeScreen() {
           setConfig(saved);
           setLicenseStatus(await native.getLicenseStatus());
           setAutoAcceptOrders(saved.autoAcceptOrders !== false);
-          const restoredModes: ModuleModes = saved.modes || { single: saved.operationMode === "single", dual: saved.operationMode !== "single", uber: false, foodpanda: false };
+          const rawRestoredModes: ModuleModes = saved.modes || { single: saved.operationMode === "single", dual: saved.operationMode !== "single", uber: false, foodpanda: false };
+          const restoredModes: ModuleModes = { ...rawRestoredModes, single: rawRestoredModes.single === true && rawRestoredModes.dual !== true };
           setModuleModes(restoredModes);
           setOperationMode(restoredModes.dual ? "dual" : "single");
           setDeliveryBigOrderThreshold(String(saved.deliveryBigOrderThreshold ?? 1000));
@@ -1223,21 +1237,9 @@ export default function HomeScreen() {
     try {
       const native = await loadNativeBridge();
       const storage = (await import("@react-native-async-storage/async-storage")).default;
-      let folderUriToSave = folderUri;
-      if (moduleModes.dual && config.lanPosEnabled !== true) {
-        const folder = await native.testSharedFolder();
-        if (!folder.ok || !folder.canRead || !folder.canWrite) {
-          const message = folder.error || "請先授權可讀寫的 Download/OrangePOS 資料夾。";
-          setFolderTest(`請先授權可讀寫的 Download/OrangePOS 資料夾。${folder.error ? ` ${folder.error}` : ""}`);
-          reportFailure("SAF 共享資料夾授權", message);
-          Alert.alert("尚未完成共享資料夾授權", "未啟用跨機 Wi‑Fi 時，雙機模式需選取 Download/OrangePOS 資料夾並測試讀寫權限。");
-          return;
-        }
-        folderUriToSave = folder.uri || folderUri;
-      }
       const nextConfig: EngineerConfig = {
         ...config,
-        cloudflareToken: cloudflareToken.trim(), publicUrl: publicUrl.trim(), folderUri: folderUriToSave,
+        cloudflareToken: cloudflareToken.trim(), publicUrl: publicUrl.trim(), folderUri,
         storeName: storeName.trim() || "橘點門市", redirectServerUrl: redirectServerUrl.trim() || DEFAULT_REDIRECT_SERVER_URL,
         storeId: storeId.trim() || DEFAULT_STORE_ID, operationMode, modes: moduleModes,
         lanPosEnabled: config.lanPosEnabled === true, lanPosHostIp: config.lanPosHostIp || "",
@@ -1249,22 +1251,30 @@ export default function HomeScreen() {
       };
       const saved = await native.saveEngineerConfig(nextConfig);
       if (!saved.saved) throw new Error("工程師設定儲存失敗");
-      const networkEnabled = moduleModes.single || moduleModes.dual;
-      const backgroundServiceEnabled = networkEnabled || moduleModes.uber || moduleModes.foodpanda;
-      const serviceStarted = backgroundServiceEnabled ? await native.startServer() : false;
-      setServerOnline(networkEnabled && serviceStarted);
       setConfig(nextConfig);
-      setFolderUri(folderUriToSave);
+      setFolderUri(nextConfig.folderUri || "");
       await storage.setItem(SETUP_KEY, "yes");
       setConfigured(true);
       setShowEngineerPanel(false);
-      const refreshError = await refresh();
-      if (!serviceStarted && backgroundServiceEnabled) reportFailure("常駐服務啟動", "原生服務未回報啟動，請檢查 Android 通知權限與背景執行限制");
-      else if (refreshError) reportFailure("伺服器啟動後訂單狀態讀取", refreshError);
-      else updateStartupStatus(serviceStarted ? "設定已儲存，常駐接單服務已啟動。" : "設定已儲存；接單服務目前關閉。", false);
-      if (!serviceStarted && backgroundServiceEnabled && Platform.OS === "android") {
-        Alert.alert("設定已儲存", "請檢查通知權限與 Android 背景執行限制。若使用 Expo Go，需改用含原生模組的 APK。");
-      }
+      setBusy(false);
+      updateStartupStatus("設定已保存並返回主畫面；正在背景啟動服務…", false);
+      void (async () => {
+        const networkEnabled = moduleModes.single || moduleModes.dual;
+        const backgroundServiceEnabled = networkEnabled || moduleModes.uber || moduleModes.foodpanda;
+        try {
+          const serviceStarted = backgroundServiceEnabled ? await native.startServer() : false;
+          setServerOnline(networkEnabled && serviceStarted);
+          const refreshError = await refresh();
+          if (!serviceStarted && backgroundServiceEnabled) reportFailure("常駐服務啟動", "原生服務未回報啟動，請檢查 Android 通知權限與背景執行限制");
+          else if (refreshError) reportFailure("伺服器啟動後訂單狀態讀取", refreshError);
+          else updateStartupStatus(serviceStarted ? "設定已保存，常駐接單服務已啟動。" : "設定已保存；接單服務目前關閉。", false);
+          if (!serviceStarted && backgroundServiceEnabled && Platform.OS === "android") {
+            Alert.alert("設定已保存", "請檢查通知權限與 Android 背景執行限制。若使用 Expo Go，需改用含原生模組的 APK。");
+          }
+        } catch (error) {
+          reportFailure("工程師設定保存後的服務啟動", error);
+        }
+      })();
     } catch (error) {
       reportFailure("工程師開通／服務啟動", error);
     } finally { setBusy(false); }
@@ -1276,7 +1286,8 @@ export default function HomeScreen() {
     try {
       const native = await loadNativeBridge();
       const current = await native.getEngineerConfig();
-      const currentModes: ModuleModes = current.modes || { single: current.operationMode === "single", dual: current.operationMode !== "single", uber: false, foodpanda: false };
+      const rawCurrentModes: ModuleModes = current.modes || { single: current.operationMode === "single", dual: current.operationMode !== "single", uber: false, foodpanda: false };
+      const currentModes: ModuleModes = { ...rawCurrentModes, single: rawCurrentModes.single === true && rawCurrentModes.dual !== true };
       if (key === "dual" && enabled && current.lanPosEnabled !== true) {
         const folder = await native.testSharedFolder();
         if (!folder.ok || !folder.canRead || !folder.canWrite) {
@@ -1284,8 +1295,12 @@ export default function HomeScreen() {
           return;
         }
       }
-      const modes: ModuleModes = key === "single" || key === "dual" || key === "uber" || key === "foodpanda"
-        ? { ...currentModes, [key]: enabled } : currentModes;
+      let modes: ModuleModes = currentModes;
+      if (key === "single" || key === "dual" || key === "uber" || key === "foodpanda") {
+        modes = { ...currentModes, [key]: enabled };
+        if (key === "single" && enabled) modes.dual = false;
+        if (key === "dual" && enabled) modes.single = false;
+      }
       const flags: Partial<EngineerConfig> = key === "printer" ? { printerModuleEnabled: enabled }
         : key === "invoice" ? { invoiceModuleEnabled: enabled }
         : key === "reconciliation" ? { reconciliationModuleEnabled: enabled }
@@ -1296,7 +1311,9 @@ export default function HomeScreen() {
       const anyService = modes.single || modes.dual || modes.uber || modes.foodpanda;
       const networkEnabled = modes.single || modes.dual;
       const serviceOk = anyService ? await native.startServer() : (await native.stopServer(), true);
-      const nextSelection = { ...engineerModuleSelection, [key]: enabled };
+      const nextSelection: EngineerModuleSelection = { ...engineerModuleSelection, [key]: enabled };
+      if (key === "single" && enabled) nextSelection.dual = false;
+      if (key === "dual" && enabled) nextSelection.single = false;
       setEngineerModuleSelection(nextSelection);
       setModuleModes(modes);
       setOperationMode(next.operationMode || "single");
@@ -1359,6 +1376,7 @@ export default function HomeScreen() {
     uberCommissionRate, setUberCommissionRate, foodpandaCommissionRate, setFoodpandaCommissionRate,
     onShowDeliveryReport: () => { setDeliveryReportReturnToEngineer(true); setShowEngineerPanel(false); setShowDeliveryReport(true); }, onSaveDeliveryRates: () => void saveDeliveryRates(),
     onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void saveEngineerModuleSettings(key),
+    onChangeAutoOpenDeliveryDetails: changeAutoOpenDeliveryDetails,
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
     ticketStartNumber, setTicketStartNumber, orderSoundEnabled, setOrderSoundEnabled, orderSound, setOrderSound,
     onTestSound: async () => { const native = await loadNativeBridge(); if (!(await native.previewOrderSound(orderSound))) throw new Error("音效無法播放，請檢查裝置音量及 Android 通知權限。"); },
@@ -1729,6 +1747,7 @@ function EngineerModal(props: {
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
   onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void;
+  onChangeAutoOpenDeliveryDetails: (enabled: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   printerDevices: PrinterDevice[]; printerStatus: string; printerBusy: boolean;
   ticketStartNumber: string; setTicketStartNumber: (value: string) => void; orderSoundEnabled: boolean; setOrderSoundEnabled: (value: boolean) => void;
@@ -1815,6 +1834,7 @@ function EngineerModal(props: {
           <Pressable style={styles.outlineButton} onPress={props.onOpenRestrictedSettings}><Text style={styles.outlineButtonText}>1. 前往解除受限制設定</Text></Pressable>
           <Text style={styles.helpText}>Android 13 以上平板請先點此鈕 ➔ 點右上角「︙」➔ 選擇「允許受限制的設定」，再開啟下方無障礙抓單權限</Text>
           <Pressable style={styles.outlineButton} onPress={props.onOpenAccessibility}><Text style={styles.outlineButtonText}>2. 開啟無障礙抓單權限設定</Text></Pressable>
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.autoOpenDeliveryOrderDetails !== false }} onPress={() => props.onChangeAutoOpenDeliveryDetails(props.settings.autoOpenDeliveryOrderDetails === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>列表自動點開明細</Text><Text style={styles.outlineButtonText}>{props.settings.autoOpenDeliveryOrderDetails !== false ? "開啟" : "關閉（僅被動捕獲）"}</Text></Pressable>
           <Pressable style={styles.outlineButton} onPress={props.onOpenBatterySettings}><Text style={styles.outlineButtonText}>前往關閉電池省電限制</Text></Pressable>
           <Text style={styles.helpText}>Android 系統權限需由使用者在系統設定頁明確授權；App 不會代替使用者開啟無障礙權限。</Text>
           <Text style={styles.label}>外送大單語音提醒門檻（新台幣）</Text><TextInput style={styles.input} value={props.deliveryBigOrderThreshold} onChangeText={(value) => props.setDeliveryBigOrderThreshold(value.replace(/[^0-9]/g, "").slice(0, 7))} keyboardType="number-pad" maxLength={7} placeholder="1000" />
@@ -1910,7 +1930,7 @@ function EngineerModal(props: {
         <Pressable style={[styles.secondaryWide, (!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy) && styles.disabledButton]} onPress={props.onExportBackup} disabled={!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>{props.busy ? "處理中…" : "匯出設定備份至 USB 隨身碟"}</Text></Pressable>
         <Pressable style={[styles.secondaryWide, (!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy) && styles.disabledButton]} onPress={props.onRestoreBackup} disabled={!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>從 USB 隨身碟一鍵還原開通</Text></Pressable>
         {props.backupStatus ? <Text style={styles.testResult}>{props.backupStatus}</Text> : null}
-        <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={props.onSave} disabled={props.busy}><Text style={styles.primaryButtonText}>{props.busy ? "啟動中…" : "儲存並啟動"}</Text></Pressable></View>
+        <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={props.onSave}><Text style={styles.primaryButtonText}>儲存並啟動</Text></Pressable></View>
       </ScrollView>
     </View>
   </Modal>;

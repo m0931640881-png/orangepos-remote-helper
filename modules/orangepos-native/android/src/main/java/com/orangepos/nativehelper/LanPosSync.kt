@@ -27,8 +27,12 @@ internal object LanPosSync {
   private const val LAST_SYNC_KEY = "lan_pos_last_sync_at"
   private const val FAILURES_KEY = "lan_pos_failures"
   private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+  private const val ORDER_API_KEY = "88996688"
+  private const val ORDER_PATH = "/api/lan/incoming-order"
   private val scanning = AtomicBoolean(false)
   private val scanExecutor = Executors.newSingleThreadExecutor { task -> Thread(task, "OrangePOS-LAN-Host-Scan").apply { isDaemon = true } }
+  private val orderIoExecutor = Executors.newFixedThreadPool(6) { task -> Thread(task, "OrangePOS-Order-Dispatch").apply { isDaemon = true } }
+  private val orderQueueExecutor = Executors.newSingleThreadExecutor { task -> Thread(task, "OrangePOS-Order-Queue").apply { isDaemon = true } }
   private val menuSyncing = AtomicBoolean(false)
 
   private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -131,11 +135,60 @@ internal object LanPosSync {
   }
 
   fun sendOrder(context: Context, order: JSONObject): Boolean {
-    if (!enabled(context)) return false
-    val host = rememberedHost(context)
-    if (host.isBlank()) { startScan(context); return false }
-    val canonical = SafSync.canonicalOrderPayload(context, order) ?: return false
-    return postJson(context.applicationContext, host, "/api/lan/incoming-order", canonical)
+    return dispatchIncomingOrder(context, order)
+  }
+
+  /** Dispatch through loopback, the remembered LAN host, and the SAF inbox in parallel. */
+  fun dispatchIncomingOrder(context: Context, order: JSONObject): Boolean {
+    val app = context.applicationContext
+    if (!LocalStore(app).dualModeEnabled()) return false
+    val canonical = SafSync.canonicalOrderPayload(app, order) ?: return false
+    return dispatchCanonicalOrder(app, canonical)
+  }
+
+  /** Accessibility events call this variant so bounded LAN timeouts never block the service thread. */
+  fun enqueueIncomingOrder(context: Context, order: JSONObject) {
+    val app = context.applicationContext
+    val copy = runCatching { JSONObject(order.toString()) }.getOrNull() ?: return
+    orderQueueExecutor.execute {
+      if (!dispatchIncomingOrder(app, copy)) {
+        Log.e(TAG, "Queued unified order ${copy.optString("id")} failed on both HTTP and SAF channels")
+      }
+    }
+  }
+
+  private fun dispatchCanonicalOrder(context: Context, canonical: JSONObject): Boolean {
+    val app = context.applicationContext
+    val targets = linkedSetOf("127.0.0.1")
+    rememberedHost(app).takeIf { it.isNotBlank() }?.let(targets::add)
+    val completion: CompletionService<Pair<String, Boolean>> = ExecutorCompletionService(orderIoExecutor)
+    var remaining = 1 + targets.size
+    completion.submit(Callable { "SAF" to SafSync.writeIncomingOrder(app, canonical) })
+    targets.forEach { host ->
+      completion.submit(Callable {
+        host to postJson(app, host, ORDER_PATH, canonical, includeOrderAuth = true, allowLoopback = host == "127.0.0.1", connectMs = 600, readMs = 1000)
+      })
+    }
+    var folderWritten = false
+    var httpAccepted = false
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2200)
+    while (remaining > 0) {
+      val waitNanos = deadline - System.nanoTime()
+      if (waitNanos <= 0) break
+      val completed = completion.poll(waitNanos, TimeUnit.NANOSECONDS) ?: break
+      remaining--
+      val (channel, ok) = runCatching { completed.get() }.getOrElse { channelFailure ->
+        Log.w(TAG, "Unified order dispatch worker failed", channelFailure)
+        "unknown" to false
+      }
+      if (channel == "SAF") folderWritten = ok else httpAccepted = httpAccepted || ok
+    }
+    if (httpAccepted) {
+      prefs(app).edit().putString(STATUS_KEY, "connected").putString(LAST_SYNC_KEY, java.time.Instant.now().toString()).apply()
+    }
+    if (!httpAccepted && rememberedHost(app).isBlank()) startScan(app)
+    Log.i(TAG, "Unified order ${canonical.optString("id")} dispatch: HTTP=$httpAccepted, SAF=$folderWritten, pending=$remaining")
+    return httpAccepted || folderWritten
   }
 
   fun sendMenu(context: Context, menu: JSONObject): Boolean {
@@ -183,16 +236,29 @@ internal object LanPosSync {
     finally { connection.disconnect() }
   }
 
-  private fun postJson(context: Context, host: String, path: String, body: JSONObject): Boolean {
-    if (!isPrivateIpv4(host)) return false
+  private fun postJson(
+    context: Context,
+    host: String,
+    path: String,
+    body: JSONObject,
+    includeOrderAuth: Boolean = false,
+    allowLoopback: Boolean = false,
+    connectMs: Int = 1200,
+    readMs: Int = 1800,
+  ): Boolean {
+    if (!isPrivateIpv4(host) && !(allowLoopback && host == "127.0.0.1")) return false
     val connection = (URL("http://$host:8899$path").openConnection() as HttpURLConnection).apply {
       requestMethod = "POST"
-      connectTimeout = 1200
-      readTimeout = 1800
+      connectTimeout = connectMs
+      readTimeout = readMs
       doOutput = true
       useCaches = false
       setRequestProperty("Content-Type", "application/json; charset=utf-8")
       setRequestProperty("Accept", "application/json")
+      if (includeOrderAuth) {
+        setRequestProperty("x-api-key", ORDER_API_KEY)
+        setRequestProperty("Authorization", "Bearer $ORDER_API_KEY")
+      }
     }
     return try {
       val bytes = body.toString().toByteArray(StandardCharsets.UTF_8)

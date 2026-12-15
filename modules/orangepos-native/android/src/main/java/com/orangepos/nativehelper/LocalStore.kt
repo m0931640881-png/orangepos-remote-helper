@@ -132,13 +132,32 @@ internal class LocalStore(private val context: Context) {
       val submittedAt = java.time.Instant.ofEpochMilli(printedAt).toString()
       snapshot.put("printSubmitted", true).put("printSubmittedAt", submittedAt)
         .put("lastPrintedAt", submittedAt).put("lastPrintedAtEpochMs", printedAt)
+      snapshot.put("nativePrintPending", false)
       order.put("printSubmitted", true).put("printSubmittedAt", submittedAt)
-        .put("lastPrintedAt", submittedAt).put("lastPrintedAtEpochMs", printedAt)
+        .put("lastPrintedAt", submittedAt).put("lastPrintedAtEpochMs", printedAt).put("nativePrintPending", false)
       if (!prefs.edit().putString("delivery_snapshots", snapshots.toString()).putString("orders", allOrders.toString())
           .putString("lastPrintedOrder", order.toString()).commit()) return@synchronized false
       return@synchronized true
     }
     false
+  }
+  fun markDeliverySnapshotPrintFailed(orderId: String): Boolean = synchronized(lock) {
+    val target = orderId.trim().take(80)
+    if (target.isBlank()) return@synchronized false
+    val allOrders = arr("orders")
+    val order = (0 until allOrders.length()).mapNotNull { allOrders.optJSONObject(it) }
+      .firstOrNull { it.optString("id") == target } ?: return@synchronized false
+    val snapshots = arr("delivery_snapshots")
+    order.put("nativePrintPending", false)
+    var found = false
+    for (index in 0 until snapshots.length()) {
+      val snapshot = snapshots.optJSONObject(index) ?: continue
+      if (snapshot.optString("orderId") != target || snapshot.optBoolean("reprintFlag")) continue
+      snapshot.put("nativePrintPending", false)
+      found = true
+    }
+    if (!found) return@synchronized false
+    prefs.edit().putString("delivery_snapshots", snapshots.toString()).putString("orders", allOrders.toString()).commit()
   }
   fun recordPrintedDeliveryOrder(captured: JSONObject): JSONObject? = synchronized(lock) {
     val platform = captured.optString("source")
@@ -462,6 +481,19 @@ internal class LocalStore(private val context: Context) {
     putObj("engineer_config", config)
     JSONObject().put("ok", true).put("uberCommissionRate", uberRate).put("foodpandaCommissionRate", foodpandaRate)
   }
+  fun isDeliveryCaptureKnown(platform: String, platformOrderId: String, customerName: String): Boolean = synchronized(lock) {
+    if (platform !in setOf("uber", "foodpanda")) return@synchronized false
+    val externalId = platformOrderId.trim().take(80)
+    val customer = customerName.trim().replace(Regex("\\s+"), " ").take(80)
+    if (externalId.isBlank() || customer.isBlank()) return@synchronized false
+    val platformKey = if (platform == "uber") "UberEats" else "foodpanda"
+    val compositeKey = "${platformKey}_${externalId.uppercase(Locale.ROOT)}_$customer"
+    val legacyKey = identityHash("delivery", "$platform:${externalId}:${customer.lowercase(Locale.ROOT)}")
+    val dedupe = obj("delivery_dedupe")
+    val timestamp = maxOf(dedupe.optLong(compositeKey, 0L), dedupe.optLong(legacyKey, 0L))
+    val age = System.currentTimeMillis() - timestamp
+    timestamp > 0L && age in 0..(24L * 60 * 60 * 1000)
+  }
   fun recordDeliveryCapture(platform: String, platformOrderId: String, captured: JSONObject, rawNodes: JSONArray, forceReprint: Boolean = false): JSONObject? = synchronized(lock) {
     if (platform !in setOf("uber", "foodpanda") || (!forceReprint && !deliveryPlatformEnabled(platform))) return@synchronized null
     val externalId = platformOrderId.trim().take(80)
@@ -480,13 +512,19 @@ internal class LocalStore(private val context: Context) {
     val amountAvailable = captured.optBoolean("amountAvailable", total > 0.0 && !captured.optBoolean("totalEstimated", false))
 
     val now = System.currentTimeMillis()
-    val key = identityHash("delivery", "$platform:$externalId")
+    val customerName = captured.optString("customerName").trim().replace(Regex("\\s+"), " ").take(80)
+    val customerKey = customerName.lowercase(Locale.ROOT)
+    val normalizedPlatform = if (platform == "uber") "UberEats" else "foodpanda"
+    val normalizedOrderId = externalId.uppercase(Locale.ROOT)
+    val key = "${normalizedPlatform}_${normalizedOrderId}_$customerName"
+    val legacyKey = identityHash("delivery", "$platform:$externalId:$customerKey")
     val dedupe = obj("delivery_dedupe")
-    val previous = dedupe.optLong(key, 0L)
-    if (!forceReprint && previous > 0L && now - previous < 24L * 60 * 60 * 1000) return@synchronized null
+    val previous = maxOf(dedupe.optLong(key, 0L), dedupe.optLong(legacyKey, 0L))
+    if (!forceReprint && previous > 0L && now - previous in 0..(24L * 60 * 60 * 1000)) return@synchronized null
 
     val id = UUID.randomUUID().toString().replace("-", "").take(12)
-    val autoAccept = forceReprint || engineerConfig().optBoolean("autoAcceptOrders", true)
+    // A delivery detail is captured only after the platform order is accepted and visible in its preparing list.
+    val autoAccept = true
     val platformLabel = if (platform == "uber") "Uber Eats 外送" else "foodpanda 外送"
     val sourceLabel = if (forceReprint) "$platformLabel 補印" else platformLabel
     val nowIso = java.time.Instant.ofEpochMilli(now).toString()
@@ -502,10 +540,12 @@ internal class LocalStore(private val context: Context) {
       .put("total", total).put("amount", total).put("units", units).put("reprintFlag", forceReprint)
       .put("reprintTarget", if (forceReprint && operationMode() == "dual") "host" else "local")
       .put("createdAt", nowIso).put("capturedAt", nowIso).put("deliverySnapshotId", key)
+      .put("nativePrintPending", autoAccept && !forceReprint)
     val fullSnapshot = JSONObject(captured.toString())
       .put("snapshotId", if (forceReprint) "$key:reprint:$now" else key).put("platform", platform).put("platformOrderId", externalId)
       .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
       .put("orderId", id).put("capturedAt", nowIso).put("capturedAtEpochMs", now).put("printSubmitted", false)
+      .put("nativePrintPending", autoAccept && !forceReprint)
       .put("rawAccessibilityNodes", JSONArray(rawNodes.toString())).put("reprintFlag", forceReprint)
     val snapshots = arr("delivery_snapshots")
     val cutoff = now - 180L * 24 * 60 * 60 * 1000
@@ -1025,6 +1065,7 @@ internal class LocalStore(private val context: Context) {
     if (config.optString("storeId").isBlank()) config.put("storeId", "store01")
     if (config.optString("operationMode") !in setOf("dual", "single")) config.put("operationMode", "dual")
     if (!config.has("autoAcceptOrders")) config.put("autoAcceptOrders", true)
+    if (!config.has("autoOpenDeliveryOrderDetails")) config.put("autoOpenDeliveryOrderDetails", true)
     if (!config.has("uberCommissionRate")) config.put("uberCommissionRate", 32.0)
     if (!config.has("foodpandaCommissionRate")) config.put("foodpandaCommissionRate", 32.0)
     val modes = config.optJSONObject("modes") ?: JSONObject()
@@ -1073,6 +1114,7 @@ internal class LocalStore(private val context: Context) {
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")
     if (!saved.has("autoAcceptOrders")) saved.put("autoAcceptOrders", true)
+    if (!saved.has("autoOpenDeliveryOrderDetails")) saved.put("autoOpenDeliveryOrderDetails", true)
     for (rateKey in listOf("uberCommissionRate", "foodpandaCommissionRate")) {
       if (!saved.has(rateKey)) saved.put(rateKey, 32.0)
       val rate = saved.optDouble(rateKey, 32.0)

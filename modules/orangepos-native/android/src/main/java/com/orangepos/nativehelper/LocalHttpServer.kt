@@ -284,7 +284,11 @@ internal class LocalHttpServer(private val context: Context) {
     }
     return remote
   }
-  private fun sendOrderToHost(order: JSONObject): Boolean = if (LanPosSync.enabled(context)) LanPosSync.sendOrder(context, order) else SafSync.writeIncomingOrder(context, order)
+  private fun sendOrderToHost(order: JSONObject): Boolean = if (store.operationMode() == "dual") {
+    LanPosSync.dispatchIncomingOrder(context, order)
+  } else {
+    SafSync.writeIncomingOrder(context, order)
+  }
   private fun findOrder(id: String) = store.orders().let { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it) }.firstOrNull { it.optString("id") == id } }
   private fun activeOrders() = store.orders().let { list -> org.json.JSONArray().also { out -> for (i in 0 until list.length()) list.optJSONObject(i)?.takeIf { it.optString("status") in setOf("pending", "preparing", "ready") }?.let(out::put) } }
 

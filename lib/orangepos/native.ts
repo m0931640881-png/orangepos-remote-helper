@@ -42,6 +42,7 @@ export type RemoteOrder = {
   reprintTarget?: "local" | "host";
   reprintPrintSubmitted?: boolean;
   printSubmitted?: boolean;
+  nativePrintPending?: boolean;
   isTestOrder?: boolean;
   units?: number;
   totalEstimated?: boolean;
@@ -101,6 +102,7 @@ export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
   autoAcceptOrders?: boolean;
+  autoOpenDeliveryOrderDetails?: boolean;
   ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
@@ -134,7 +136,7 @@ export type DeliveryOrderSnapshot = {
   capturedAt: string; capturedAtEpochMs: number; total: number; note?: string; items: OrderLine[];
   amountAvailable?: boolean; totalEstimated?: boolean;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[]; capturedText?: string;
-  printSubmitted?: boolean; printSubmittedAt?: string; reprintClaimId?: string; reprintFlag?: boolean; isTestOrder?: boolean;
+  printSubmitted?: boolean; printSubmittedAt?: string; nativePrintPending?: boolean; reprintClaimId?: string; reprintFlag?: boolean; isTestOrder?: boolean;
 };
 export type LocalOperations = {
   temporaryClosed: boolean;
@@ -191,6 +193,7 @@ type NativeOrangePOS = {
   getDeliveryReport(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search: string): DeliveryReport;
   getDeliverySnapshot(orderId: string): DeliveryOrderSnapshot | null;
   markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
+  markDeliverySnapshotPrintFailed(orderId: string): boolean;
   claimLatestPrintedDeliverySnapshot(): DeliveryOrderSnapshot | null;
   releaseLatestPrintedDeliverySnapshotClaim(claimId: string): boolean;
   saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number): { ok: boolean; error?: string; uberCommissionRate?: number; foodpandaCommissionRate?: number };
@@ -249,6 +252,7 @@ export const OrangePOSNative = {
   async getDeliveryReport(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search = ""): Promise<DeliveryReport> { return getNative()?.getDeliveryReport(platform, fromDate, toDate, search) ?? { ok: false, error: "native_module_unavailable", platform, fromDate, toDate }; },
   async getDeliverySnapshot(orderId: string): Promise<DeliveryOrderSnapshot | null> { return getNative()?.getDeliverySnapshot(orderId) ?? null; },
   async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
+  async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
   async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },
   async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
   async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },

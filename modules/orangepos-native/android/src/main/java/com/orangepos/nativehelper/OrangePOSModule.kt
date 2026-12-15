@@ -72,6 +72,10 @@ class OrangePOSModule : Module() {
       LocalStore(context).markDeliverySnapshotPrintSubmitted(id)
     }
 
+    Function("markDeliverySnapshotPrintFailed") { id: String ->
+      LocalStore(context).markDeliverySnapshotPrintFailed(id)
+    }
+
     Function("claimLatestPrintedDeliverySnapshot") {
       LocalStore(context).claimLatestPrintedDeliverySnapshot()?.let(::jsonObjectToMap)
     }
@@ -97,12 +101,12 @@ class OrangePOSModule : Module() {
       val order = store.order(id) ?: return@Function false
       if (order.optString("status") != "pending") return@Function false
       val accepted = JSONObject(order.toString()).put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
-      if (store.operationMode() == "dual" && !SafSync.writeIncomingOrder(context, accepted)) return@Function false
+      if (store.operationMode() == "dual" && !LanPosSync.dispatchIncomingOrder(context, accepted)) return@Function false
       val updated = store.updateStatus(id, "preparing") ?: return@Function false
       val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
       if (invoiceOrder.has("invoiceStatus")) {
         store.saveInvoiceResult(invoiceOrder)
-        if (store.operationMode() == "dual") SafSync.writeIncomingOrder(context, invoiceOrder)
+        if (store.operationMode() == "dual") LanPosSync.dispatchIncomingOrder(context, invoiceOrder)
       }
       true
     }
@@ -181,19 +185,25 @@ class OrangePOSModule : Module() {
       json.put("cloudflareTunnelToken", token)
       // The authoritative folder grant is the persisted SAF URI, not a URI supplied by JavaScript.
       json.put("folderUri", SafSync.folderUri(context)?.toString() ?: "")
-      if (!json.has("stealthModeEnabled")) json.put("stealthModeEnabled", LocalStore(context).engineerConfig().optBoolean("stealthModeEnabled", false))
+      if (!json.has("stealthModeEnabled")) json.put("stealthModeEnabled", safeStealthModeEnabled(context))
       val configuredHost = json.optString("lanPosHostIp", "").trim()
       if (configuredHost.isNotBlank() && !LanPosSync.setHost(context, configuredHost)) throw IllegalArgumentException("lan_pos_ip_must_be_private_ipv4")
       LocalStore(context).saveEngineerConfig(json)
-      applyLauncherIconVisibility(context, json.optBoolean("stealthModeEnabled", false))
+      val stealthModeEnabled = runCatching { json.optBoolean("stealthModeEnabled", false) }.getOrDefault(false)
+      applyLauncherIconVisibility(context, stealthModeEnabled)
       OrangePOSServerService.reconcileNetworkService(context)
       mapOf("saved" to true, "hasTunnelToken" to token.isNotBlank())
     }
 
     Function("getEngineerConfig") {
-      val saved = LocalStore(context).engineerConfig()
-      applyLauncherIconVisibility(context, saved.optBoolean("stealthModeEnabled", false))
+      val saved = runCatching { LocalStore(context).engineerConfig() }.getOrElse { error ->
+        android.util.Log.w("OrangePOSNative", "Unable to read engineer config; using safe defaults", error)
+        JSONObject()
+      }
+      val stealthModeEnabled = runCatching { saved.optBoolean("stealthModeEnabled", false) }.getOrDefault(false)
+      applyLauncherIconVisibility(context, stealthModeEnabled)
       val result = jsonObjectToMap(saved).toMutableMap()
+      result["stealthModeEnabled"] = stealthModeEnabled
       result["cloudflareToken"] = saved.optString("cloudflareTunnelToken", saved.optString("cloudflareToken"))
       result["folderUri"] = SafSync.folderUri(context)?.toString() ?: ""
       result["backupFolderUri"] = UsbBackupRestore.folderUri(context)?.toString() ?: ""
@@ -330,13 +340,25 @@ class OrangePOSModule : Module() {
   private fun jsonArrayToList(value: JSONArray): List<Map<String, Any?>> =
     (0 until value.length()).mapNotNull { value.optJSONObject(it)?.let(::jsonObjectToMap) }
 
+  private fun safeStealthModeEnabled(context: android.content.Context): Boolean = try {
+    LocalStore(context).engineerConfig().optBoolean("stealthModeEnabled", false)
+  } catch (error: Exception) {
+    android.util.Log.w("OrangePOSNative", "Unable to read launcher visibility; defaulting to visible", error)
+    false
+  }
+
   private fun applyLauncherIconVisibility(context: android.content.Context, hidden: Boolean) {
-    val component = ComponentName(context.packageName, "${context.packageName}.LauncherAlias")
-    context.packageManager.setComponentEnabledSetting(
-      component,
-      if (hidden) android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED else android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-      android.content.pm.PackageManager.DONT_KILL_APP,
-    )
+    try {
+      val component = ComponentName(context.packageName, "${context.packageName}.LauncherAlias")
+      context.packageManager.setComponentEnabledSetting(
+        component,
+        if (hidden) android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED else android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        android.content.pm.PackageManager.DONT_KILL_APP,
+      )
+    } catch (error: Exception) {
+      // Older installs may not yet have the alias. Keep config reads/saves usable until the next build installs it.
+      android.util.Log.w("OrangePOSNative", "Unable to change launcher alias visibility; keeping current icon state", error)
+    }
   }
 
   private fun jsonObjectToMap(value: JSONObject): Map<String, Any?> {

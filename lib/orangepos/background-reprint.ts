@@ -26,7 +26,7 @@ function notify(message: string) {
 export async function runBackgroundReprint(taskData?: { action?: string; orderJson?: string }): Promise<void> {
   const native = OrangePOSNative;
   if (taskData?.action === ACTION_PRINT_CAPTURE) {
-    let captured: { platform?: string; platformOrderId?: string; customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
+    let captured: { id?: string; nativePrintPending?: boolean; reprintFlag?: boolean; platform?: string; platformOrderId?: string; customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
     try { captured = JSON.parse(taskData.orderJson || "") as typeof captured; }
     catch { throw new Error("目前畫面訂單資料格式無效。"); }
     const platform = captured.platform;
@@ -36,13 +36,14 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       throw new Error("目前畫面訂單資料不完整，未送出列印。");
     }
     const config = await native.getEngineerConfig();
+    const automatic = captured.nativePrintPending === true && Boolean(captured.id) && captured.reprintFlag !== true;
     const printer: PrinterSettings = {
       ...DEFAULT_PRINTER,
       ...(config.printer || {}),
       labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
     };
     const order: RemoteOrder = {
-      id: `manual-capture-reprint-${Date.now()}`,
+      id: automatic ? captured.id! : `manual-capture-reprint-${Date.now()}`,
       phone: "",
       pickupTime: "",
       status: "preparing",
@@ -50,14 +51,14 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       items,
       createdAt: Date.now(),
       source: platform,
-      sourceLabel: "外送訂單【補印／歷史補單】",
+      sourceLabel: automatic ? (platform === "uber" ? "Uber Eats 外送" : "foodpanda 外送") : "外送訂單【補印／歷史補單】",
       serviceMode: "delivery",
       platformOrderId: captured.platformOrderId,
       customerName: captured.customerName || "",
       cutleryRequired: captured.cutleryRequired === true,
       note: captured.note || "",
-      reprintFlag: true,
-      historicalReprint: true,
+      reprintFlag: !automatic,
+      historicalReprint: !automatic,
       totalEstimated: captured.totalEstimated === true,
       amountAvailable: captured.amountAvailable === true,
       capturedText: captured.capturedText || "",
@@ -68,8 +69,20 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
     if (failed) {
       const message = failed.error || "目前外送訂單列印傳輸失敗。";
       await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
+      if (automatic) await native.markDeliverySnapshotPrintFailed(order.id);
       notify(`補印傳輸失敗：${message}`);
       throw new Error(message);
+    }
+    if (automatic) {
+      if (!await native.markDeliverySnapshotPrintSubmitted(order.id)) {
+        await native.markDeliverySnapshotPrintFailed(order.id);
+        throw new Error("背景列印已完成傳輸，但列印狀態回寫失敗。");
+      }
+      const latestOrders = await native.getOrders();
+      const savedOrder = latestOrders.find((item) => item.id === order.id) || { ...order, printSubmitted: true, nativePrintPending: false };
+      await cacheOrderHistory(latestOrders, savedOrder);
+      notify("外送新單收據與標籤已送出列印。");
+      return;
     }
     const savedOrder = await native.recordPrintedDeliveryOrder({ ...order, reprintFlag: true, historicalReprint: true });
     if (!savedOrder) {

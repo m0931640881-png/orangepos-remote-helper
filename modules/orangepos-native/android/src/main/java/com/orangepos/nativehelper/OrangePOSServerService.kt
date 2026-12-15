@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.net.wifi.WifiManager
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
@@ -85,6 +86,26 @@ class OrangePOSServerService : Service() {
 
     fun announceDeliveryTest(context: Context) {
       speakDeliveryAlert(context, "這是一筆橘點外送測試訂單，測試金額八百元")
+    }
+
+    fun announceUnprintedDeliveryOrder(context: Context) {
+      runCatching {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val previousVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM)
+        val maximumVolume = audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, maximumVolume, 0)
+        speakDeliveryAlert(context, "注意，有新的外送訂單尚未列印，請點開查看")
+        Handler(Looper.getMainLooper()).postDelayed({
+          runCatching {
+            if (previousVolume < maximumVolume && audio.getStreamVolume(AudioManager.STREAM_ALARM) == maximumVolume) {
+              audio.setStreamVolume(AudioManager.STREAM_ALARM, previousVolume, 0)
+            }
+          }
+        }, 7000)
+      }.onFailure {
+        Log.w("OrangePOSSvc", "Could not raise alarm volume for delivery reminder", it)
+        speakDeliveryAlert(context, "注意，有新的外送訂單尚未列印，請點開查看")
+      }
     }
 
     fun previewOrderAlert(context: Context, sound: String) {
@@ -168,6 +189,7 @@ class OrangePOSServerService : Service() {
   private var server: LocalHttpServer? = null
   private var tunnelProcess: Process? = null
   private var wakeLock: PowerManager.WakeLock? = null
+  private var deliveryWifiLock: WifiManager.WifiLock? = null
   private val tunnelLock = Any()
   private val tunnelOutputLock = Any()
   private val tunnelOutputLines = ArrayDeque<String>()
@@ -187,9 +209,11 @@ class OrangePOSServerService : Service() {
         acquire()
       }
     }.onFailure { Log.w("OrangePOSSvc", "Could not acquire service wake lock", it) }
+    refreshDeliveryWifiLock()
     val localStore = LocalStore(applicationContext)
     if (localStore.shouldRunNetworkServer()) ensureHttpServer()
     // Wi-Fi host polling is one-way into the local cache; when disabled, retain the SAF folder path.
+    scheduler.scheduleWithFixedDelay({ runCatching { refreshDeliveryWifiLock() }.onFailure { Log.w("OrangePOSSvc", "Delivery Wi-Fi lock reconciliation failed", it) } }, 0, 10, TimeUnit.SECONDS)
     scheduler.scheduleWithFixedDelay({
       if (LocalStore(applicationContext).dualModeEnabled()) runCatching {
         if (LanPosSync.enabled(applicationContext)) {
@@ -223,6 +247,7 @@ class OrangePOSServerService : Service() {
       return START_STICKY
     }
     if (!localStore.shouldRunBackgroundService()) { stopSelf(); return START_NOT_STICKY }
+    refreshDeliveryWifiLock()
     if (localStore.shouldRunNetworkServer() && server == null) ensureHttpServer()
     else if (!localStore.shouldRunNetworkServer()) {
       scheduler.execute {
@@ -242,6 +267,29 @@ class OrangePOSServerService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  @Synchronized
+  private fun refreshDeliveryWifiLock() {
+    val enabled = runCatching {
+      val store = LocalStore(applicationContext)
+      store.deliveryPlatformEnabled("uber") || store.deliveryPlatformEnabled("foodpanda")
+    }.getOrDefault(false)
+    if (enabled) {
+      if (deliveryWifiLock?.isHeld == true) return
+      runCatching { deliveryWifiLock?.takeIf { it.isHeld }?.release() }
+      deliveryWifiLock = runCatching {
+        val manager = getSystemService(Context.WIFI_SERVICE) as WifiManager
+        manager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OrangePOS::DeliveryWifiLock").apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+      }.onFailure { Log.w("OrangePOSSvc", "Could not acquire delivery Wi-Fi high-performance lock", it) }.getOrNull()
+    } else {
+      runCatching { deliveryWifiLock?.takeIf { it.isHeld }?.release() }
+        .onFailure { Log.w("OrangePOSSvc", "Could not release delivery Wi-Fi lock", it) }
+      deliveryWifiLock = null
+    }
+  }
+
   private fun ensureHttpServer() {
     if (!LocalStore(applicationContext).shouldRunNetworkServer()) { server?.stop(); server = null; return }
     val current = server
@@ -257,6 +305,9 @@ class OrangePOSServerService : Service() {
     stopCloudflareTunnel()
     scheduler.shutdownNow()
     watchdogScheduler.shutdownNow()
+    runCatching { deliveryWifiLock?.takeIf { it.isHeld }?.release() }
+      .onFailure { Log.w("OrangePOSSvc", "Could not release delivery Wi-Fi lock", it) }
+    deliveryWifiLock = null
     runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
       .onFailure { Log.w("OrangePOSSvc", "Could not release service wake lock", it) }
     wakeLock = null
