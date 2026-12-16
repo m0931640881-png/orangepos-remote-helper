@@ -1664,10 +1664,13 @@ function HistoryOrder(props: {
   const pending = order.status === "pending";
   const cancelled = order.status === "cancelled" || order.status === "canceled" || order.status === "rejected";
   const modeLabel = order.serviceMode === "instore_dinein" ? `內用・${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "現場外帶" : "遠端預約外帶";
+  const displayOrderNumber = order.serviceMode === "delivery" && order.platformOrderId?.trim()
+    ? order.platformOrderId.trim()
+    : orderNumber(order.id);
   const createdAt = order.createdAt ? new Date(order.createdAt).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" }) : "";
   return <View style={styles.historyCard}>
     <View style={styles.historyMain}>
-      <View style={extraStyles.historyTop}><Text style={styles.historyOrderId}>#{orderNumber(order.id)}　{createdAt}</Text><Text style={styles.historyStatus}>{order.sourceLabel || modeLabel}</Text></View>
+      <View style={extraStyles.historyTop}><Text style={styles.historyOrderId}>#{displayOrderNumber}　{createdAt}</Text><Text style={styles.historyStatus}>{order.sourceLabel || modeLabel}</Text></View>
       <Text style={extraStyles.historyMeta}>{modeLabel}{order.phone ? `　電話 ${order.phone}` : ""}{order.pickupTime ? `　取餐 ${order.pickupTime}` : ""}</Text>
       {order.note ? <Text style={extraStyles.historyMeta}>{order.note}</Text> : null}
       <View style={extraStyles.orderItemList}>{(order.items || []).map((item, index) => {

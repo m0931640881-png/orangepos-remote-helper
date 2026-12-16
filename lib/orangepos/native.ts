@@ -14,6 +14,7 @@ export type OrderLine = {
   orderExtraId?: string;
   options?: string[];
   customizations?: { group: string; groupId?: string; name: string; optionId?: string; price: number; quantity?: number }[];
+  choices?: ({ group?: string; name?: string; label?: string; price?: number } | string)[];
   modifiers?: { name: string; left?: number; top?: number }[];
 };
 export type RemoteOrder = {
@@ -30,7 +31,6 @@ export type RemoteOrder = {
   sourceLabel?: string;
   serviceMode?: "remote" | "instore_dinein" | "instore_takeout" | "delivery";
   platformOrderId?: string;
-  customerName?: string;
   cutleryRequired?: boolean;
   historicalReprint?: boolean;
   tableNumber?: string;
@@ -132,7 +132,7 @@ export type DeliveryReport = {
 export type DeliveryReportExport = { ok: boolean; error?: string; fileName?: string; uri?: string; rowCount?: number };
 export type DeliveryOrderSnapshot = {
   snapshotId: string; orderId: string; platform: "uber" | "foodpanda"; platformOrderId: string;
-  customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean;
+  cutleryRequired?: boolean; historicalReprint?: boolean;
   capturedAt: string; capturedAtEpochMs: number; total: number; note?: string; items: OrderLine[];
   amountAvailable?: boolean; totalEstimated?: boolean;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[]; capturedText?: string;

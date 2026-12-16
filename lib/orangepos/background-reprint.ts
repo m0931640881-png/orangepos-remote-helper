@@ -26,7 +26,7 @@ function notify(message: string) {
 export async function runBackgroundReprint(taskData?: { action?: string; orderJson?: string }): Promise<void> {
   const native = OrangePOSNative;
   if (taskData?.action === ACTION_PRINT_CAPTURE) {
-    let captured: { id?: string; nativePrintPending?: boolean; reprintFlag?: boolean; platform?: string; platformOrderId?: string; customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
+    let captured: { id?: string; nativePrintPending?: boolean; reprintFlag?: boolean; platform?: string; platformOrderId?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
     try { captured = JSON.parse(taskData.orderJson || "") as typeof captured; }
     catch { throw new Error("目前畫面訂單資料格式無效。"); }
     const platform = captured.platform;
@@ -54,7 +54,6 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       sourceLabel: automatic ? (platform === "uber" ? "Uber Eats 外送" : "foodpanda 外送") : "外送訂單【補印／歷史補單】",
       serviceMode: "delivery",
       platformOrderId: captured.platformOrderId,
-      customerName: captured.customerName || "",
       cutleryRequired: captured.cutleryRequired === true,
       note: captured.note || "",
       reprintFlag: !automatic,
@@ -166,7 +165,6 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       sourceLabel: "補印最後一單",
       serviceMode: "delivery",
       platformOrderId: snapshot.platformOrderId,
-      customerName: snapshot.customerName || "",
       cutleryRequired: snapshot.cutleryRequired === true,
       note: snapshot.note || "",
       reprintFlag: true,

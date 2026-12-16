@@ -18,6 +18,28 @@ function charColumns(value: string) {
   return Array.from(value).reduce((sum, char) => sum + (char.codePointAt(0)! > 255 ? 2 : 1), 0);
 }
 
+function customizationEntries(item: RemoteOrder["items"][number]) {
+  const sources: unknown[][] = [
+    (item.customizations || []) as unknown[],
+    (item.choices || []) as unknown[],
+    (item.options || []) as unknown[],
+    (item.modifiers || []) as unknown[],
+  ];
+  const result: { group: string; name: string; price: number }[] = [];
+  const seen = new Set<string>();
+  for (const source of sources) for (const entry of source) {
+    const object = entry && typeof entry === "object" ? entry as { group?: unknown; name?: unknown; label?: unknown; price?: unknown } : null;
+    const name = (typeof entry === "string" ? entry : String(object?.name ?? object?.label ?? "")).trim();
+    if (!name) continue;
+    const group = String(object?.group ?? "").trim();
+    const key = `${group.toLowerCase()}\u001f${name.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ group, name, price: typeof object?.price === "number" ? object.price : 0 });
+  }
+  return result;
+}
+
 function wrapReceiptLine(value: string, width: number) {
   const lines: string[] = [];
   let current = "";
@@ -61,46 +83,54 @@ function deliveryReceiptRow(name: string, quantity: string, width: number) {
 
 export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeName: string, test = false) {
   const width = printer.paperWidth === 58 ? 32 : 48;
-  const divider = "-".repeat(width);
   const deliveryPlatform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : "";
   const mode = order.serviceMode === "delivery" ? deliveryPlatform : order.serviceMode === "instore_dinein" ? `內用 ${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "外帶" : "遠端";
   const isDelivery = order.serviceMode === "delivery";
+  const note = isDelivery
+    ? (order.note || "").replace(/取得協助|get\s+help|help\s+center/gi, "").replace(/[\s；;，,]+$/g, "").trim()
+    : order.note || "";
+  const printWidth = isDelivery ? Math.max(1, width - 2) : width;
+  const divider = "-".repeat(printWidth);
   const number = test ? "001" : visibleOrderNumber(order);
   const time = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-  const lines = ["\u001b@", "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(order.serviceMode === "delivery" ? deliveryPlatform : storeName || printer.receiptHeader.trim() || "橘點門市", width / 2),
-    ...wrapReceiptLine(order.serviceMode === "delivery" ? `單號：${order.platformOrderId || number}` : `${mode} ${number}`, width / 2),
-    ...(isDelivery && order.customerName?.trim() ? wrapReceiptLine(`顧客：${order.customerName.trim()}`, width / 2) : []),
+  const lines = ["\u001b@", ...(isDelivery ? ["\u001dL\x18\x00"] : []), "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(order.serviceMode === "delivery" ? deliveryPlatform : storeName || printer.receiptHeader.trim() || "橘點門市", printWidth / 2),
+    ...wrapReceiptLine(order.serviceMode === "delivery" ? `單號：${order.platformOrderId || number}` : `${mode} ${number}`, printWidth / 2),
     "\u001b!\x00", "\u001ba\u0000", `時間：${time}`,
     ...(order.reprintFlag ? [isDelivery ? "【補印／歷史補單】" : "【補印】"] : []), ...(order.pickupTime ? [`取餐：${order.pickupTime}`] : []), ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
     ...(order.phone ? [`電話：${order.phone}`] : []), divider,
     isDelivery
-      ? `${padColumns("商品名稱", Math.round((width * 0.68) / 2) * 2)}數量`
+      ? `${padColumns("商品名稱", Math.round((printWidth * 0.68) / 2) * 2)}數量`
       : `${padColumns("商品名稱", width === 32 ? 15 : 25)}${padColumns("數量", 6, "center")}${padColumns("金額", width - (width === 32 ? 21 : 31), "right")}`,
     divider];
   for (const item of order.items || []) {
     const qty = Math.max(0, Number(item.quantity) || 0); const lineTotal = (Number(item.unitPrice) || 0) * qty;
-    lines.push(isDelivery ? "\u001d!\x11\u001bE\x01" : "\u001b!\x10");
-    lines.push(...(isDelivery ? deliveryReceiptRow(item.name, `x${qty}`, width) : receiptRow(item.name, String(qty), money(lineTotal), width)));
-    lines.push(isDelivery ? "\u001bE\x00\u001d!\x00" : "\u001b!\x00");
-    for (const choice of item.customizations || []) {
-      lines.push("\u001b!\x00", ...wrapReceiptLine(`  ${choice.group ? `${choice.group}：` : ""}${choice.name}${!isDelivery && choice.price ? ` (+${money(choice.price)})` : ""}`, width));
+    const itemRows = isDelivery ? deliveryReceiptRow(item.name, `x${qty}`, printWidth) : receiptRow(item.name, String(qty), money(lineTotal), width);
+    if (isDelivery) lines.push(`\u001d!\x11\u001bE\x01${itemRows.join("\n")}\u001bE\x00\u001d!\x00`);
+    else lines.push("\u001b!\x10", ...itemRows, "\u001b!\x00");
+    for (const choice of customizationEntries(item)) {
+      const rawOptionName = choice.name.trim();
+      const optionName = isDelivery ? rawOptionName.replace(/^\s*(?:客製化|客製選項)\s*[:：]\s*/, "").trim() : rawOptionName;
+      if (!optionName) continue;
+      const optionText = `  ${isDelivery ? optionName : `${choice.group ? `${choice.group}：` : ""}${optionName}${choice.price ? ` (+${money(choice.price)})` : ""}`}`;
+      if (isDelivery) lines.push(`\u001d!\x01${wrapReceiptLine(optionText, printWidth).join("\n")}\u001d!\x00`);
+      else lines.push("\u001b!\x00", ...wrapReceiptLine(optionText, width));
     }
   }
   const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
   const statLeft = `應收金額：${isDelivery && order.amountAvailable === false ? "未顯示" : money(order.total)}`; const statRight = `商品總數：${units}`;
   const statColumns = charColumns(statLeft) + charColumns(statRight);
   const statRows = isDelivery
-    ? statColumns <= width
-      ? [statLeft + " ".repeat(width - statColumns) + statRight]
-      : [...wrapReceiptLine(statLeft, width), ...wrapReceiptLine(statRight, width)]
+    ? statColumns <= printWidth
+      ? [statLeft + " ".repeat(printWidth - statColumns) + statRight]
+      : [...wrapReceiptLine(statLeft, printWidth), ...wrapReceiptLine(statRight, printWidth)]
     : [statLeft + " ".repeat(Math.max(1, width - statColumns)) + statRight];
   lines.push(divider, "\u001bE\x01", ...statRows, "\u001bE\x00", divider);
-  if (order.note?.trim()) {
+  if (note) {
     if (isDelivery) {
-      const noteText = `備註：${order.note.trim()}`;
-      lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(noteText, Math.floor(width / 2)), "\u001bE\x00\u001d!\x00");
+      const noteText = `備註：${note}`;
+      lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(noteText, Math.floor(printWidth / 2)), "\u001bE\x00\u001d!\x00");
     } else {
-      const noteText = `★★★ 客人備註：${order.note.trim()} ★★★`;
+      const noteText = `★★★ 客人備註：${note.trim()} ★★★`;
       const innerWidth = width - 4;
       const border = `+${"-".repeat(width - 2)}+`;
       lines.push("\u001b!\x30", border, ...wrapReceiptLine(noteText, innerWidth).map((line) => `| ${padColumns(line, innerWidth)} |`), border, "\u001b!\x00");
@@ -108,21 +138,22 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
   }
   if (isDelivery) {
     const cutleryText = order.cutleryRequired ? "【要附餐具】" : "不用餐具";
-    lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(cutleryText, Math.floor(width / 2)), "\u001bE\x00\u001d!\x00");
+    lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(cutleryText, Math.floor(printWidth / 2)), "\u001bE\x00\u001d!\x00");
   }
-  if (printer.receiptFooter.trim()) lines.push(...wrapReceiptLine(printer.receiptFooter.trim(), width));
+  if (printer.receiptFooter.trim()) lines.push(...wrapReceiptLine(printer.receiptFooter.trim(), printWidth));
   lines.push("\n\n\n");
-  return lines.join("\n") + "\n";
+  const output = lines.join("\n") + "\n";
+  return output;
 }
 
 export function labelText(order: RemoteOrder, item: RemoteOrder["items"][number], sequence: number, total: number, label: LabelPrinterSettings, storeName: string) {
-  const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f"\\]/g, " ").replace(/\s+/g, " ").slice(0, 36);
+  const safe = (value: string, maxLength = 36) => value.replace(/[\u0000-\u001f\u007f"\\]/g, " ").replace(/\s+/g, " ").slice(0, maxLength);
   const width = label.widthMm;
   const platformBase = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : order.serviceMode === "instore_dinein" ? "內用" : "外帶";
   const platform = order.reprintFlag ? `補印 ${platformBase}` : platformBase;
   const externalOrderNumber = order.platformOrderId || visibleOrderNumber(order);
   const shortNumber = externalOrderNumber.slice(-4);
-  const options = safe((item.customizations || []).map((choice) => choice.name).join("/"));
+  const options = safe(customizationEntries(item).map((choice) => choice.name).join("/"), 160);
   const rule = "--------------------------------";
   const x = 20;
   const boldX = x + 1;
@@ -135,9 +166,14 @@ export function labelText(order: RemoteOrder, item: RemoteOrder["items"][number]
   const dividerY = footerY - 32;
   const product = safe(item.name);
   const productText = `TEXT ${x},${productY},"TST24.BF2",0,1,2,"${product}"\r\nTEXT ${boldX},${productY},"TST24.BF2",0,1,2,"${product}"\r\n`;
-  const customLine = options
-    ? `TEXT ${x},${customY},"TST16.BF2",0,1,1,"${options}"\r\nTEXT ${boldX},${customY},"TST16.BF2",0,1,1,"${options}"\r\n`
-    : "";
+  const optionWidth = Math.max(8, Math.floor((width * 8 - x - 20) / 12));
+  const maxOptionLines = Math.max(0, Math.min(2, Math.floor((dividerY - customY - 24) / 24) + 1));
+  const customLines = options ? wrapReceiptLine(options, optionWidth).slice(0, maxOptionLines) : [];
+  const customLine = customLines.map((line, index) => {
+    const y = customY + index * 24;
+    const text = safe(line, 160);
+    return `TEXT ${x},${y},"TST24.BF2",0,1,1,"${text}"\r\nTEXT ${boldX},${y},"TST24.BF2",0,1,1,"${text}"\r\n`;
+  }).join("");
   return `SIZE ${width} mm,${label.heightMm} mm\r\nGAP 2 mm,0 mm\r\nDIRECTION 1\r\nDENSITY 10\r\nSPEED 4\r\nCLS\r\nTEXT ${x},8,"TST24.BF2",0,1,1,"${safe(platform)}"\r\nTEXT ${rightX},8,"TST24.BF2",0,1,1,"單號:${safe(shortNumber)}"\r\nTEXT ${x},34,"TST24.BF2",0,1,1,"${rule}"\r\n${productText}${customLine}TEXT ${x},${dividerY},"TST24.BF2",0,1,1,"${rule}"\r\nTEXT ${x},${footerY},"TST24.BF2",0,1,1,"${safe(storeName || "橘點門市")}"\r\nTEXT ${qtyX},${footerY},"TST24.BF2",0,1,1,"(${sequence}/${total})"\r\nPRINT 1,1\r\n`;
 }
 export function printerTarget(printer: PrinterSettings | LabelPrinterSettings, mode: "receipt" | "tspl", paperWidth?: number): PrinterTarget {

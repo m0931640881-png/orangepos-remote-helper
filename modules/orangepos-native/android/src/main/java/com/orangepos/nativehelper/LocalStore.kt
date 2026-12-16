@@ -13,7 +13,10 @@ import java.util.Locale
 
 /** All operational state is kept in app-private SharedPreferences; there is no remote database. */
 internal class LocalStore(private val context: Context) {
-  companion object { private val processLock = Any() }
+  companion object {
+    private val processLock = Any()
+    private const val MAX_DELIVERY_NOTE_CHARS = 20_000
+  }
   private val weekKeys = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
   private val prefs = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
   private val lock = processLock
@@ -117,6 +120,18 @@ internal class LocalStore(private val context: Context) {
     }
     null
   }
+  fun hasRetryableDeliveryCapture(platform: String, platformOrderId: String): Boolean = synchronized(lock) {
+    if (platform !in setOf("uber", "foodpanda")) return@synchronized false
+    val externalId = platformOrderId.trim().take(80)
+    if (externalId.isBlank()) return@synchronized false
+    val snapshots = deliverySnapshots()
+    (0 until snapshots.length()).any { index ->
+      val snapshot = snapshots.optJSONObject(index) ?: return@any false
+      snapshot.optString("platform").equals(platform, true) &&
+        snapshot.optString("platformOrderId").trim().equals(externalId, true) &&
+        snapshot.optBoolean("printDispatchFailed", false) && !snapshot.optBoolean("printSubmitted", false)
+    }
+  }
   fun markDeliverySnapshotPrintSubmitted(orderId: String): Boolean = synchronized(lock) {
     val target = orderId.trim().take(80)
     if (target.isBlank()) return@synchronized false
@@ -148,12 +163,12 @@ internal class LocalStore(private val context: Context) {
     val order = (0 until allOrders.length()).mapNotNull { allOrders.optJSONObject(it) }
       .firstOrNull { it.optString("id") == target } ?: return@synchronized false
     val snapshots = arr("delivery_snapshots")
-    order.put("nativePrintPending", false)
+    order.put("nativePrintPending", false).put("printDispatchFailed", true)
     var found = false
     for (index in 0 until snapshots.length()) {
       val snapshot = snapshots.optJSONObject(index) ?: continue
       if (snapshot.optString("orderId") != target || snapshot.optBoolean("reprintFlag")) continue
-      snapshot.put("nativePrintPending", false)
+      snapshot.put("nativePrintPending", false).put("printDispatchFailed", true)
       found = true
     }
     if (!found) return@synchronized false
@@ -198,8 +213,8 @@ internal class LocalStore(private val context: Context) {
         .put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
         .put("total", total).put("amount", total).put("amountAvailable", amountAvailable)
         .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
-        .put("items", JSONArray(items.toString())).put("note", captured.optString("note").take(500))
-        .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+        .put("items", JSONArray(items.toString())).put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS))
+        .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
       var matchedSnapshot = false
       for (index in 0 until retained.length()) {
         val snapshot = retained.optJSONObject(index) ?: continue
@@ -208,8 +223,8 @@ internal class LocalStore(private val context: Context) {
           .put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
           .put("total", total).put("amountAvailable", amountAvailable)
           .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
-          .put("items", JSONArray(items.toString())).put("note", captured.optString("note").take(500))
-          .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+          .put("items", JSONArray(items.toString())).put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS))
+          .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
         if (rawNodes.length() > 0) snapshot.put("rawAccessibilityNodes", JSONArray(rawNodes.toString()))
         matchedSnapshot = true
       }
@@ -220,7 +235,7 @@ internal class LocalStore(private val context: Context) {
         .put("total", total).put("amountAvailable", amountAvailable).put("items", JSONArray(items.toString())).put("note", captured.optString("note"))
         .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable)).put("printSubmitted", true)
         .put("printSubmittedAt", printedAtIso).put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
-        .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+        .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
         .put("reprintFlag", false).put("capturedText", captured.optString("capturedText"))
         .put("rawAccessibilityNodes", JSONArray(rawNodes.toString())))
     } else {
@@ -231,24 +246,25 @@ internal class LocalStore(private val context: Context) {
         .put("source", platform).put("sourceLabel", platformLabel).put("platformOrderId", externalId)
         .put("status", "preparing").put("autoAccept", true).put("phone", "外送平台顧客").put("phoneNumber", "外送平台顧客")
         .put("deviceId", "accessibility:$platform").put("pickupTime", "").put("serviceMode", "delivery")
-        .put("tableNumber", "").put("carrierId", "").put("note", captured.optString("note").take(500))
-        .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+        .put("tableNumber", "").put("carrierId", "").put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS))
+        .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
         .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable)).put("amountAvailable", amountAvailable).put("items", JSONArray(items.toString()))
         .put("total", total).put("amount", total).put("units", units).put("reprintFlag", false).put("reprintTarget", "local")
         .put("createdAt", printedAtIso).put("capturedAt", printedAtIso).put("deliverySnapshotId", deliveryKey)
         .put("printSubmitted", true).put("printSubmittedAt", printedAtIso)
         .put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
       savedOrder.remove("rawAccessibilityNodes")
+      savedOrder.remove("customerName")
       allOrders.put(savedOrder)
       retained.put(JSONObject()
         .put("snapshotId", deliveryKey).put("orderId", id).put("platform", platform).put("platformOrderId", externalId)
         .put("capturedAt", printedAtIso).put("capturedAtEpochMs", printedAt).put("total", total)
-        .put("items", JSONArray(items.toString())).put("note", captured.optString("note").take(500))
-        .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+        .put("items", JSONArray(items.toString())).put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS))
+        .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
         .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable)).put("amountAvailable", amountAvailable).put("printSubmitted", true)
         .put("printSubmittedAt", printedAtIso).put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
-        .put("reprintFlag", false).put("capturedText", captured.optString("capturedText"))
-        .put("rawAccessibilityNodes", JSONArray(rawNodes.toString())))
+        .put("reprintFlag", false).put("capturedText", "")
+        .put("rawAccessibilityNodes", JSONArray()))
     }
     val dedupe = obj("delivery_dedupe").put(deliveryKey, printedAt)
     if (!prefs.edit().putString("orders", allOrders.toString()).putString("delivery_snapshots", retained.toString())
@@ -277,26 +293,26 @@ internal class LocalStore(private val context: Context) {
       .put("source", platform).put("sourceLabel", platformLabel).put("platformOrderId", externalId)
       .put("serviceMode", "delivery").put("status", "ready").put("autoAccept", true)
       .put("phone", "外送平台顧客").put("phoneNumber", "外送平台顧客").put("deviceId", "accessibility:$platform")
-      .put("customerName", captured.optString("customerName").take(80))
       .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
-      .put("note", captured.optString("note").take(500)).put("amountAvailable", amountAvailable)
+      .put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS)).put("amountAvailable", amountAvailable)
       .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
       .put("items", JSONArray(items.toString())).put("total", total).put("amount", total).put("units", units)
       .put("reprintFlag", true).put("historicalReprint", true).put("isHistoricalOrder", true)
       .put("reprintTarget", "local").put("createdAt", printedAtIso).put("capturedAt", printedAtIso)
       .put("deliverySnapshotId", snapshotId).put("printSubmitted", true).put("printSubmittedAt", printedAtIso)
       .put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
+    savedOrder.remove("customerName")
     savedOrder.remove("rawAccessibilityNodes")
     val snapshot = JSONObject(captured.toString())
       .put("snapshotId", snapshotId).put("orderId", id).put("platform", platform).put("platformOrderId", externalId)
-      .put("customerName", captured.optString("customerName").take(80))
       .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
       .put("capturedAt", printedAtIso).put("capturedAtEpochMs", printedAt).put("total", total)
       .put("amountAvailable", amountAvailable).put("items", JSONArray(items.toString()))
-      .put("note", captured.optString("note").take(500)).put("printSubmitted", true).put("printSubmittedAt", printedAtIso)
+      .put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS)).put("printSubmitted", true).put("printSubmittedAt", printedAtIso)
       .put("reprintFlag", true).put("historicalReprint", true).put("isHistoricalOrder", true)
-      .put("capturedText", captured.optString("capturedText")).put("rawAccessibilityNodes", JSONArray(rawNodes.toString()))
+      .put("capturedText", "").put("rawAccessibilityNodes", JSONArray())
       .put("lastPrintedAt", printedAtIso).put("lastPrintedAtEpochMs", printedAt)
+    snapshot.remove("customerName")
     val cutoff = printedAt - 180L * 24 * 60 * 60 * 1000
     val retained = JSONArray()
     val previous = arr("delivery_snapshots")
@@ -481,16 +497,34 @@ internal class LocalStore(private val context: Context) {
     putObj("engineer_config", config)
     JSONObject().put("ok", true).put("uberCommissionRate", uberRate).put("foodpandaCommissionRate", foodpandaRate)
   }
-  fun isDeliveryCaptureKnown(platform: String, platformOrderId: String, customerName: String): Boolean = synchronized(lock) {
+  fun isDeliveryCaptureKnown(platform: String, platformOrderId: String): Boolean = synchronized(lock) {
     if (platform !in setOf("uber", "foodpanda")) return@synchronized false
     val externalId = platformOrderId.trim().take(80)
-    val customer = customerName.trim().replace(Regex("\\s+"), " ").take(80)
-    if (externalId.isBlank() || customer.isBlank()) return@synchronized false
+    if (externalId.isBlank()) return@synchronized false
     val platformKey = if (platform == "uber") "UberEats" else "foodpanda"
-    val compositeKey = "${platformKey}_${externalId.uppercase(Locale.ROOT)}_$customer"
-    val legacyKey = identityHash("delivery", "$platform:${externalId}:${customer.lowercase(Locale.ROOT)}")
+    val normalizedId = externalId.uppercase(Locale.ROOT)
+    val orderKey = "${platformKey}_$normalizedId"
+    val legacyCustomerPrefix = "${orderKey}_"
     val dedupe = obj("delivery_dedupe")
-    val timestamp = maxOf(dedupe.optLong(compositeKey, 0L), dedupe.optLong(legacyKey, 0L))
+    var timestamp = dedupe.optLong(orderKey, 0L)
+    val keys = dedupe.keys()
+    while (keys.hasNext()) {
+      val key = keys.next()
+      if (key.startsWith(legacyCustomerPrefix)) timestamp = maxOf(timestamp, dedupe.optLong(key, 0L))
+    }
+    fun includeRecentRecord(records: JSONArray) {
+      for (index in 0 until records.length()) {
+        val record = records.optJSONObject(index) ?: continue
+        if (!record.optString("platform", record.optString("source")).equals(platform, true) ||
+          !record.optString("platformOrderId").trim().equals(externalId, true)) continue
+        val at = record.optLong("lastPrintedAtEpochMs", 0L).takeIf { it > 0L }
+          ?: record.optLong("capturedAtEpochMs", 0L).takeIf { it > 0L }
+          ?: runCatching { java.time.Instant.parse(record.optString("createdAt")).toEpochMilli() }.getOrDefault(0L)
+        timestamp = maxOf(timestamp, at)
+      }
+    }
+    includeRecentRecord(arr("delivery_snapshots"))
+    includeRecentRecord(arr("orders"))
     val age = System.currentTimeMillis() - timestamp
     timestamp > 0L && age in 0..(24L * 60 * 60 * 1000)
   }
@@ -510,20 +544,44 @@ internal class LocalStore(private val context: Context) {
     val total = captured.optDouble("total", 0.0)
     if (!total.isFinite() || total < 0.0) return@synchronized null
     val amountAvailable = captured.optBoolean("amountAvailable", total > 0.0 && !captured.optBoolean("totalEstimated", false))
-
     val now = System.currentTimeMillis()
-    val customerName = captured.optString("customerName").trim().replace(Regex("\\s+"), " ").take(80)
-    val customerKey = customerName.lowercase(Locale.ROOT)
     val normalizedPlatform = if (platform == "uber") "UberEats" else "foodpanda"
     val normalizedOrderId = externalId.uppercase(Locale.ROOT)
-    val key = "${normalizedPlatform}_${normalizedOrderId}_$customerName"
-    val legacyKey = identityHash("delivery", "$platform:$externalId:$customerKey")
+    val key = "${normalizedPlatform}_$normalizedOrderId"
     val dedupe = obj("delivery_dedupe")
-    val previous = maxOf(dedupe.optLong(key, 0L), dedupe.optLong(legacyKey, 0L))
-    if (!forceReprint && previous > 0L && now - previous in 0..(24L * 60 * 60 * 1000)) return@synchronized null
+    val snapshots = arr("delivery_snapshots")
+    val retrySnapshotIndex = (0 until snapshots.length()).firstOrNull { index ->
+      val snapshot = snapshots.optJSONObject(index) ?: return@firstOrNull false
+      snapshot.optString("platform").equals(platform, true) &&
+        snapshot.optString("platformOrderId").trim().equals(externalId, true) &&
+        snapshot.optBoolean("printDispatchFailed", false) && !snapshot.optBoolean("printSubmitted", false)
+    }
+    if (!forceReprint && retrySnapshotIndex != null) {
+      val retrySnapshot = snapshots.optJSONObject(retrySnapshotIndex) ?: return@synchronized null
+      val retryOrderId = retrySnapshot.optString("orderId")
+      val allOrders = arr("orders")
+      val retryOrder = (0 until allOrders.length()).mapNotNull { allOrders.optJSONObject(it) }
+        .firstOrNull { it.optString("id") == retryOrderId && !it.optBoolean("reprintFlag", false) }
+        ?: return@synchronized null
+      val note = captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS)
+      retryOrder.put("total", total).put("amount", total).put("amountAvailable", amountAvailable)
+        .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
+        .put("items", JSONArray(items.toString())).put("note", note)
+        .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+        .put("units", units).put("nativePrintPending", true).put("printDispatchFailed", false)
+        .put("printSubmitted", false)
+      retrySnapshot.put("total", total).put("amount", total).put("amountAvailable", amountAvailable)
+        .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
+        .put("items", JSONArray(items.toString())).put("note", note)
+        .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+        .put("nativePrintPending", true).put("printDispatchFailed", false).put("printSubmitted", false)
+        .put("capturedAt", java.time.Instant.ofEpochMilli(now).toString()).put("capturedAtEpochMs", now)
+      if (!prefs.edit().putString("delivery_snapshots", snapshots.toString()).putString("orders", allOrders.toString()).commit()) return@synchronized null
+      return@synchronized JSONObject(retryOrder.toString())
+    }
+    if (!forceReprint && isDeliveryCaptureKnown(platform, externalId)) return@synchronized null
 
     val id = UUID.randomUUID().toString().replace("-", "").take(12)
-    // A delivery detail is captured only after the platform order is accepted and visible in its preparing list.
     val autoAccept = true
     val platformLabel = if (platform == "uber") "Uber Eats 外送" else "foodpanda 外送"
     val sourceLabel = if (forceReprint) "$platformLabel 補印" else platformLabel
@@ -534,8 +592,8 @@ internal class LocalStore(private val context: Context) {
       .put("status", if (autoAccept) "preparing" else "pending").put("autoAccept", autoAccept).put("phone", "外送平台顧客").put("phoneNumber", "外送平台顧客")
       .put("deviceId", "accessibility:$platform").put("pickupTime", "")
       .put("serviceMode", "delivery").put("tableNumber", "").put("carrierId", "")
-      .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
-      .put("note", captured.optString("note").take(500)).put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
+      .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+      .put("note", captured.optString("note").take(MAX_DELIVERY_NOTE_CHARS)).put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
       .put("amountAvailable", amountAvailable).put("items", JSONArray(items.toString()))
       .put("total", total).put("amount", total).put("units", units).put("reprintFlag", forceReprint)
       .put("reprintTarget", if (forceReprint && operationMode() == "dual") "host" else "local")
@@ -543,11 +601,11 @@ internal class LocalStore(private val context: Context) {
       .put("nativePrintPending", autoAccept && !forceReprint)
     val fullSnapshot = JSONObject(captured.toString())
       .put("snapshotId", if (forceReprint) "$key:reprint:$now" else key).put("platform", platform).put("platformOrderId", externalId)
-      .put("customerName", captured.optString("customerName").take(80)).put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
+      .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
       .put("orderId", id).put("capturedAt", nowIso).put("capturedAtEpochMs", now).put("printSubmitted", false)
       .put("nativePrintPending", autoAccept && !forceReprint)
-      .put("rawAccessibilityNodes", JSONArray(rawNodes.toString())).put("reprintFlag", forceReprint)
-    val snapshots = arr("delivery_snapshots")
+      .put("capturedText", "").put("rawAccessibilityNodes", JSONArray()).put("reprintFlag", forceReprint)
+    fullSnapshot.remove("customerName")
     val cutoff = now - 180L * 24 * 60 * 60 * 1000
     val retained = JSONArray()
     for (index in 0 until snapshots.length()) {
@@ -557,7 +615,7 @@ internal class LocalStore(private val context: Context) {
     retained.put(fullSnapshot)
     putArr("delivery_snapshots", retained)
     if (!forceReprint) {
-      dedupe.put(key, now)
+      dedupe.put(key, now).put(identityHash("delivery", "$platform:$externalId"), now)
       val dedupeKeys = dedupe.keys().asSequence().toList()
       dedupeKeys.forEach { storedKey -> if (now - dedupe.optLong(storedKey, 0L) >= 24L * 60 * 60 * 1000) dedupe.remove(storedKey) }
       putObj("delivery_dedupe", dedupe)
@@ -565,7 +623,6 @@ internal class LocalStore(private val context: Context) {
     val allOrders = arr("orders"); allOrders.put(order); putArr("orders", allOrders)
     JSONObject(order.toString())
   }
-
   fun ordersForPhoneToday(phone: String): JSONArray = synchronized(lock) {
     val target = phone.trim()
     val today = LocalDate.now(ZoneId.of("Asia/Taipei"))
