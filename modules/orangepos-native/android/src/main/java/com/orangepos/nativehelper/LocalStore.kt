@@ -835,8 +835,8 @@ internal class LocalStore(private val context: Context) {
       val groups = customizationGroups(menu, product)
       val suppliedCustomizations = input.optJSONArray("customizations")
       val customizations = suppliedCustomizations?.takeIf { it.length() > 0 } ?: input.optJSONArray("choices") ?: JSONArray()
-      val normalizedCustomizations = JSONArray(); val selectedCounts = mutableMapOf<String, Int>()
-      var unitPrice = basePrice
+      val normalizedCustomizations = JSONArray(); val paidCustomizations = mutableListOf<JSONObject>()
+      val selectedCounts = mutableMapOf<String, Int>()
       for (oi in 0 until customizations.length()) {
         val selected = customizations.optJSONObject(oi) ?: return@synchronized CreateResult(400, JSONObject().put("error", "invalid_customization"))
         val requestedGroupName = selected.optString("group").trim(); val requestedGroupId = selected.optString("groupId").trim()
@@ -863,27 +863,43 @@ internal class LocalStore(private val context: Context) {
         val choice = matched ?: return@synchronized CreateResult(400, JSONObject().put("error", "customization_unavailable"))
         val groupKey = groupId.ifBlank { groupName }
         selectedCounts[groupKey] = (selectedCounts[groupKey] ?: 0) + 1
-        val choicePrice = choice.optDouble("price", choice.optDouble("extraPrice", choice.optDouble("addPrice", 0.0))); unitPrice += choicePrice
-        normalizedCustomizations.put(JSONObject().put("group", cleanText(groupName)).put("groupId", cleanText(groupId)).put("name", cleanText(choiceName)).put("optionId", cleanText(optionId)).put("price", choicePrice).put("quantity", 1))
+        val choicePrice = choice.optDouble("price", choice.optDouble("extraPrice", choice.optDouble("addPrice", 0.0)))
+        if (!choicePrice.isFinite() || choicePrice < 0.0 || choicePrice > 100000.0) {
+          return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
+        }
+        val normalizedChoice = JSONObject().put("group", cleanText(groupName)).put("groupId", cleanText(groupId))
+          .put("name", cleanText(choiceName)).put("optionId", cleanText(optionId)).put("price", choicePrice).put("quantity", 1)
+        if (choicePrice > 0.0) paidCustomizations += normalizedChoice else normalizedCustomizations.put(normalizedChoice)
       }
       for (group in groups) {
         val name = group.optString("name", group.optString("title", group.optString("label")))
         val id = group.optString("id", group.optString("groupId", name)); val count = selectedCounts[id] ?: 0
-        val required = group.optBoolean("required", group.optBoolean("isRequired", false))
-        val minimum = group.optInt("minSelections", group.optInt("minSelect", group.optInt("min", if (required) 1 else 0)))
         val multiple = if (group.has("multi")) group.optBoolean("multi", false) else group.optBoolean("multiple", group.optBoolean("isMultiple", group.optString("mode").lowercase() in setOf("multiple", "multi", "checkbox", "multi_select")))
         val declaredMaximum = group.optInt("maxSelect", group.optInt("maxSelections", group.optInt("max", 0)))
         val maximum = if (declaredMaximum > 0) { if (multiple) declaredMaximum else minOf(declaredMaximum, 1) } else if (multiple) 99 else 1
-        if (count < minimum || (maximum > 0 && count > maximum)) return@synchronized CreateResult(400, JSONObject().put("error", "customization_count_invalid"))
+        if (maximum > 0 && count > maximum) return@synchronized CreateResult(400, JSONObject().put("error", "customization_count_invalid"))
       }
-      if (unitPrice < 0 || unitPrice > 100000) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
+      if (basePrice < 0 || basePrice > 100000) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
       val canonicalProductId = product.optString("id", product.optString("productId", product.optString("code", productId))).trim()
       if (canonicalProductId.length !in 1..50) return@synchronized CreateResult(400, JSONObject().put("error", "product_id_too_long"))
       val printsLabel = product.optBoolean("printLabel", product.optBoolean("printLabels", product.optBoolean("printSticker", true)))
       val serverLine = JSONObject().put("id", canonicalProductId).put("productId", canonicalProductId).put("name", cleanText(product.optString("name", input.optString("name"))))
-        .put("quantity", quantity).put("qty", quantity).put("unitPrice", unitPrice).put("price", unitPrice)
+        .put("quantity", quantity).put("qty", quantity).put("unitPrice", basePrice).put("price", basePrice)
         .put("printLabel", printsLabel).put("customizations", normalizedCustomizations).put("choices", JSONArray(normalizedCustomizations.toString()))
-      orderItems.put(serverLine); computedTotal += unitPrice * quantity
+      orderItems.put(serverLine); computedTotal += basePrice * quantity
+      paidCustomizations.forEachIndexed { paidIndex, selected ->
+        val addonPrice = selected.optDouble("price", 0.0)
+        if (!addonPrice.isFinite() || addonPrice <= 0.0 || addonPrice > 100000.0) {
+          return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
+        }
+        val addonId = "${canonicalProductId}_addon_${i + 1}_${paidIndex + 1}"
+        orderItems.put(JSONObject().put("id", addonId).put("productId", addonId).put("itemId", addonId)
+          .put("sourceProductId", canonicalProductId).put("isPaidCustomization", true)
+          .put("customizationGroup", selected.optString("group")).put("name", selected.optString("name"))
+          .put("quantity", quantity).put("qty", quantity).put("unitPrice", addonPrice).put("price", addonPrice)
+          .put("printLabel", false).put("customizations", JSONArray()).put("choices", JSONArray()))
+        computedTotal += addonPrice * quantity
+      }
     }
     val unitCap = config.optInt("maxOrderUnits", 15)
     val amountCap = config.optInt("maxOrderAmount", 1500).let { if (it <= 0) Int.MAX_VALUE else it }
@@ -896,11 +912,15 @@ internal class LocalStore(private val context: Context) {
     val baseSourceLabel = when (serviceMode) { "remote" -> "遠端點餐"; "instore_dinein" -> "桌邊掃碼"; else -> "線上外帶" }
     val now = java.time.Instant.now()
     val twoHoursAgo = now.minusSeconds(2 * 60 * 60L)
-    val isAdditionalOrder = phone.isNotBlank() && (0 until allOrders.length()).any { index ->
+    val isAdditionalOrder = (phone.isNotBlank() || serviceMode == "instore_dinein") && (0 until allOrders.length()).any { index ->
       val old = allOrders.optJSONObject(index) ?: return@any false
       val oldPhone = old.optString("phoneNumber").ifBlank { old.optString("phone") }.trim()
       val createdAt = runCatching { java.time.Instant.parse(old.optString("createdAt")) }.getOrNull() ?: return@any false
-      oldPhone == phone && !createdAt.isBefore(twoHoursAgo) && !createdAt.isAfter(now)
+      val inRecentWindow = !createdAt.isBefore(twoHoursAgo) && !createdAt.isAfter(now)
+      val sameCustomer = phone.isNotBlank() && oldPhone == phone
+      val sameActiveTable = serviceMode == "instore_dinein" && old.optString("serviceMode") == "instore_dinein" &&
+        old.optString("tableNumber").trim() == tableNumber && old.optString("status") in setOf("pending", "preparing", "ready")
+      inRecentWindow && (sameCustomer || sameActiveTable)
     }
     val submittedNote = cleanText(payload.optString("note", payload.optString("remarks", "")))
     val orderNote = cleanText(if (isAdditionalOrder) listOf("【追加訂單】", submittedNote).filter { it.isNotBlank() }.joinToString(" ") else submittedNote)
@@ -909,12 +929,15 @@ internal class LocalStore(private val context: Context) {
     val requestedCarrierId = cleanText(payload.optString("carrierId", ""), 8).uppercase(Locale.ROOT)
     if (requestedCarrierId.isNotEmpty() && !requestedCarrierId.matches(Regex("/[A-Z0-9.+-]{7}"))) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_carrier_id"))
     val carrierId = requestedCarrierId
-    // All QR order modes share this daily counter; delivery-platform captures use their platform IDs instead.
-    val ticketNumber = nextDailyTicketNumber()
+    val ticketNumber = when (serviceMode) {
+      "remote" -> "線上掃碼${nextDailyTicketNumber("online_qr_ticket")}"
+      "instore_takeout" -> "外帶掃碼${nextDailyTicketNumber("takeout_qr_ticket")}"
+      else -> formatDineInTableNumber(tableNumber)
+    }
     val pickupTime = cleanText(payload.optString("pickupTime").ifBlank { payload.optString("scheduledTime") })
     val order = JSONObject().put("id", orderId).put("orderId", orderId).put("orderType", orderType)
       .put("source", "qr_remote").put("sourceType", sourceType).put("sourceLabel", sourceLabel).put("status", if (autoAccept) "preparing" else "pending")
-      .put("orderNumber", ticketNumber).put("shortOrderId", ticketNumber).put("ticketNumber", ticketNumber)
+      .put("orderNumber", ticketNumber).put("shortOrderId", ticketNumber).put("queueNumber", ticketNumber).put("ticketNumber", ticketNumber)
       .put("phone", cleanText(orderPhone, 20)).put("phoneNumber", cleanText(orderPhone, 20)).put("customerPhone", cleanText(orderPhone, 20))
       .put("deviceId", deviceId).put("pickupTime", pickupTime).put("scheduledTime", pickupTime)
       .put("serviceMode", serviceMode).put("tableNumber", tableNumber).put("carrierId", carrierId).put("clientRequestId", clientRequestId)
@@ -930,12 +953,20 @@ internal class LocalStore(private val context: Context) {
     if (removed) putArr("orders", kept); removed
   }
 
-  private fun nextDailyTicketNumber(): String {
+  private fun nextDailyTicketNumber(counter: String): String {
     val today = LocalDate.now(ZoneId.of("Asia/Taipei")).toString()
     val start = 1
-    val next = if (prefs.getString("ticket_sequence_day", "") == today) prefs.getInt("ticket_sequence_next", start) else start
-    prefs.edit().putString("ticket_sequence_day", today).putInt("ticket_sequence_next", next + 1).commit()
+    val dayKey = "${counter}_day"
+    val nextKey = "${counter}_next"
+    val next = if (prefs.getString(dayKey, "") == today) prefs.getInt(nextKey, start) else start
+    check(prefs.edit().putString(dayKey, today).putInt(nextKey, next + 1).commit()) { "Could not persist the daily QR order counter" }
     return next.toString().padStart(3, '0')
+  }
+
+  private fun formatDineInTableNumber(value: String): String {
+    val table = value.trim()
+    if (table.endsWith("桌")) return table
+    return if (table.endsWith("號")) "${table}桌" else if (table.matches(Regex("[0-9]+"))) "${table}號桌" else "${table}桌"
   }
 
   /** Imports an operator-supplied delivery order; it does not read another app's screen or events. */

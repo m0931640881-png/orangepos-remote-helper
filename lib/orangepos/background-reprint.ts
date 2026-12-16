@@ -30,67 +30,80 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
     try { captured = JSON.parse(taskData.orderJson || "") as typeof captured; }
     catch { throw new Error("目前畫面訂單資料格式無效。"); }
     const platform = captured.platform;
-    const items = captured.items || [];
-    const total = Number(captured.total);
-    if (!(platform === "uber" || platform === "foodpanda") || !captured.platformOrderId || items.length === 0 || !Number.isFinite(total) || total < 0) {
-      throw new Error("目前畫面訂單資料不完整，未送出列印。");
-    }
-    const config = await native.getEngineerConfig();
     const automatic = captured.nativePrintPending === true && Boolean(captured.id) && captured.reprintFlag !== true;
-    const printer: PrinterSettings = {
-      ...DEFAULT_PRINTER,
-      ...(config.printer || {}),
-      labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
+    let manualResultReported = false;
+    const reportManualResult = async (success: boolean) => {
+      if (automatic || manualResultReported || !(platform === "uber" || platform === "foodpanda") || !captured.platformOrderId) return;
+      manualResultReported = true;
+      await native.notifyManualCapturePrintResult(platform, captured.platformOrderId, success);
     };
-    const order: RemoteOrder = {
-      id: automatic ? captured.id! : `manual-capture-reprint-${Date.now()}`,
-      phone: "",
-      pickupTime: "",
-      status: "preparing",
-      total,
-      items,
-      createdAt: Date.now(),
-      source: platform,
-      sourceLabel: automatic ? (platform === "uber" ? "Uber Eats 外送" : "foodpanda 外送") : "外送訂單【補印／歷史補單】",
-      serviceMode: "delivery",
-      platformOrderId: captured.platformOrderId,
-      cutleryRequired: captured.cutleryRequired === true,
-      note: captured.note || "",
-      reprintFlag: !automatic,
-      historicalReprint: !automatic,
-      totalEstimated: captured.totalEstimated === true,
-      amountAvailable: captured.amountAvailable === true,
-      capturedText: captured.capturedText || "",
-      rawAccessibilityNodes: captured.rawAccessibilityNodes || [],
-    };
-    const results = await printConfiguredOrder(order, printer, config.storeName || "橘點門市", Math.max(1, printer.copies));
-    const failed = results.allResults.find((result) => !result.success);
-    if (failed) {
-      const message = failed.error || "目前外送訂單列印傳輸失敗。";
-      await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
-      if (automatic) await native.markDeliverySnapshotPrintFailed(order.id);
-      notify(`補印傳輸失敗：${message}`);
-      throw new Error(message);
-    }
-    if (automatic) {
-      if (!await native.markDeliverySnapshotPrintSubmitted(order.id)) {
-        await native.markDeliverySnapshotPrintFailed(order.id);
-        throw new Error("背景列印已完成傳輸，但列印狀態回寫失敗。");
+    try {
+      const items = captured.items || [];
+      const total = Number(captured.total);
+      if (!(platform === "uber" || platform === "foodpanda") || !captured.platformOrderId || items.length === 0 || !Number.isFinite(total) || total < 0) {
+        throw new Error("目前外送訂單資料不完整，未送出列印。");
       }
-      const latestOrders = await native.getOrders();
-      const savedOrder = latestOrders.find((item) => item.id === order.id) || { ...order, printSubmitted: true, nativePrintPending: false };
-      await cacheOrderHistory(latestOrders, savedOrder);
-      notify("外送新單收據與標籤已送出列印。");
+      const config = await native.getEngineerConfig();
+      const printer: PrinterSettings = {
+        ...DEFAULT_PRINTER,
+        ...(config.printer || {}),
+        labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
+      };
+      const order: RemoteOrder = {
+        id: automatic ? captured.id! : `manual-capture-reprint-${Date.now()}`,
+        phone: "",
+        pickupTime: "",
+        status: "preparing",
+        total,
+        items,
+        createdAt: Date.now(),
+        source: platform,
+        sourceLabel: automatic ? (platform === "uber" ? "Uber Eats 外送" : "foodpanda 外送") : "外送訂單【補印／歷史補單】",
+        serviceMode: "delivery",
+        platformOrderId: captured.platformOrderId,
+        cutleryRequired: captured.cutleryRequired === true,
+        note: captured.note || "",
+        reprintFlag: !automatic,
+        historicalReprint: !automatic,
+        totalEstimated: captured.totalEstimated === true,
+        amountAvailable: captured.amountAvailable === true,
+        capturedText: captured.capturedText || "",
+        rawAccessibilityNodes: captured.rawAccessibilityNodes || [],
+      };
+      const results = await printConfiguredOrder(order, printer, config.storeName || "橘點門市", Math.max(1, printer.copies));
+      const failed = results.allResults.find((result) => !result.success);
+      if (failed) {
+        const message = failed.error || "目前外送訂單列印傳輸失敗。";
+        await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
+        if (automatic) await native.markDeliverySnapshotPrintFailed(order.id);
+        else await reportManualResult(false);
+        notify(`補印傳輸失敗：${message}`);
+        throw new Error(message);
+      }
+      if (automatic) {
+        if (!await native.markDeliverySnapshotPrintSubmitted(order.id)) {
+          await native.markDeliverySnapshotPrintFailed(order.id);
+          throw new Error("背景列印已完成傳輸，但列印狀態回寫失敗。");
+        }
+        const latestOrders = await native.getOrders();
+        const savedOrder = latestOrders.find((item) => item.id === order.id) || { ...order, printSubmitted: true, nativePrintPending: false };
+        await cacheOrderHistory(latestOrders, savedOrder);
+        notify("外送新單收據與標籤已送出列印。");
+        return;
+      }
+      await reportManualResult(true);
+      const savedOrder = await native.recordPrintedDeliveryOrder({ ...order, reprintFlag: true, historicalReprint: true });
+      if (!savedOrder) {
+        notify("列印已送出，但真實訂單保存失敗；請檢查本機儲存。");
+        throw new Error("列印成功後，訂單歷史／補印快取未能保存。");
+      }
+      await cacheOrderHistory(await native.getOrders(), savedOrder);
+      notify("目前訂單已送出列印。");
       return;
+    } catch (error) {
+      await reportManualResult(false);
+      throw error;
     }
-    const savedOrder = await native.recordPrintedDeliveryOrder({ ...order, reprintFlag: true, historicalReprint: true });
-    if (!savedOrder) {
-      notify("列印已送出，但真實訂單保存失敗；請檢查本機儲存。");
-      throw new Error("列印成功後，訂單歷史／補印快取未能保存。");
-    }
-    await cacheOrderHistory(await native.getOrders(), savedOrder);
-    notify(`目前訂單已送出列印。`);
-    return;
   }
   if (taskData?.action === ACTION_TEST_DELIVERY) {
     const config = await native.getEngineerConfig();

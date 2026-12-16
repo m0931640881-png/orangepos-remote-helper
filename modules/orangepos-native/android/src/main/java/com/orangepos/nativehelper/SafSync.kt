@@ -296,11 +296,19 @@ internal object SafSync {
       }
     }
     // The granted SAF tree itself is the destination root; write directly to root/incoming_orders.
-    val name = "order_${id}.json"
+    val orderTail = cleanOrder.optString("queueNumber").ifBlank { cleanOrder.optString("orderNumber") }
+    val safeTail = buildString {
+      orderTail.forEach { character -> if (character.isLetterOrDigit() || character == '_' || character == '-') append(character) }
+    }.take(80)
+    val name = if (safeTail.isBlank()) "order_${id}.json" else "order_${id}_${safeTail}.json"
     val existing = incoming.findFile(name)
     if (existing != null && (!existing.isFile || !existing.canWrite())) return false
     val output = existing ?: incoming.createFile("application/json", name) ?: return false
-    context.contentResolver.openOutputStream(output.uri, "wt")?.bufferedWriter(StandardCharsets.UTF_8)?.use { it.write(cleanOrder.toString(2)); it.write("\n") } ?: return false
+    val stream = context.contentResolver.openOutputStream(output.uri, "wt") ?: return false
+    stream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(cleanOrder.toString(2)); it.write("\n") }
+    if (name != "order_${id}.json") incoming.findFile("order_${id}.json")?.let { legacy ->
+      if (legacy.isFile && !legacy.delete()) Log.w(TAG, "Could not remove legacy unsuffixed incoming order ${legacy.name}")
+    }
     true
     } catch (e: Exception) { Log.w(TAG, "Could not write incoming order to SAF directory", e); false }
   }
@@ -438,14 +446,18 @@ internal object SafSync {
       val platformOrderId = cleanForPos(source.optString("platformOrderId"), 80)
       val number = cleanForPos(
         if (isDelivery && platformOrderId.isNotBlank()) platformOrderId
-        else source.optString("orderNumber").ifBlank { source.optString("shortOrderId").ifBlank { source.optString("ticketNumber") } },
+        else source.optString("orderNumber").ifBlank {
+          source.optString("shortOrderId").ifBlank { source.optString("ticketNumber").ifBlank { if (sourceType == "DINE_IN") displayDineInTable(table) else "" } }
+        },
         80,
       ).ifBlank { id }
+      val queueNumber = if (isDelivery && platformOrderId.isNotBlank()) platformOrderId
+        else cleanForPos(source.optString("queueNumber"), 80).ifBlank { number }
       val phone = cleanForPos(source.optString("customerPhone").ifBlank { source.optString("phone").ifBlank { source.optString("phoneNumber") } }, 40)
       val pickupTime = cleanForPos(source.optString("pickupTime").ifBlank { source.optString("scheduledTime") }, 80)
       JSONObject().put("id", id).put("sourceType", sourceType).put("orderType", orderType)
         .put("tableNumber", table).put("createdAt", createdAt).put("totalAmount", total)
-        .put("orderNumber", number).put("shortOrderId", number).put("ticketNumber", number)
+        .put("orderNumber", number).put("shortOrderId", number).put("queueNumber", queueNumber).put("ticketNumber", number)
         .put("customerPhone", phone).put("phone", phone).put("phoneNumber", phone)
         .put("pickupTime", pickupTime).put("scheduledTime", pickupTime)
         .put("note", note).put("items", items)
@@ -456,6 +468,11 @@ internal object SafSync {
   }
 
   private fun cleanIncomingOrder(context: Context, source: JSONObject): JSONObject? = canonicalOrderPayload(context, source)
+
+  private fun displayDineInTable(value: String): String {
+    if (value.endsWith("桌")) return value
+    return if (value.endsWith("號")) "${value}桌" else if (value.matches(Regex("[0-9]+"))) "${value}號桌" else "${value}桌"
+  }
 
   fun writeHelperStatus(context: Context): Boolean {
     return try {

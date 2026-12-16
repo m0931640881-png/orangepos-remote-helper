@@ -194,6 +194,7 @@ type NativeOrangePOS = {
   getDeliverySnapshot(orderId: string): DeliveryOrderSnapshot | null;
   markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
   markDeliverySnapshotPrintFailed(orderId: string): boolean;
+  notifyManualCapturePrintResult(platform: "uber" | "foodpanda", platformOrderId: string, success: boolean): boolean;
   claimLatestPrintedDeliverySnapshot(): DeliveryOrderSnapshot | null;
   releaseLatestPrintedDeliverySnapshotClaim(claimId: string): boolean;
   saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number): { ok: boolean; error?: string; uberCommissionRate?: number; foodpandaCommissionRate?: number };
@@ -253,6 +254,7 @@ export const OrangePOSNative = {
   async getDeliverySnapshot(orderId: string): Promise<DeliveryOrderSnapshot | null> { return getNative()?.getDeliverySnapshot(orderId) ?? null; },
   async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
   async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
+  async notifyManualCapturePrintResult(platform: "uber" | "foodpanda", platformOrderId: string, success: boolean): Promise<boolean> { return getNative()?.notifyManualCapturePrintResult(platform, platformOrderId, success) ?? false; },
   async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },
   async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
   async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },
