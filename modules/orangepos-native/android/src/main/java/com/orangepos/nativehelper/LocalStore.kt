@@ -909,10 +909,14 @@ internal class LocalStore(private val context: Context) {
     val requestedCarrierId = cleanText(payload.optString("carrierId", ""), 8).uppercase(Locale.ROOT)
     if (requestedCarrierId.isNotEmpty() && !requestedCarrierId.matches(Regex("/[A-Z0-9.+-]{7}"))) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_carrier_id"))
     val carrierId = requestedCarrierId
-    val ticketNumber = if (operationMode() == "single") nextDailyTicketNumber() else ""
+    // All QR order modes share this daily counter; delivery-platform captures use their platform IDs instead.
+    val ticketNumber = nextDailyTicketNumber()
+    val pickupTime = cleanText(payload.optString("pickupTime").ifBlank { payload.optString("scheduledTime") })
     val order = JSONObject().put("id", orderId).put("orderId", orderId).put("orderType", orderType)
       .put("source", "qr_remote").put("sourceType", sourceType).put("sourceLabel", sourceLabel).put("status", if (autoAccept) "preparing" else "pending")
-      .put("phone", cleanText(orderPhone, 20)).put("phoneNumber", cleanText(orderPhone, 20)).put("deviceId", deviceId).put("pickupTime", cleanText(payload.optString("pickupTime", "")))
+      .put("orderNumber", ticketNumber).put("shortOrderId", ticketNumber).put("ticketNumber", ticketNumber)
+      .put("phone", cleanText(orderPhone, 20)).put("phoneNumber", cleanText(orderPhone, 20)).put("customerPhone", cleanText(orderPhone, 20))
+      .put("deviceId", deviceId).put("pickupTime", pickupTime).put("scheduledTime", pickupTime)
       .put("serviceMode", serviceMode).put("tableNumber", tableNumber).put("carrierId", carrierId).put("clientRequestId", clientRequestId)
       .put("isAdditionalOrder", isAdditionalOrder).put("note", orderNote).put("remarks", orderNote).put("orderNote", orderNote)
       .put("ticketNumber", ticketNumber).put("items", orderItems).put("total", computedTotal).put("amount", computedTotal).put("units", units).put("createdAt", now.toString())
@@ -928,7 +932,7 @@ internal class LocalStore(private val context: Context) {
 
   private fun nextDailyTicketNumber(): String {
     val today = LocalDate.now(ZoneId.of("Asia/Taipei")).toString()
-    val start = engineerConfig().optInt("ticketStartNumber", 1).coerceIn(1, 999999)
+    val start = 1
     val next = if (prefs.getString("ticket_sequence_day", "") == today) prefs.getInt("ticket_sequence_next", start) else start
     prefs.edit().putString("ticket_sequence_day", today).putInt("ticket_sequence_next", next + 1).commit()
     return next.toString().padStart(3, '0')

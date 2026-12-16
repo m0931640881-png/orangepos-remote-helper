@@ -433,8 +433,21 @@ internal object SafSync {
       if (sourceType == "DINE_IN" && table.isBlank()) return null
       val note = source.optString("note").ifBlank { source.optString("remarks") }
         .replace(Regex("[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"), " ").trim().take(2000)
+      val isDelivery = serviceMode == "delivery" || source.optString("platformOrderId").isNotBlank() ||
+        source.optString("source").trim().lowercase(java.util.Locale.ROOT) in setOf("uber", "ubereats", "uber_eats", "foodpanda")
+      val platformOrderId = cleanForPos(source.optString("platformOrderId"), 80)
+      val number = cleanForPos(
+        if (isDelivery && platformOrderId.isNotBlank()) platformOrderId
+        else source.optString("orderNumber").ifBlank { source.optString("shortOrderId").ifBlank { source.optString("ticketNumber") } },
+        80,
+      ).ifBlank { id }
+      val phone = cleanForPos(source.optString("customerPhone").ifBlank { source.optString("phone").ifBlank { source.optString("phoneNumber") } }, 40)
+      val pickupTime = cleanForPos(source.optString("pickupTime").ifBlank { source.optString("scheduledTime") }, 80)
       JSONObject().put("id", id).put("sourceType", sourceType).put("orderType", orderType)
         .put("tableNumber", table).put("createdAt", createdAt).put("totalAmount", total)
+        .put("orderNumber", number).put("shortOrderId", number).put("ticketNumber", number)
+        .put("customerPhone", phone).put("phone", phone).put("phoneNumber", phone)
+        .put("pickupTime", pickupTime).put("scheduledTime", pickupTime)
         .put("note", note).put("items", items)
     } catch (error: Exception) {
       Log.w(TAG, "Could not canonicalize incoming order", error)
