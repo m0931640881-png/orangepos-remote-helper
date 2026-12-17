@@ -239,11 +239,13 @@ export default function HomeScreen() {
       const [nextOrders, online, operations, tunnelConfig] = await Promise.all([native.getOrders(), native.getServerStatus(), native.getLocalOperations(), native.getEngineerConfig()]);
       const dualMode = tunnelConfig.modes?.dual ?? tunnelConfig.operationMode === "dual";
       const shouldPrintLocally = (order: RemoteOrder) => !dualMode || order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda";
+      const failedDeliveryPrint = (order: RemoteOrder) => order.serviceMode === "delivery" && order.status === "preparing" &&
+        order.printDispatchFailed === true && order.printSubmitted !== true && order.nativePrintPending !== true && order.reprintFlag !== true;
       try { await cacheOrderHistory(nextOrders); }
       catch (cacheError) { console.warn("OrangePOS could not mirror native order history to AsyncStorage", cacheError); }
       if (!orderBaselineReady.current) {
         nextOrders.forEach((order) => knownOrderIds.current.add(order.id));
-        nextOrders.filter((order) => order.status === "preparing" && order.reprintFlag && order.reprintTarget === "local" && !order.reprintPrintSubmitted && shouldPrintLocally(order)).forEach((order) => {
+        nextOrders.filter((order) => (order.status === "preparing" && order.reprintFlag && order.reprintTarget === "local" && !order.reprintPrintSubmitted && shouldPrintLocally(order)) || failedDeliveryPrint(order)).forEach((order) => {
           if (autoPrintedOrderIds.current.has(order.id)) return;
           autoPrintedOrderIds.current.add(order.id);
           const activePrinter = printerSettingsRef.current;
@@ -274,8 +276,10 @@ export default function HomeScreen() {
           });
         }
         {
-          const printCandidates = added.filter((order) => order.status === "preparing" && !order.nativePrintPending && !autoPrintedOrderIds.current.has(order.id) &&
-            (order.reprintFlag ? order.reprintTarget === "local" && !order.reprintPrintSubmitted : autoAcceptOrdersRef.current) && shouldPrintLocally(order));
+          const failedCaptures = nextOrders.filter(failedDeliveryPrint);
+          const candidateById = new Map([...added, ...failedCaptures].map((order) => [order.id, order]));
+          const printCandidates = [...candidateById.values()].filter((order) => order.status === "preparing" && !order.nativePrintPending && !autoPrintedOrderIds.current.has(order.id) &&
+            (order.reprintFlag ? order.reprintTarget === "local" && !order.reprintPrintSubmitted : autoAcceptOrdersRef.current || failedDeliveryPrint(order)) && shouldPrintLocally(order));
           printCandidates.forEach((order) => {
             autoPrintedOrderIds.current.add(order.id);
             const activePrinter = printerSettingsRef.current;

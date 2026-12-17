@@ -213,6 +213,29 @@ export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSe
 export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "label") {
   const receiptResults: Awaited<ReturnType<typeof printOrder>> = [];
   const labelResults: Awaited<ReturnType<typeof printOrderLabels>> = [];
+  const isDeliveryOrder = order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda";
+  if (isDeliveryOrder) {
+    if (only !== "label") receiptResults.push(...await printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName));
+    if (only !== "receipt") {
+      const labelProfiles = settings.profiles?.filter((profile) => profile.enabled && (profile.purpose === "label" || profile.purpose === "both")) || [];
+      if (settings.profiles) {
+        for (const profile of labelProfiles) {
+          const label: LabelPrinterSettings = {
+            connection: profile.connection, host: profile.host, port: profile.port,
+            bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
+            printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true,
+          };
+          labelResults.push(...await printOrderLabels(order, label, storeName));
+        }
+        if (only === "label" && labelProfiles.length === 0) {
+          return { receiptResults, labelResults, allResults: [{ id: `${order.id}-printer-unconfigured`, success: false, error: "尚未啟用標籤機設定；訂單未送出列印。" }] };
+        }
+      } else if (settings.labelPrinter?.enabled) {
+        labelResults.push(...await printOrderLabels(order, settings.labelPrinter, storeName));
+      }
+    }
+    return { receiptResults, labelResults, allResults: [...receiptResults, ...labelResults] };
+  }
   const profiles = settings.profiles?.filter((profile) => profile.enabled && (!only || profile.purpose === only || profile.purpose === "both")) || [];
   if (!settings.profiles) {
     const [receipt, labels] = await Promise.all([

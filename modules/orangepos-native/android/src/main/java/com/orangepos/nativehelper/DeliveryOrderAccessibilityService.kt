@@ -66,6 +66,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private var activeAutoOpenVerified = false
   private var activeAutoOpenDetailSignature = ""
   private var activeAutoOpenStablePolls = 0
+  private var uberDetailReturnOrderId = ""
+  private var uberDetailReturnStartedAt = 0L
+  private var uberDetailCloseAttempted = false
   private val autoOpenAttempts = mutableMapOf<String, Int>()
   private val autoOpenLastAttemptAt = mutableMapOf<String, Long>()
   private val preparingCardQueue = mutableListOf<PreparingCard>()
@@ -87,6 +90,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private var expectedCountWarningOrderId = ""
   private val autoReturnPollRunnable = Runnable { pollForSuccessfulAutoPrint() }
   private val autoReturnBackRunnable = Runnable { returnToPreparingListAfterPrint() }
+  private val uberDetailReturnRunnable = Runnable { verifyUberDetailReturn() }
   private val periodicDeliveryInspectionRunnable = Runnable { inspectDeliveryScreenPeriodically() }
 
   private fun platformForPackage(packageName: String): String? {
@@ -230,6 +234,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     handler.removeCallbacks(notificationTestTimeout)
     handler.removeCallbacks(autoReturnPollRunnable)
     handler.removeCallbacks(autoReturnBackRunnable)
+    handler.removeCallbacks(uberDetailReturnRunnable)
     handler.removeCallbacks(periodicDeliveryInspectionRunnable)
     handler.removeCallbacks(detailVerifyRunnable)
     handler.removeCallbacks(detailWatchdogRunnable)
@@ -248,6 +253,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     handler.removeCallbacks(notificationTestTimeout)
     handler.removeCallbacks(autoReturnPollRunnable)
     handler.removeCallbacks(autoReturnBackRunnable)
+    handler.removeCallbacks(uberDetailReturnRunnable)
     handler.removeCallbacks(periodicDeliveryInspectionRunnable)
     handler.removeCallbacks(detailVerifyRunnable)
     handler.removeCallbacks(detailWatchdogRunnable)
@@ -408,8 +414,11 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
           Log.w(TAG, "Order $orderId reached the ${detailTimeoutMs / 1000}-second detail limit without readable product rows; refusing to fabricate a print")
           if (manual) finishManualCapture("明細等待逾時，尚無可辨識商品，未產生假單。", fallbackToHistory = false)
           automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
-          if (!closeOrderDetailWithX(root)) performGlobalAction(GLOBAL_ACTION_BACK)
-          if (activeAutoOpenKey.isNotBlank()) releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+          if (platform == "uber") startUberDetailReturnVerification(orderId)
+          else {
+            if (!closeOrderDetailWithX(root)) performGlobalAction(GLOBAL_ACTION_BACK)
+            if (activeAutoOpenKey.isNotBlank()) releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+          }
         }
         resetScan()
         return
@@ -1048,8 +1057,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val stillOnPreparingList = stillOnPreparingCard && !detailSurface
       if (activeAutoOpenKey.substringBefore('|') == "uber" && isAwaitingUberManualAcceptance(lines, visible)) {
         automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
-        if (!closeOrderDetailWithX(root)) performGlobalAction(GLOBAL_ACTION_BACK)
-        releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+        startUberDetailReturnVerification(activeOrderId)
       } else if (idSeen && !stillOnPreparingList && detailSurface &&
         (activeAutoOpenKey.substringBefore('|') != "uber" || hasDetailTrigger) &&
         (activeAutoOpenKey.substringBefore('|') == "uber" || (!loading && hasReadableItem && activeAutoOpenStablePolls >= DETAIL_STABLE_POLL_COUNT))) {
@@ -1105,6 +1113,69 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private fun detailContentTimeout(platform: String): Long =
     if (platform == "uber") UBER_DETAIL_CONTENT_LOAD_TIMEOUT_MS else DETAIL_CONTENT_LOAD_TIMEOUT_MS
 
+  private fun startUberDetailReturnVerification(orderId: String) {
+    if (orderId.isBlank()) return
+    handler.removeCallbacks(uberDetailReturnRunnable)
+    uberDetailReturnOrderId = orderId
+    uberDetailReturnStartedAt = android.os.SystemClock.elapsedRealtime()
+    uberDetailCloseAttempted = false
+    handler.removeCallbacks(captureRunnable)
+    capturePending.set(false)
+    handler.post(uberDetailReturnRunnable)
+  }
+
+  private fun verifyUberDetailReturn() {
+    val orderId = uberDetailReturnOrderId
+    if (orderId.isBlank()) return
+    val elapsed = android.os.SystemClock.elapsedRealtime() - uberDetailReturnStartedAt
+    val root = deliveryWindowRoot()
+    if (root == null) {
+      if (elapsed >= UBER_DETAIL_RETURN_VERIFY_TIMEOUT_MS) {
+        Toast.makeText(applicationContext, "未能確認回到 Uber「準備中」列表；未使用系統返回鍵，請手動返回接單等待區。", Toast.LENGTH_LONG).show()
+        releaseAutoOpenAttempt(null)
+      } else handler.postDelayed(uberDetailReturnRunnable, UBER_CLOSE_RETRY_DELAY_MS)
+      return
+    }
+    try {
+      if (platformForPackage(root.packageName?.toString().orEmpty()) != "uber") {
+        Log.w(TAG, "Uber detail return verification stopped because the merchant app is no longer the active delivery window")
+        releaseAutoOpenAttempt(null)
+        return
+      }
+      val lines = mutableListOf<ScreenLine>()
+      collect(root, lines, 0)
+      lines.removeAll { isUberCaptureNoise(it.text) }
+      val visible = lines.joinToString(" ") { it.text }
+      val historical = HISTORICAL_LIST_PATTERN.containsMatchIn(visible)
+      val detailOrderId = findOrderId("uber", lines)
+      val detailSurface = detailOrderId.equals(orderId, true) &&
+        (isAutoOpenOrderDetailSurface(lines, orderId) || hasAnyDetailCaptureTrigger(lines) || hasLoadingIndicator(root))
+      val isPreparingList = !historical && PREPARING_LIST_PATTERN.containsMatchIn(visible) && !detailSurface &&
+        (findPreparingCards(root, "uber").isNotEmpty() || !hasAnyDetailCaptureTrigger(lines))
+      if (isPreparingList) {
+        Log.i(TAG, "Uber detail close confirmed on the preparing/ready list for ${orderId.takeLast(5)}")
+        releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+        return
+      }
+      if (!uberDetailCloseAttempted) {
+        uberDetailCloseAttempted = true
+        if (!closeOrderDetailWithX(root)) {
+          Toast.makeText(applicationContext, "找不到可確認派發的 Uber 明細關閉 X；未使用系統返回鍵，請手動返回準備中列表。", Toast.LENGTH_LONG).show()
+          releaseAutoOpenAttempt(null)
+          return
+        }
+        handler.postDelayed(uberDetailReturnRunnable, UBER_CLOSE_RETRY_DELAY_MS)
+      } else if (elapsed >= UBER_DETAIL_RETURN_VERIFY_TIMEOUT_MS) {
+        Toast.makeText(applicationContext, "已點擊一次 Uber 明細關閉 X，但未確認回到「準備中」列表；未再點擊或使用系統返回鍵，請手動返回接單等待區。", Toast.LENGTH_LONG).show()
+        releaseAutoOpenAttempt(null)
+      } else {
+        handler.postDelayed(uberDetailReturnRunnable, UBER_CLOSE_RETRY_DELAY_MS)
+      }
+    } finally {
+      runCatching { root.recycle() }
+    }
+  }
+
   private fun postPrintReturnDelay(platform: String): Long =
     if (platform == "uber") UBER_RETURN_AFTER_PRINT_DELAY_MS else AUTO_RETURN_AFTER_PRINT_DELAY_MS
 
@@ -1157,6 +1228,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     // Do not leave the merchant app when a tap merely selected the list card.
     if (detailVisibleOrTransitioning) {
       automatedInteractionSuppressUntil = now + AUTO_INTERACTION_SUPPRESSION_MS
+      if (platform == "uber") {
+        startUberDetailReturnVerification(orderId)
+        return
+      }
       if (!performGlobalAction(GLOBAL_ACTION_BACK)) {
         handler.postDelayed(detailWatchdogRunnable, closeRetryDelay(platform))
         return
@@ -1167,9 +1242,13 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun releaseAutoOpenAttempt(retryDelayMs: Long) {
+  private fun releaseAutoOpenAttempt(retryDelayMs: Long?) {
     handler.removeCallbacks(detailVerifyRunnable)
     handler.removeCallbacks(detailWatchdogRunnable)
+    handler.removeCallbacks(uberDetailReturnRunnable)
+    uberDetailReturnOrderId = ""
+    uberDetailReturnStartedAt = 0L
+    uberDetailCloseAttempted = false
     clearPendingAutoReturn()
     activeListOrderId = ""
     activeAutoOpenKey = ""
@@ -1183,8 +1262,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     returningPreparingListToTop = false
     handler.removeCallbacks(captureRunnable)
     capturePending.set(false)
-    captureNotBeforeAt = android.os.SystemClock.elapsedRealtime() + retryDelayMs
-    scheduleCapture(retryDelayMs)
+    if (retryDelayMs != null) {
+      captureNotBeforeAt = android.os.SystemClock.elapsedRealtime() + retryDelayMs
+      scheduleCapture(retryDelayMs)
+    }
   }
 
   private fun beginAutoOpen(root: AccessibilityNodeInfo, card: PreparingCard, now: Long): Boolean {
@@ -1423,7 +1504,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val detailSurface = detailOrderId.equals(pendingAutoReturnPlatformOrderId, true) &&
         (isAutoOpenOrderDetailSurface(lines, pendingAutoReturnPlatformOrderId) || hasAnyDetailCaptureTrigger(lines) || hasLoadingIndicator(root))
       val isPreparingList = !historical && PREPARING_LIST_PATTERN.containsMatchIn(visible) &&
-        (preparingCardsVisible || !detailSurface)
+        !detailSurface && (preparingCardsVisible || !hasAnyDetailCaptureTrigger(lines))
       if (isPreparingList) {
         val signature = pageSignature(lines)
         if (signature.isNotBlank() && signature == autoReturnListSignature) autoReturnListStablePolls++
@@ -1445,21 +1526,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         autoReturnCloseAttemptAt = now
         autoReturnListSignature = ""
         autoReturnListStablePolls = 0
-        if (!closed) {
-          autoReturnBackFallbackAttempted = performGlobalAction(GLOBAL_ACTION_BACK)
-          if (!autoReturnBackFallbackAttempted) {
-            handler.postDelayed(autoReturnBackRunnable, UBER_CLOSE_RETRY_DELAY_MS)
-            return
-          }
-        }
-        handler.postDelayed(autoReturnBackRunnable, UBER_CLOSE_RETRY_DELAY_MS)
-      } else if (attemptAge >= UBER_X_CLOSE_VERIFY_MS && !autoReturnBackFallbackAttempted) {
-        autoReturnBackFallbackAttempted = performGlobalAction(GLOBAL_ACTION_BACK)
-        autoReturnCloseAttemptAt = now
+        autoReturnBackFallbackAttempted = true
+        if (!closed) Log.w(TAG, "Could not dispatch the single Uber close-X gesture; refusing to use Android global back")
         handler.postDelayed(autoReturnBackRunnable, UBER_CLOSE_RETRY_DELAY_MS)
       } else if (autoReturnBackFallbackAttempted && attemptAge >= UBER_BACK_VERIFY_TIMEOUT_MS) {
-        Toast.makeText(applicationContext, "已送印，但未能確認返回 Uber「準備中」列表；請手動回到接單等待區。", Toast.LENGTH_LONG).show()
-        releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+        Toast.makeText(applicationContext, "已送印，但點擊一次明細關閉 X 後仍未確認返回 Uber「準備中」列表；未再點擊或使用系統返回鍵，請手動回到接單等待區。", Toast.LENGTH_LONG).show()
+        releaseAutoOpenAttempt(null)
       } else {
         handler.postDelayed(autoReturnBackRunnable, UBER_CLOSE_RETRY_DELAY_MS)
       }
@@ -1487,6 +1559,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
   private fun resetPreparingListState() {
     clearPendingAutoReturn()
+    handler.removeCallbacks(uberDetailReturnRunnable)
+    uberDetailReturnOrderId = ""
+    uberDetailReturnStartedAt = 0L
+    uberDetailCloseAttempted = false
     activeAutoOpenKey = ""
     activeAutoOpenStartedAt = 0L
     activeAutoOpenVerified = false
@@ -1685,16 +1761,19 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   }
 
   private fun closeOrderDetailWithX(root: AccessibilityNodeInfo): Boolean {
-    val closePattern = Regex("^(?:x|×|✕|✖|close|dismiss|關閉|關閉訂單)$", RegexOption.IGNORE_CASE)
+    val closePattern = Regex("^(?:x|×|✕|✖)$", RegexOption.IGNORE_CASE)
     fun findCloseNode(node: AccessibilityNodeInfo, depth: Int = 0): AccessibilityNodeInfo? {
       if (depth > 24) return null
       val label = listOf(node.text?.toString(), node.contentDescription?.toString())
         .filterNotNull().joinToString(" ").trim()
       val bounds = Rect()
       node.getBoundsInScreen(bounds)
-      val leftTopClose = bounds.width() > 0 && bounds.height() > 0 && bounds.centerX() <= screenWidthPx() * 0.20f &&
-        bounds.centerY() <= screenHeightPx() * 0.15f
-      if (label.isNotBlank() && closePattern.matches(label) && leftTopClose) return AccessibilityNodeInfo.obtain(node)
+      val topCorner = bounds.width() > 0 && bounds.height() > 0 && bounds.centerY() <= screenHeightPx() * 0.18f &&
+        (bounds.centerX() <= screenWidthPx() * 0.25f || bounds.centerX() >= screenWidthPx() * 0.75f)
+      val lowerLabel = label.lowercase(Locale.ROOT)
+      val semanticClose = label.isNotBlank() &&
+        (closePattern.matches(label.trim()) || lowerLabel.contains("close") || lowerLabel.contains("dismiss") || label.contains("關閉"))
+      if (semanticClose && topCorner) return AccessibilityNodeInfo.obtain(node)
       for (index in 0 until node.childCount) {
         val child = runCatching { node.getChild(index) }.getOrNull() ?: continue
         val found = try { findCloseNode(child, depth + 1) } finally { runCatching { child.recycle() } }
@@ -1710,15 +1789,17 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         closeNode.getBoundsInScreen(bounds)
         val x = bounds.centerX().toFloat()
         val y = bounds.centerY().toFloat()
-        if (bounds.width() > 0 && bounds.height() > 0 && x <= screenWidthPx() * 0.20f && y <= screenHeightPx() * 0.15f) {
+        if (bounds.width() > 0 && bounds.height() > 0 && y <= screenHeightPx() * 0.18f &&
+          (x <= screenWidthPx() * 0.25f || x >= screenWidthPx() * 0.75f)) {
           val path = Path().apply { moveTo(x, y) }
           val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 100L)).build()
           automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
-          if (runCatching { dispatchGesture(gesture, null, null) }.getOrDefault(false)) return true
+          return runCatching { dispatchGesture(gesture, null, null) }.getOrDefault(false)
         }
       } finally {
         runCatching { closeNode.recycle() }
       }
+      return false
     }
 
     if (android.os.Build.VERSION.SDK_INT < 24) return false
@@ -2116,6 +2197,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val UBER_LIST_RETURN_SETTLE_MS = 1000L
     private const val UBER_X_CLOSE_VERIFY_MS = 1000L
     private const val UBER_BACK_VERIFY_TIMEOUT_MS = 1000L
+    private const val UBER_DETAIL_RETURN_VERIFY_TIMEOUT_MS = 4000L
     private const val AUTO_OPEN_DETAIL_VERIFY_DELAY_MS = 2000L
     private const val DETAIL_VERIFY_POLL_MS = 500L
     private const val DETAIL_STABLE_POLL_COUNT = 2

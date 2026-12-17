@@ -32,6 +32,11 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
     const platform = captured.platform;
     const automatic = captured.nativePrintPending === true && Boolean(captured.id) && captured.reprintFlag !== true;
     let manualResultReported = false;
+    let retryOrder: RemoteOrder | null = null;
+    let retryPrinter = DEFAULT_PRINTER;
+    let retryStoreName = "橘點門市";
+    let failureQueued = false;
+    let automaticPrintSubmitted = false;
     const reportManualResult = async (success: boolean) => {
       if (automatic || manualResultReported || !(platform === "uber" || platform === "foodpanda") || !captured.platformOrderId) return;
       manualResultReported = true;
@@ -49,6 +54,8 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         ...(config.printer || {}),
         labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
       };
+      retryPrinter = printer;
+      retryStoreName = config.storeName || "橘點門市";
       const order: RemoteOrder = {
         id: automatic ? captured.id! : `manual-capture-reprint-${Date.now()}`,
         phone: "",
@@ -70,21 +77,21 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         capturedText: captured.capturedText || "",
         rawAccessibilityNodes: captured.rawAccessibilityNodes || [],
       };
+      retryOrder = order;
       const results = await printConfiguredOrder(order, printer, config.storeName || "橘點門市", Math.max(1, printer.copies));
       const failed = results.allResults.find((result) => !result.success);
       if (failed) {
         const message = failed.error || "目前外送訂單列印傳輸失敗。";
         await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
-        if (automatic) await native.markDeliverySnapshotPrintFailed(order.id);
-        else await reportManualResult(false);
-        notify(`補印傳輸失敗：${message}`);
+        failureQueued = true;
+        if (!automatic) await reportManualResult(false);
         throw new Error(message);
       }
       if (automatic) {
         if (!await native.markDeliverySnapshotPrintSubmitted(order.id)) {
-          await native.markDeliverySnapshotPrintFailed(order.id);
           throw new Error("背景列印已完成傳輸，但列印狀態回寫失敗。");
         }
+        automaticPrintSubmitted = true;
         const latestOrders = await native.getOrders();
         const savedOrder = latestOrders.find((item) => item.id === order.id) || { ...order, printSubmitted: true, nativePrintPending: false };
         await cacheOrderHistory(latestOrders, savedOrder);
@@ -101,7 +108,29 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       notify("目前訂單已送出列印。");
       return;
     } catch (error) {
-      await reportManualResult(false);
+      const message = error instanceof Error ? error.message : String(error);
+      if (automatic && captured.id && !automaticPrintSubmitted) {
+        if (retryOrder && !failureQueued) {
+          try {
+            await enqueueFailedPrint({ id: `${retryOrder.id}:${Date.now()}`, order: retryOrder, printer: retryPrinter, storeName: retryStoreName, reason: message });
+            failureQueued = true;
+          } catch (queueError) {
+            console.error("OrangePOS could not persist the automatic delivery print retry", queueError);
+          }
+        }
+        try {
+          if (!await native.markDeliverySnapshotPrintFailed(captured.id)) {
+            console.warn(`OrangePOS could not mark automatic delivery print ${captured.id} as failed`);
+          }
+        } catch (stateError) {
+          console.error("OrangePOS could not persist automatic delivery print failure state", stateError);
+        }
+        notify(`外送新單自動列印失敗，已記錄補印狀態${failureQueued ? "並加入待補印佇列" : ""}：${message}`);
+      } else if (automatic) {
+        notify(`外送新單已送至印表機通道，但後續狀態同步失敗：${message}`);
+      } else {
+        await reportManualResult(false);
+      }
       throw error;
     }
   }

@@ -112,6 +112,8 @@ internal class LocalHttpServer(private val context: Context) {
   }
 
   private fun route(req: Request): Response {
+    val storeApiPath = Regex("^/(store[a-z0-9_-]*)(/api/.*)$", RegexOption.IGNORE_CASE).matchEntire(req.path)
+    if (storeApiPath != null) return route(req.copy(path = storeApiPath.groupValues[2]))
     if (req.method == "OPTIONS") return if (req.path.startsWith("/api/")) json(200, JSONObject().put("ok", true)) else Response(204, "text/plain; charset=utf-8", "")
     if (req.method == "GET") staticAsset(req.path)?.let { return Response(200, it.first, it.second) }
     if (req.path.startsWith("/api/menu-manager/") && !isLoopback(req)) return error(403, "menu_manager_local_only")
@@ -289,7 +291,13 @@ internal class LocalHttpServer(private val context: Context) {
   }
 
   private fun staticAsset(path: String): Pair<String, String>? {
-    val asset = when (path) { "/", "/index.html" -> "index.html"; "/hq-orangepos", "/hq-orangepos/" -> "hq-orangepos.html"; "/hq-monitor.html" -> "hq-monitor.html"; "/menu-manager", "/menu-manager/" -> "menu-manager.html"; else -> return null }
+    val asset = when (path) {
+      "/", "/index.html" -> "index.html"
+      "/hq-orangepos", "/hq-orangepos/" -> "hq-orangepos.html"
+      "/hq-monitor.html" -> "hq-monitor.html"
+      "/menu-manager", "/menu-manager/" -> "menu-manager.html"
+      else -> if (Regex("^/store[a-z0-9_-]*/?$", RegexOption.IGNORE_CASE).matches(path)) "index.html" else return null
+    }
     return try { context.assets.open("web/$asset").bufferedReader().use { ("text/html; charset=utf-8" to it.readText()) } } catch (_: Exception) { "text/html; charset=utf-8" to fallbackPage(asset) }
   }
   private fun isLoopback(req: Request): Boolean = runCatching {

@@ -43,6 +43,7 @@ export type RemoteOrder = {
   reprintPrintSubmitted?: boolean;
   printSubmitted?: boolean;
   nativePrintPending?: boolean;
+  printDispatchFailed?: boolean;
   isTestOrder?: boolean;
   units?: number;
   totalEstimated?: boolean;
