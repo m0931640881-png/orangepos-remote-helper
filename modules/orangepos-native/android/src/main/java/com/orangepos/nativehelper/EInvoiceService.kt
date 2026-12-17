@@ -59,7 +59,7 @@ internal object EInvoiceService {
     prefs.edit().putString(LEDGER, ledger.toString()).commit()
     return try {
       val providerConfig = credentialsFor(config, provider, env)
-      val response = if (provider == "ecpay") issueEcpay(order, providerConfig, env) else issueAmego(order, providerConfig, env)
+      val response = if (provider == "ecpay") issueEcpay(order, providerConfig, env) else issueAmego(order, providerConfig)
       val invoice = JSONObject(response.toString()).put("provider", provider).put("issuedAt", response.optString("issuedAt", Instant.now().toString()))
       val sellerTaxId = response.optString("sellerTaxId").ifBlank { providerConfig.optString(if (provider == "ecpay") "ecpaySellerTaxId" else "amegoSellerTaxId") }
       invoice.put("sellerTaxId", sellerTaxId)
