@@ -2132,7 +2132,7 @@ function EngineerModal(props: {
     : `Secure（加密）SPP：${bluetoothDiagnostics.secureSppListenerReady === true ? "已監聽" : "尚未監聽"}；Insecure（免加密）SPP：${bluetoothDiagnostics.insecureSppListenerReady === true ? "已監聽" : "尚未監聽"}`;
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
   const recentRawHexPackets = (props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
-    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; truncated?: boolean; receivedAt?: number }>;
+    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; truncated?: boolean; receivedAt?: number }>;
   }).recentRawHexPackets || [];
   const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（Epson ENPC 與 mDNS 已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或探索服務尚未就緒";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
@@ -2184,6 +2184,7 @@ function EngineerModal(props: {
           {recentRawHexPackets.length > 0 ? recentRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 8 }}>
             <Text style={styles.helpText}>{packet.transport || "未知通道"}・{packet.byteCount ?? 0} bytes{packet.truncated ? "（僅顯示前 80 bytes）" : ""}</Text>
             <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
+            <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}</Text>
           </View>) : <Text style={styles.helpText}>尚未收到 SPP 或 TCP 9100 封包。</Text>}
         </View>
         <View style={extraStyles.moduleConsole}>

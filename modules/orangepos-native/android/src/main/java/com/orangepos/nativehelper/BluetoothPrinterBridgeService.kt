@@ -42,6 +42,161 @@ import java.util.concurrent.atomic.AtomicLong
 
 private data class VirtualNetworkIdentity(val ip: ByteArray, val subnetMask: ByteArray, val gateway: ByteArray, val mac: ByteArray)
 
+/** Scans a continuous printer command stream, retaining partial control sequences across reads. */
+private class PrinterCommandStreamScanner {
+  data class Result(val printData: ByteArray, val replies: List<ByteArray>)
+
+  private var pending = ByteArray(0)
+  private var opaquePayloadRemaining = 0L
+
+  @Synchronized
+  fun consume(input: ByteArray): Result {
+    val data = pending + input
+    val printData = ByteArrayOutputStream(data.size)
+    val replies = mutableListOf<ByteArray>()
+    var index = 0
+    while (index < data.size) {
+      val remaining = data.size - index
+      val first = u8(data[index])
+      val second = if (remaining >= 2) u8(data[index + 1]) else -1
+
+      if (opaquePayloadRemaining > 0) {
+        val payloadCount = minOf(remaining.toLong(), opaquePayloadRemaining).toInt()
+        printData.write(data, index, payloadCount)
+        index += payloadCount
+        opaquePayloadRemaining -= payloadCount
+        continue
+      }
+
+      if (first == 0x1d && second == 0x76) {
+        if (remaining < 3) break
+        if (u8(data[index + 2]) == 0x30) {
+          if (remaining < 8) break
+          val widthBytes = u8(data[index + 4]) + (u8(data[index + 5]) shl 8)
+          val height = u8(data[index + 6]) + (u8(data[index + 7]) shl 8)
+          printData.write(data, index, 8)
+          index += 8
+          opaquePayloadRemaining = widthBytes.toLong() * height
+          continue
+        }
+      }
+
+      if (first == 0x1b && second == 0x2a) {
+        if (remaining < 3) break
+        val mode = u8(data[index + 2])
+        if (mode == 0 || mode == 1 || mode == 32 || mode == 33) {
+          if (remaining < 5) break
+          val width = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
+          val bytesPerColumn = if (mode == 0 || mode == 1) 1 else 3
+          printData.write(data, index, 5)
+          index += 5
+          opaquePayloadRemaining = width.toLong() * bytesPerColumn
+          continue
+        }
+      }
+
+      if (first == 0x10 && second == 0x14) {
+        if (remaining < 3) break
+        if (u8(data[index + 2]) == 0x08) {
+          if (remaining < 10) break
+          replies += byteArrayOf(0x37, 0x25, 0x00)
+          index += 10
+          continue
+        }
+      }
+
+      if (first == 0x1d && second == 0x28) {
+        if (remaining < 3) break
+        if (u8(data[index + 2]) == 0x45 && matchesPrefix(data, index, GS_E_PREFIX)) {
+          if (remaining < 7) break
+          val function = data[index + 6]
+          replies += byteArrayOf(0x37, 0x21, function) + "00000000".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+          index += 7
+          continue
+        }
+      }
+
+      val incompletePrefix = when {
+        first == 0x10 && remaining < 2 -> true
+        first == 0x10 && second == 0x04 && remaining < 3 -> true
+        first == 0x1d && remaining < 2 -> true
+        first == 0x1d && second in setOf(0x49, 0x61) && remaining < 3 -> true
+        first == 0x1b && remaining < 2 -> true
+        first == 0x1b && second in setOf(0x06, 0x1e, 0x3d) && remaining < 3 -> true
+        else -> false
+      }
+      if (incompletePrefix) break
+
+      if (remaining >= 3) {
+        val third = u8(data[index + 2])
+        when {
+          first == 0x10 && second == 0x04 && third in 1..4 -> {
+            replies += byteArrayOf(if (third == 1) 0x16.toByte() else 0x12.toByte())
+            index += 3
+            continue
+          }
+          first == 0x1d && second == 0x49 -> {
+            replies += PRINTER_MODEL_REPLY
+            index += 3
+            continue
+          }
+          first == 0x1d && second == 0x61 -> {
+            replies += HEARTBEAT_STATUS
+            index += 3
+            continue
+          }
+          first == 0x1b && second == 0x3d -> {
+            index += 3
+            continue
+          }
+          first == 0x1b && second == 0x1e && third == 0x61 -> {
+            replies += STAR_READY_STATUS
+            index += 3
+            continue
+          }
+          first == 0x1b && second == 0x06 && third == 0x01 -> {
+            replies += STAR_READY_STATUS
+            index += 3
+            continue
+          }
+        }
+      }
+
+      if (remaining >= 2 && first == 0x1b && second == 0x76) {
+        replies += byteArrayOf(0x00)
+        index += 2
+        continue
+      }
+
+      printData.write(data[index].toInt())
+      index++
+    }
+    pending = data.copyOfRange(index, data.size)
+    return Result(printData.toByteArray(), replies)
+  }
+
+  @Synchronized
+  fun drainPending(): ByteArray {
+    pending = ByteArray(0)
+    return ByteArray(0)
+  }
+
+  private fun matchesPrefix(data: ByteArray, offset: Int, prefix: ByteArray): Boolean {
+    val count = minOf(data.size - offset, prefix.size)
+    for (index in 0 until count) if (data[offset + index] != prefix[index]) return false
+    return true
+  }
+
+  private fun u8(value: Byte) = value.toInt() and 0xff
+
+  private companion object {
+    val GS_E_PREFIX = byteArrayOf(0x1d, 0x28, 0x45, 0x02, 0x00, 0x06)
+    val PRINTER_MODEL_REPLY = byteArrayOf(0x5f) + "TM-m30".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+    val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
+    val STAR_READY_STATUS = byteArrayOf(0x23, 0x86.toByte(), 0, 0, 0, 0, 0, 0, 0)
+  }
+}
+
 /** Bluetooth Classic SPP receiver for order data sent by compatible printer clients. */
 class BluetoothPrinterBridgeService : Service() {
   @Volatile private var running = false
@@ -519,21 +674,16 @@ class BluetoothPrinterBridgeService : Service() {
     }, HEARTBEAT_INTERVAL_SECONDS, HEARTBEAT_INTERVAL_SECONDS, TimeUnit.SECONDS)
 
   /** Stores a bounded diagnostic snapshot of each transport read without changing print data. */
-  private fun recordRawPacket(transport: String, data: ByteArray) {
+  private fun recordRawPacket(transport: String, data: ByteArray, repliesSent: List<ByteArray>) {
     if (data.isEmpty()) return
     val capturedBytes = minOf(data.size, MAX_CAPTURED_HEX_BYTES)
-    val hex = buildString(capturedBytes * 3) {
-      for (index in 0 until capturedBytes) {
-        if (index > 0) append(' ')
-        val value = data[index].toInt() and 0xff
-        append(HEX_DIGITS[value ushr 4])
-        append(HEX_DIGITS[value and 0x0f])
-      }
-    }
+    val hex = formatHex(data, capturedBytes)
+    val txReplyHex = repliesSent.joinToString(" | ") { reply -> formatHex(reply, reply.size) }
     val packet = JSONObject()
       .put("transport", transport)
       .put("byteCount", data.size)
       .put("hex", hex)
+      .put("txReplyHex", txReplyHex)
       .put("truncated", data.size > MAX_CAPTURED_HEX_BYTES)
       .put("receivedAt", System.currentTimeMillis().toDouble())
     synchronized(packetCaptureLock) {
@@ -552,11 +702,20 @@ class BluetoothPrinterBridgeService : Service() {
     }
   }
 
+  private fun formatHex(data: ByteArray, count: Int): String = buildString(count * 3) {
+    for (index in 0 until minOf(count, data.size)) {
+      if (index > 0) append(' ')
+      val value = data[index].toInt() and 0xff
+      append(HEX_DIGITS[value ushr 4])
+      append(HEX_DIGITS[value and 0x0f])
+    }
+  }
+
   private fun receiveTcpConnection(socket: java.net.Socket, identity: String) {
     val buffer = ByteArray(8192)
     val jobBuffer = ByteArrayOutputStream()
     val bufferLock = Any()
-    val statusFilter = EscPosStatusFilter()
+    val streamScanner = PrinterCommandStreamScanner()
     var flushFuture: ScheduledFuture<*>? = null
     var heartbeatFuture: ScheduledFuture<*>? = null
     try {
@@ -570,9 +729,17 @@ class BluetoothPrinterBridgeService : Service() {
           if (count < 0) break
           if (count == 0) continue
           val receivedBytes = buffer.copyOf(count)
-          recordRawPacket("TCP 9100", receivedBytes)
-          val filtered = statusFilter.consume(receivedBytes)
-          filtered.replies.forEach { reply -> synchronized(outputLock) { output.write(reply); output.flush() } }
+          val filtered = streamScanner.consume(receivedBytes)
+          val repliesSent = mutableListOf<ByteArray>()
+          try {
+            filtered.replies.forEach { reply ->
+              synchronized(outputLock) { output.write(reply); output.flush() }
+              repliesSent += reply
+            }
+          } finally {
+            runCatching { recordRawPacket("TCP 9100", receivedBytes, repliesSent) }
+              .onFailure { Log.w(TAG, "Could not save TCP printer hex diagnostics", it) }
+          }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
             flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity)
@@ -585,7 +752,7 @@ class BluetoothPrinterBridgeService : Service() {
     } finally {
       heartbeatFuture?.cancel(false)
       flushFuture?.cancel(false)
-      val pending = statusFilter.drainPending()
+      val pending = streamScanner.drainPending()
       synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
       flushJob(jobBuffer, bufferLock, identity)
     }
@@ -619,7 +786,7 @@ class BluetoothPrinterBridgeService : Service() {
     val buffer = ByteArray(8192)
     val jobBuffer = ByteArrayOutputStream()
     val bufferLock = Any()
-    val statusFilter = EscPosStatusFilter()
+    val streamScanner = PrinterCommandStreamScanner()
     var flushFuture: ScheduledFuture<*>? = null
     var heartbeatFuture: ScheduledFuture<*>? = null
     try {
@@ -633,9 +800,17 @@ class BluetoothPrinterBridgeService : Service() {
           if (count < 0) break
           if (count == 0) continue
           val receivedBytes = buffer.copyOf(count)
-          recordRawPacket("Bluetooth SPP", receivedBytes)
-          val filtered = statusFilter.consume(receivedBytes)
-          filtered.replies.forEach { reply -> synchronized(outputLock) { output.write(reply); output.flush() } }
+          val filtered = streamScanner.consume(receivedBytes)
+          val repliesSent = mutableListOf<ByteArray>()
+          try {
+            filtered.replies.forEach { reply ->
+              synchronized(outputLock) { output.write(reply); output.flush() }
+              repliesSent += reply
+            }
+          } finally {
+            runCatching { recordRawPacket("Bluetooth SPP", receivedBytes, repliesSent) }
+              .onFailure { Log.w(TAG, "Could not save Bluetooth printer hex diagnostics", it) }
+          }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
             flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity)
@@ -650,7 +825,7 @@ class BluetoothPrinterBridgeService : Service() {
     } finally {
       heartbeatFuture?.cancel(false)
       flushFuture?.cancel(false)
-      val pending = statusFilter.drainPending()
+      val pending = streamScanner.drainPending()
       synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
       flushJob(jobBuffer, bufferLock, identity)
     }
