@@ -336,6 +336,10 @@ export default function HomeScreen() {
           let status: "submitted" | "failed" = "failed";
           let message = "";
           try {
+            if (!await native.claimInvoiceProofPrint(order.id)) {
+              invoicePrintBusyIds.current.delete(order.id);
+              return;
+            }
             const target = { ...DEFAULT_INVOICE_PRINTER, ...(tunnelConfig.invoicePrinter || {}) };
             const results = await sendInvoiceProof(order, target);
             message = invoicePrintFailure(results) || "";

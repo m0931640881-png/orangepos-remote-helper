@@ -20,6 +20,7 @@ export type OrderLine = {
 export type RemoteOrder = {
   id: string;
   phone: string;
+  customerName?: string;
   deviceId?: string;
   pickupTime: string;
   status: OrderStatus;
@@ -48,9 +49,12 @@ export type RemoteOrder = {
   units?: number;
   totalEstimated?: boolean;
   amountAvailable?: boolean;
+  autoCaptureEligible?: boolean;
+  captureFingerprint?: string;
   capturedText?: string;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[];
   invoiceStatus?: string;
+  invoiceError?: string;
   invoicePrintStatus?: string;
   invoicePrintError?: string;
   invoice?: Record<string, unknown>;
@@ -224,7 +228,11 @@ type NativeOrangePOS = {
   getDeliverySnapshot(orderId: string): DeliveryOrderSnapshot | null;
   markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
   markDeliverySnapshotPrintFailed(orderId: string): boolean;
-  markInvoicePrintResult(orderId: string, status: string, error: string): boolean;
+  markInvoicePrintResult(id: string, status: string, error: string): boolean;
+  claimInvoiceProofPrint(id: string): boolean;
+  getOrderById(id: string): RemoteOrder | null;
+  issueDeliveryInvoice(id: string): RemoteOrder | null;
+  completeDeliveryCaptureDispatch(id: string): boolean;
   startBluetoothPrinterBridge(identity: string, bluetoothEnabled: boolean, tcpEnabled: boolean): { ok: boolean; state?: string; deviceName?: string; actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; error?: string; detail?: string };
   stopBluetoothPrinterBridge(): boolean;
   getBluetoothPrinterBridgeStatus(): BluetoothPrinterBridgeStatus;
@@ -290,6 +298,10 @@ export const OrangePOSNative = {
   async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", tcpEnabled: false, tcpPort: 0, localIp: "", error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
   async requestBluetoothPrinterDiscoverability() { return getNative()?.requestBluetoothPrinterDiscoverability() ?? { ok: false, error: "native_module_unavailable" }; },
   async markInvoicePrintResult(orderId: string, status: "submitted" | "failed" | "blocked_missing_qr", error = ""): Promise<boolean> { return getNative()?.markInvoicePrintResult(orderId, status, error) ?? false; },
+  async claimInvoiceProofPrint(orderId: string): Promise<boolean> { return getNative()?.claimInvoiceProofPrint(orderId) ?? false; },
+  async getOrderById(id: string): Promise<RemoteOrder | null> { return getNative()?.getOrderById(id) ?? null; },
+  async issueDeliveryInvoice(id: string): Promise<RemoteOrder | null> { return getNative()?.issueDeliveryInvoice(id) ?? null; },
+  async completeDeliveryCaptureDispatch(id: string): Promise<boolean> { return getNative()?.completeDeliveryCaptureDispatch(id) ?? false; },
   async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },
   async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
   async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },

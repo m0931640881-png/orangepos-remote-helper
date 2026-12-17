@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.Charset
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
@@ -71,10 +72,15 @@ internal class EscPosStatusFilter {
 
 internal data class DecodedBluetoothReceipt(
   val rawText: String,
+  val platform: String?,
   val orderNumber: String?,
   val amount: Double?,
   val items: List<JSONObject>,
   val notes: List<String>,
+  val customerName: String?,
+  val captureFingerprint: String,
+  val autoCaptureEligible: Boolean,
+  val captureEligibilityReason: String,
   val encodingCandidates: List<String>,
   val imageCount: Int,
   val ocrAvailable: Boolean,
@@ -82,10 +88,15 @@ internal data class DecodedBluetoothReceipt(
   fun toJson(deviceName: String): JSONObject = JSONObject()
     .put("deviceName", deviceName)
     .put("rawText", rawText.take(MAX_RECEIPT_TEXT_CHARS))
+    .put("platform", platform ?: JSONObject.NULL)
     .put("orderNumber", orderNumber ?: JSONObject.NULL)
     .put("amount", amount ?: JSONObject.NULL)
     .put("items", JSONArray(items))
     .put("notes", JSONArray(notes))
+    .put("customerName", customerName ?: JSONObject.NULL)
+    .put("captureFingerprint", captureFingerprint)
+    .put("autoCaptureEligible", autoCaptureEligible)
+    .put("captureEligibilityReason", captureEligibilityReason)
     .put("encodingCandidates", JSONArray(encodingCandidates))
     .put("imageCount", imageCount)
     .put("ocrAvailable", ocrAvailable)
@@ -115,13 +126,43 @@ internal object BluetoothReceiptDecoder {
     }.joinToString("\n")
     val text = sequenceOf(candidates.firstOrNull().orEmpty(), ocrText)
       .filter { it.isNotBlank() }.joinToString("\n").take(MAX_RECEIPT_TEXT_CHARS)
-    val lines = text.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
+    // Parse decoded ESC/POS text once; OCR is kept for review and never duplicated into
+    // line items. OCR-only receipts remain visible but are not automatically booked.
+    val structuredText = candidates.firstOrNull().orEmpty()
+    val lines = (if (structuredText.isNotBlank()) structuredText else ocrText)
+      .lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
+    val platform = extractPlatform(lines)
+    val orderNumber = extractOrderNumber(lines)
+    val amount = extractAmount(lines)
+    val items = extractItems(lines)
+    val notes = extractNotes(lines)
+    val customerName = extractCustomerName(lines)
+    val completeLineAmounts = items.isNotEmpty() && items.all { it.has("displayedAmount") }
+    val lineTotal = items.sumOf { it.optDouble("displayedAmount", Double.NaN) }
+    val amountMatchesItems = amount != null && completeLineAmounts && kotlin.math.abs(lineTotal - amount) <= 0.01
+    val reason = when {
+      structuredText.isBlank() -> "ocr_only_review_required"
+      platform == null -> "platform_marker_missing_or_ambiguous"
+      amount == null || amount <= 0.0 -> "explicit_total_missing"
+      items.isEmpty() || !completeLineAmounts -> "complete_item_prices_missing"
+      !amountMatchesItems -> "item_amounts_do_not_match_total"
+      else -> "verified_text_fields"
+    }
+    val fingerprintInput = JSONObject().put("platform", platform ?: "unknown")
+      .put("amount", amount ?: JSONObject.NULL).put("items", JSONArray(items)).put("notes", JSONArray(notes)).toString()
+    val fingerprint = MessageDigest.getInstance("SHA-256").digest(fingerprintInput.toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
     return DecodedBluetoothReceipt(
       rawText = text,
-      orderNumber = extractOrderNumber(lines),
-      amount = extractAmount(lines),
-      items = extractItems(lines),
-      notes = extractNotes(lines),
+      platform = platform,
+      orderNumber = orderNumber,
+      amount = amount,
+      items = items,
+      notes = notes,
+      customerName = customerName,
+      captureFingerprint = fingerprint,
+      autoCaptureEligible = structuredText.isNotBlank() && platform != null && amountMatchesItems && amount?.let { it > 0.0 } == true && items.isNotEmpty(),
+      captureEligibilityReason = reason,
       encodingCandidates = candidates.drop(1).distinct().take(2),
       imageCount = decoded.imageCount,
       ocrAvailable = ocrAvailable,
@@ -245,6 +286,17 @@ internal object BluetoothReceiptDecoder {
     return lines.firstNotNullOfOrNull { pattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
   }
 
+  private fun extractPlatform(lines: List<String>): String? {
+    val uber = lines.any { Regex("\\bUber\\s*Eats\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+    val panda = lines.any { Regex("\\bfoodpanda\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+    return when { uber && !panda -> "uber"; panda && !uber -> "foodpanda"; else -> null }
+  }
+
+  private fun extractCustomerName(lines: List<String>): String? {
+    val pattern = Regex("(?:取餐人|顧客姓名|客人姓名|customer(?:\\s*name)?)\\s*[:：]?\\s*(.{1,40})", RegexOption.IGNORE_CASE)
+    return lines.firstNotNullOfOrNull { line -> pattern.find(line)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } }
+  }
+
   private fun extractAmount(lines: List<String>): Double? {
     val pattern = Regex("(?:應收|合計|總計|總額|實收|應付|amount|total)\\s*[:：]?\\s*(?:NT\\s*\\$|TWD\\s*|\\$)?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
     return lines.asReversed().firstNotNullOfOrNull { line -> pattern.find(line)?.groupValues?.getOrNull(1)?.replace(",", "")?.toDoubleOrNull() }
@@ -256,18 +308,35 @@ internal object BluetoothReceiptDecoder {
       Regex("^\\s*(.+?)\\s*[xX×＊*]\\s*(\\d{1,3})(?:\\s+(?:NT\\s*\\$|\\$)?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?))?\\s*$"),
     )
     val result = mutableListOf<JSONObject>()
+    val modifier = Regex("^(甜度|糖度|冰塊|冰量|加料|客製化|客製選項)\\s*[:：]?\\s*(.+?)(?:\\s*[+＋]\\s*([0-9]+(?:\\.[0-9]{1,2})?))?$")
     for (line in lines) {
       val match = patterns[0].matchEntire(line)
       if (match != null) {
         val name = match.groupValues[2].trim()
         if (name.isNotBlank()) result += JSONObject().put("name", name).put("quantity", match.groupValues[1].toInt()).put("lineText", line)
-          .also { json -> match.groupValues.getOrNull(3)?.replace(",", "")?.toDoubleOrNull()?.let { json.put("displayedAmount", it) } }
+          .put("printLabel", true).also { json -> match.groupValues.getOrNull(3)?.replace(",", "")?.toDoubleOrNull()?.let {
+            json.put("displayedAmount", it).put("unitPrice", it / match.groupValues[1].toInt())
+          } }
         continue
       }
-      val reverse = patterns[1].matchEntire(line) ?: continue
+      val reverse = patterns[1].matchEntire(line)
+      if (reverse == null) {
+        val option = modifier.matchEntire(line)
+        val current = result.lastOrNull()
+        if (option != null && current != null) {
+          val choices = current.optJSONArray("customizations") ?: JSONArray()
+          val rawName = option.groupValues[2].trim()
+          if (rawName.isNotBlank()) choices.put(JSONObject().put("group", option.groupValues[1]).put("name", rawName)
+            .put("price", option.groupValues.getOrNull(3)?.toDoubleOrNull() ?: 0.0))
+          current.put("customizations", choices)
+        }
+        continue
+      }
       val name = reverse.groupValues[1].trim()
       if (name.isNotBlank()) result += JSONObject().put("name", name).put("quantity", reverse.groupValues[2].toInt()).put("lineText", line)
-        .also { json -> reverse.groupValues.getOrNull(3)?.replace(",", "")?.toDoubleOrNull()?.let { json.put("displayedAmount", it) } }
+        .put("printLabel", true).also { json -> reverse.groupValues.getOrNull(3)?.replace(",", "")?.toDoubleOrNull()?.let {
+          json.put("displayedAmount", it).put("unitPrice", it / reverse.groupValues[2].toInt())
+        } }
     }
     return result
   }

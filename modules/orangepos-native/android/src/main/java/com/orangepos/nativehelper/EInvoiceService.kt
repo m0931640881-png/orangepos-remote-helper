@@ -26,6 +26,7 @@ internal object EInvoiceService {
   private const val ECPAY_TEST_HASH_KEY = "ejCk326UnaZWKisg"
   private const val ECPAY_TEST_HASH_IV = "q9jcZX8Ib9LM8wYk"
 
+  @Synchronized
   fun issueIfEnabled(context: Context, order: JSONObject): JSONObject {
     if (order.optBoolean("reprintFlag") || order.optBoolean("historicalReprint") || order.optBoolean("isHistoricalOrder")) {
       return JSONObject(order.toString()).put("invoiceStatus", "skipped_historical_reprint")
@@ -51,12 +52,26 @@ internal object EInvoiceService {
     if (!credsOk) return JSONObject(order.toString()).put("invoiceStatus", "disabled").put("invoiceError", "電子發票憑證未完整設定；未呼叫供應商。")
     val deliveryOrder = order.optString("serviceMode") == "delivery"
     val amountAvailable = order.optBoolean("amountAvailable", !order.optBoolean("totalEstimated", false))
-    if (deliveryOrder && (!amountAvailable || order.optDouble("total", 0.0) <= 0.0)) {
+    if (deliveryOrder && (!amountAvailable || order.optBoolean("totalEstimated", false) || order.optDouble("total", 0.0) <= 0.0)) {
       return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送畫面未提供可用總額，未開立電子發票。")
+    }
+    if (deliveryOrder && order.optBoolean("autoCaptureEligible")) {
+      val items = order.optJSONArray("items") ?: return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送明細不完整，未開立電子發票。")
+      var itemsTotal = 0.0
+      for (index in 0 until items.length()) {
+        val item = items.optJSONObject(index) ?: return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送品項格式不完整，未開立電子發票。")
+        val quantity = item.optInt("quantity", 0)
+        val unitPrice = item.optDouble("unitPrice", Double.NaN)
+        if (quantity !in 1..99 || !unitPrice.isFinite() || unitPrice < 0.0) return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送品項金額不完整，未開立電子發票。")
+        itemsTotal += quantity * unitPrice
+      }
+      if (kotlin.math.abs(itemsTotal - order.optDouble("total", 0.0)) > 0.01) return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送品項合計與訂單總額不符，未開立電子發票。")
     }
     if (order.optDouble("total", 0.0) <= 0 || order.optJSONArray("items")?.length() == 0) return ledgerResult(order, ledger, id, "rejected", "訂單沒有有效品項或金額。", null, prefs)
     ledger.put(id, JSONObject().put("status", "processing").put("startedAt", Instant.now().toString()).put("provider", provider))
-    prefs.edit().putString(LEDGER, ledger.toString()).commit()
+    if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) {
+      return JSONObject(order.toString()).put("invoiceStatus", "unknown").put("invoiceError", "本機無法持久保存開票鎖；未呼叫服務商。")
+    }
     return try {
       val providerConfig = credentialsFor(config, provider, env)
       val response = if (provider == "ecpay") issueEcpay(order, providerConfig, env) else issueAmego(order, providerConfig)
@@ -83,7 +98,12 @@ internal object EInvoiceService {
       }
       if (remaining >= 0 || numberMatch != null) store.saveEngineerConfig(config)
       ledger.put(id, JSONObject().put("status", "issued").put("provider", provider).put("invoice", invoice).put("issuedAt", Instant.now().toString()))
-      prefs.edit().putString(LEDGER, ledger.toString()).commit()
+      if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) {
+        val unknown = JSONObject(order.toString()).put("invoiceStatus", "unknown").put("invoiceError", "服務商回覆成功但本機 ledger 寫入失敗；請先向服務商查詢，不得重送。")
+        ledger.put(id, JSONObject().put("status", "unknown").put("provider", provider).put("message", unknown.optString("invoiceError")).put("updatedAt", Instant.now().toString()))
+        prefs.edit().putString(LEDGER, ledger.toString()).commit()
+        return unknown
+      }
       JSONObject(order.toString()).put("invoiceStatus", "issued").put("invoice", invoice)
         .put("invoicePrintStatus", invoice.optString("invoicePrintStatus"))
         .put("invoicePrintError", invoice.optString("invoicePrintError"))

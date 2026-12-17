@@ -80,6 +80,43 @@ class OrangePOSModule : Module() {
       LocalStore(context).markInvoicePrintResult(id, status, error)
     }
 
+    Function("claimInvoiceProofPrint") { id: String ->
+      LocalStore(context).claimInvoiceProofPrint(id)
+    }
+
+    Function("getOrderById") { id: String ->
+      if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@Function null
+      LocalStore(context).order(id)?.let(::jsonObjectToMap)
+    }
+
+    Function("issueDeliveryInvoice") { id: String ->
+      if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@Function null
+      val store = LocalStore(context)
+      val order = store.order(id) ?: return@Function null
+      if (order.optString("serviceMode") != "delivery" || order.optString("source") !in setOf("uber", "foodpanda") || order.optBoolean("reprintFlag")) {
+        return@Function jsonObjectToMap(order)
+      }
+      val config = store.engineerConfig()
+      if (config.optBoolean("invoiceModuleEnabled", true) && config.optBoolean("invoiceAutoIssue", false) &&
+        config.optJSONObject("invoicePrinter")?.optBoolean("enabled", false) != true) {
+        val blocked = JSONObject(order.toString()).put("invoiceStatus", "blocked")
+          .put("invoiceError", "電子發票專用印表機未啟用；為避免開立後無法自動列印，本次未呼叫發票服務商。")
+        store.saveInvoiceResult(blocked)
+        return@Function jsonObjectToMap(blocked)
+      }
+      val result = EInvoiceService.issueIfEnabled(context, order)
+      if (result.has("invoiceStatus") && !store.saveInvoiceResult(result)) {
+        return@Function jsonObjectToMap(JSONObject(result.toString()).put("invoiceStatus", "unknown")
+          .put("invoiceError", "服務商結果已取得，但本機訂單狀態無法持久保存；請先向服務商核對，不得盲目重送。"))
+      }
+      jsonObjectToMap(store.order(id) ?: result)
+    }
+
+    Function("completeDeliveryCaptureDispatch") { id: String ->
+      NotificationReprintReceiver.completeCaptureDispatch(id)
+      true
+    }
+
     Function("startBluetoothPrinterBridge") { identity: String, bluetoothEnabled: Boolean, tcpEnabled: Boolean ->
       BluetoothPrinterBridgeService.start(context, identity, bluetoothEnabled, tcpEnabled)
     }

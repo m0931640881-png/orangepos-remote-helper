@@ -47,6 +47,8 @@ class BluetoothPrinterBridgeService : Service() {
   private val generation = AtomicLong(0L)
   private val workers = Executors.newCachedThreadPool()
   private val scheduler = Executors.newSingleThreadScheduledExecutor()
+  private val captureRecovery = Executors.newSingleThreadScheduledExecutor()
+  @Volatile private var recoveryStarted = false
   private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
   override fun onCreate() {
@@ -82,6 +84,7 @@ class BluetoothPrinterBridgeService : Service() {
           return START_NOT_STICKY
         }
         restartListener(identity, bluetoothEnabled, tcpEnabled)
+        startCaptureRecovery()
         return START_STICKY
       }
       else -> return START_NOT_STICKY
@@ -97,6 +100,7 @@ class BluetoothPrinterBridgeService : Service() {
     recognizer = null
     workers.shutdownNow()
     scheduler.shutdownNow()
+    captureRecovery.shutdownNow()
     super.onDestroy()
   }
 
@@ -321,11 +325,53 @@ class BluetoothPrinterBridgeService : Service() {
         .putString(KEY_ERROR, "")
         .apply()
       updateState(this, "listening", identity, "")
+      if (decoded.autoCaptureEligible && decoded.platform != null && decoded.amount != null) {
+        val capture = JSONObject()
+          .put("autoCaptureEligible", true)
+          .put("platform", decoded.platform)
+          .put("platformOrderId", decoded.orderNumber ?: "")
+          .put("customerName", decoded.customerName ?: "")
+          .put("captureFingerprint", decoded.captureFingerprint)
+          .put("total", decoded.amount)
+          .put("amountAvailable", true)
+          .put("totalEstimated", false)
+          .put("items", JSONArray(decoded.items))
+          .put("note", decoded.notes.joinToString("；").take(20_000))
+        val savedOrder = LocalStore(this).recordDeliveryCapture(
+          decoded.platform, decoded.orderNumber ?: "", capture, JSONArray(), false, decoded.captureFingerprint
+        )
+        if (savedOrder != null) {
+          val dispatched = NotificationReprintReceiver.dispatchCapture(this, savedOrder)
+          Log.i(TAG, "Virtual receipt capture persisted as ${savedOrder.optString("id")}; print task dispatch accepted=$dispatched")
+        } else {
+          Log.i(TAG, "Virtual receipt kept for review only or ignored as duplicate (platform=${decoded.platform}, reason=${decoded.captureEligibilityReason})")
+        }
+      }
       Log.i(TAG, "Received SPP print job (${raw.size} bytes, ${decoded.imageCount} raster images, order=${decoded.orderNumber ?: "unparsed"})")
     } catch (error: Exception) {
       updateState(this, "error", identity, error.message ?: "receipt_parse_failed")
       Log.e(TAG, "Could not decode SPP receipt", error)
     }
+  }
+
+  private fun startCaptureRecovery() {
+    if (recoveryStarted) return
+    recoveryStarted = true
+    captureRecovery.scheduleWithFixedDelay({
+      if (!running) return@scheduleWithFixedDelay
+      runCatching {
+        val localStore = LocalStore(this)
+        val expired = localStore.expireStaleDeliveryPrintClaims()
+        if (expired > 0) Log.w(TAG, "Marked $expired stale print dispatch(es) as unknown; no automatic resend will occur")
+        val saved = localStore.orders()
+        for (index in 0 until saved.length()) {
+          val order = saved.optJSONObject(index) ?: continue
+          if (order.optBoolean("nativePrintPending") && !order.optBoolean("printSubmitted") && !order.optBoolean("printDispatchFailed") && !order.optBoolean("printDispatchClaimed")) {
+            NotificationReprintReceiver.dispatchCapture(this, JSONObject(order.toString()))
+          }
+        }
+      }.onFailure { Log.w(TAG, "Unable to recover pending virtual-printer capture tasks", it) }
+    }, 5L, 30L, TimeUnit.SECONDS)
   }
 
   private fun stopBridge() {

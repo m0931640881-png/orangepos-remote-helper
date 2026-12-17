@@ -2,6 +2,7 @@ import { ToastAndroid } from "react-native";
 import type { DeliveryPrinterSettings, InvoicePrinterSettings, LabelPrinterSettings, PrinterSettings, RemoteOrder } from "./native";
 import { OrangePOSNative } from "./native";
 import { printConfiguredOrder } from "./printing";
+import { invoicePrintFailure, sendInvoiceProof } from "./invoice-proof";
 import { cacheOrderHistory } from "./order-history-cache";
 import { enqueueFailedPrint } from "./print-queue";
 
@@ -16,8 +17,11 @@ const DEFAULT_PRINTER: PrinterSettings = {
   labelPrinter: DEFAULT_LABEL_PRINTER,
 };
 
-function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinterSettings, invoice?: InvoicePrinterSettings): PrinterSettings {
-  if (!delivery?.enabled) return base;
+function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinterSettings, invoice?: InvoicePrinterSettings, requireDedicated = false): PrinterSettings {
+  if (!delivery?.enabled) {
+    if (requireDedicated) throw new Error("外送平台實體印表機尚未啟用；為避免外送收據誤送至內部出單機，本次未送印。");
+    return base;
+  }
   const target = delivery.shareInvoicePrinter ? invoice : delivery;
   if (!target || (delivery.shareInvoicePrinter && !invoice?.enabled)) throw new Error("外送共用電子發票印表機已勾選，但電子發票專用印表機尚未啟用。");
   return { ...base, connection: target.connection, host: target.host, port: target.port, bluetoothAddress: target.bluetoothAddress,
@@ -34,21 +38,23 @@ function notify(message: string) {
 export async function runBackgroundReprint(taskData?: { action?: string; orderJson?: string }): Promise<void> {
   const native = OrangePOSNative;
   if (taskData?.action === ACTION_PRINT_CAPTURE) {
-    let captured: { id?: string; nativePrintPending?: boolean; reprintFlag?: boolean; platform?: string; platformOrderId?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
+    let captured: { id?: string; nativePrintPending?: boolean; reprintFlag?: boolean; platform?: string; platformOrderId?: string; captureFingerprint?: string; autoCaptureEligible?: boolean; customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
     try { captured = JSON.parse(taskData.orderJson || "") as typeof captured; }
     catch { throw new Error("目前畫面訂單資料格式無效。"); }
     const platform = captured.platform;
     const automatic = captured.nativePrintPending === true && Boolean(captured.id) && captured.reprintFlag !== true;
-    let retryOrder: RemoteOrder | null = null;
-    let retryPrinter = DEFAULT_PRINTER;
-    let retryStoreName = "橘點門市";
-    let failureQueued = false;
     let automaticPrintSubmitted = false;
     try {
       const items = captured.items || [];
       const total = Number(captured.total);
-      if (!(platform === "uber" || platform === "foodpanda") || !captured.platformOrderId || items.length === 0 || !Number.isFinite(total) || total < 0) {
+      const fingerprintFallback = /^[a-f0-9]{64}$/i.test(captured.captureFingerprint || "");
+      if (!(platform === "uber" || platform === "foodpanda") || (!captured.platformOrderId && !fingerprintFallback) || items.length === 0 || !Number.isFinite(total) || total <= 0) {
         throw new Error("目前外送訂單資料不完整，未送出列印。");
+      }
+      if (automatic && (captured.autoCaptureEligible !== true || captured.amountAvailable !== true || captured.totalEstimated === true ||
+        items.some((item) => !Number.isInteger(item.quantity) || item.quantity < 1 || !Number.isFinite(item.unitPrice) || item.unitPrice < 0) ||
+        Math.abs(items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0) - total) > 0.01)) {
+        throw new Error("外送單的解析完整性或品項合計未通過檢核；保留本機記錄但不自動列印或開票。");
       }
       const config = await native.getEngineerConfig();
       const printer: PrinterSettings = {
@@ -56,9 +62,7 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         ...(config.printer || {}),
         labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
       };
-      const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter);
-      retryPrinter = outputPrinter;
-      retryStoreName = config.storeName || "橘點門市";
+      const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter, automatic);
       const order: RemoteOrder = {
         id: automatic ? captured.id! : `manual-capture-reprint-${Date.now()}`,
         phone: "",
@@ -69,6 +73,7 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         createdAt: Date.now(),
         source: platform,
         sourceLabel: automatic ? (platform === "uber" ? "Uber Eats 外送" : "foodpanda 外送") : "外送訂單【補印／歷史補單】",
+        customerName: captured.customerName || "",
         serviceMode: "delivery",
         platformOrderId: captured.platformOrderId,
         cutleryRequired: captured.cutleryRequired === true,
@@ -80,13 +85,14 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         capturedText: captured.capturedText || "",
         rawAccessibilityNodes: captured.rawAccessibilityNodes || [],
       };
-      retryOrder = order;
       const results = await printConfiguredOrder(order, outputPrinter, config.storeName || "橘點門市", Math.max(1, outputPrinter.copies));
       const failed = results.allResults.find((result) => !result.success);
       if (failed) {
         const message = failed.error || "目前外送訂單列印傳輸失敗。";
-        await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer: outputPrinter, storeName: config.storeName || "橘點門市", reason: message });
-        failureQueued = true;
+        // A raw-printer failure can occur after a partial write; do not blindly re-send a whole receipt/label batch.
+        if (!automatic) {
+          await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer: outputPrinter, storeName: config.storeName || "橘點門市", reason: message });
+        }
         throw new Error(message);
       }
       if (automatic) {
@@ -97,7 +103,34 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         const latestOrders = await native.getOrders();
         const savedOrder = latestOrders.find((item) => item.id === order.id) || { ...order, printSubmitted: true, nativePrintPending: false };
         await cacheOrderHistory(latestOrders, savedOrder);
-        notify("外送新單收據與標籤已送出列印。");
+        if (config.invoiceAutoIssue === true && config.invoiceModuleEnabled !== false) {
+          try {
+            const invoiced = await native.issueDeliveryInvoice(order.id);
+            if (invoiced?.invoiceStatus === "issued" && invoiced.invoicePrintStatus === "pending") {
+              const invoicePrinter = { enabled: false, connection: "network" as const, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80 as const,
+                ...(config.invoicePrinter || {}) };
+              if (!invoicePrinter.enabled) throw new Error("電子發票專用印表機尚未啟用，未送證明聯列印。");
+              if (await native.claimInvoiceProofPrint(order.id)) {
+                let proofStatus: "submitted" | "failed" = "failed";
+                let proofError = "";
+                try {
+                  const proofResults = await sendInvoiceProof(invoiced, invoicePrinter);
+                  proofError = invoicePrintFailure(proofResults) || "";
+                  if (!proofError) proofStatus = "submitted";
+                } catch (error) { proofError = error instanceof Error ? error.message : String(error); }
+                if (!await native.markInvoicePrintResult(order.id, proofStatus, proofError)) {
+                  throw new Error(`${proofError ? `${proofError}；` : ""}發票送印結果未能持久保存，請先核對專用印表機紙張。`);
+                }
+                if (proofStatus !== "submitted") notify(`發票已由服務商開立，但專用印表機送印失敗/結果不明，請先核對紙張後再手動處理：${proofError}`);
+              }
+            } else if (invoiced?.invoiceStatus && invoiced.invoiceStatus !== "issued") {
+              notify(`外送收據與標籤已送出；電子發票未開立：${invoiced.invoiceError || invoiced.invoiceStatus}`);
+            }
+          } catch (error) {
+            notify(`外送收據與標籤已送出；電子發票流程未完成：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        notify("外送新單收據與 TSPL 標籤已送至各設定印表機通道；請核對實際出紙。電子發票依自動開票設定另行處理。");
         return;
       }
       const savedOrder = await native.recordPrintedDeliveryOrder({ ...order, reprintFlag: true, historicalReprint: true });
@@ -111,14 +144,6 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (automatic && captured.id && !automaticPrintSubmitted) {
-        if (retryOrder && !failureQueued) {
-          try {
-            await enqueueFailedPrint({ id: `${retryOrder.id}:${Date.now()}`, order: retryOrder, printer: retryPrinter, storeName: retryStoreName, reason: message });
-            failureQueued = true;
-          } catch (queueError) {
-            console.error("OrangePOS could not persist the automatic delivery print retry", queueError);
-          }
-        }
         try {
           if (!await native.markDeliverySnapshotPrintFailed(captured.id)) {
             console.warn(`OrangePOS could not mark automatic delivery print ${captured.id} as failed`);
@@ -126,11 +151,13 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         } catch (stateError) {
           console.error("OrangePOS could not persist automatic delivery print failure state", stateError);
         }
-        notify(`外送新單自動列印失敗，已記錄補印狀態${failureQueued ? "並加入待補印佇列" : ""}：${message}`);
+        notify(`外送新單自動列印失敗或結果不明，已持久記錄；請先核對實際出紙後再人工補印：${message}`);
       } else if (automatic) {
         notify(`外送新單已送至印表機通道，但後續狀態同步失敗：${message}`);
       }
       throw error;
+    } finally {
+      if (automatic && captured?.id) await native.completeDeliveryCaptureDispatch(captured.id).catch(() => false);
     }
   }
   if (taskData?.action === ACTION_TEST_DELIVERY) {

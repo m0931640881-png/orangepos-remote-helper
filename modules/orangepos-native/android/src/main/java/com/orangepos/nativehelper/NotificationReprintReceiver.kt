@@ -8,6 +8,8 @@ import android.widget.Toast
 import com.facebook.react.HeadlessJsTaskService
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
 import com.facebook.react.bridge.Arguments
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 class NotificationReprintReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent?) {
@@ -31,6 +33,37 @@ class NotificationReprintReceiver : BroadcastReceiver() {
     const val ACTION_PRINT_CAPTURE = "com.orangepos.nativehelper.ACTION_PRINT_CAPTURE"
     const val EXTRA_TASK_ACTION = "task_action"
     const val EXTRA_ORDER_JSON = "order_json"
+    private val activeCaptureIds = ConcurrentHashMap.newKeySet<String>()
+
+    fun dispatchCapture(context: Context, order: JSONObject): Boolean {
+      val id = order.optString("id").trim()
+      if (id.isBlank() || !order.optBoolean("nativePrintPending") || order.optBoolean("printSubmitted") || order.optBoolean("printDispatchFailed")) return false
+      if (!activeCaptureIds.add(id)) return false
+      val appContext = context.applicationContext
+      val claimed = LocalStore(appContext).claimDeliveryPrintDispatch(id)
+      if (claimed == null) { activeCaptureIds.remove(id); return false }
+      val encoded = claimed.toString()
+      if (encoded.toByteArray(Charsets.UTF_8).size > 256 * 1024) {
+        LocalStore(appContext).markDeliverySnapshotPrintFailed(id)
+        activeCaptureIds.remove(id)
+        return false
+      }
+      return try {
+        HeadlessJsTaskService.acquireWakeLockNow(appContext)
+        appContext.startService(Intent(appContext, NotificationReprintTaskService::class.java)
+          .setAction(ACTION_PRINT_CAPTURE).putExtra(EXTRA_TASK_ACTION, ACTION_PRINT_CAPTURE).putExtra(EXTRA_ORDER_JSON, encoded))
+        true
+      } catch (error: Exception) {
+        activeCaptureIds.remove(id)
+        LocalStore(appContext).markDeliverySnapshotPrintFailed(id)
+        Log.e("OrangePOSReprint", "Could not start persisted virtual-printer capture task $id", error)
+        false
+      }
+    }
+
+    fun completeCaptureDispatch(orderId: String) {
+      activeCaptureIds.remove(orderId.trim())
+    }
   }
 }
 
