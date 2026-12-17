@@ -38,7 +38,7 @@ class OrangePOSServerService : Service() {
     const val ACTION_RECONNECT_TUNNEL = "com.orangepos.nativehelper.RECONNECT_TUNNEL"
     private const val CHANNEL_ID = "orangepos_remote_helper_server"
     private const val NOTIFICATION_ID = 8080
-    private const val DEFAULT_WORKER_URL = "https://orangepos.m0931640881.workers.dev"
+    private const val DEFAULT_WORKER_URL = "https://orangepos.orangepos-tw.workers.dev"
 
     @Volatile var latestTunnelUrl: String = ""
       private set

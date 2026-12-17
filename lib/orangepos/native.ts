@@ -123,7 +123,7 @@ export type EngineerConfig = {
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;
   ecpayMerchantId?: string; ecpayHashKey?: string; ecpayHashIV?: string; ecpaySellerTaxId?: string; amegoSellerTaxId?: string; amegoAppKey?: string; invoiceSellerAddress?: string;
   mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
-  bossEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
+  bossEmail?: string; hqBackupEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
   businessLicenseCode?: string;
   operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; invoicePrinter?: InvoicePrinterSettings; activated?: boolean;
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
@@ -260,7 +260,7 @@ export const OrangePOSNative = {
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },
   async previewOrderSound(sound: string): Promise<boolean> { return getNative()?.previewOrderSound(sound) ?? false; },
   async previewDeliveryTestAlert(): Promise<boolean> { return getNative()?.previewDeliveryTestAlert() ?? false; },
-  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.m0931640881.workers.dev", storeId: "store01" }; },
+  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.orangepos-tw.workers.dev", storeId: "store01", smtpHost: "smtp.gmail.com" }; },
   async getServerStatus(): Promise<boolean> { return getNative()?.getServerStatus() ?? false; },
   async getLanBaseUrl(): Promise<string> { return getNative()?.getLanBaseUrl() ?? ""; },
   async getLocalOperations(): Promise<LocalOperations> { return getNative()?.getLocalOperations() ?? { temporaryClosed: false, weeklyOpenDays: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], businessHours: { open: "09:00", close: "21:00" }, todaySalesAmount: 0 }; },

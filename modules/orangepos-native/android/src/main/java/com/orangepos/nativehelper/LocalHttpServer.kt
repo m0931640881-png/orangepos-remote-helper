@@ -1,7 +1,12 @@
 package com.orangepos.nativehelper
 
 import android.content.Context
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
+import androidx.documentfile.provider.DocumentFile
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -109,6 +114,22 @@ internal class LocalHttpServer(private val context: Context) {
   private fun route(req: Request): Response {
     if (req.method == "OPTIONS") return if (req.path.startsWith("/api/")) json(200, JSONObject().put("ok", true)) else Response(204, "text/plain; charset=utf-8", "")
     if (req.method == "GET") staticAsset(req.path)?.let { return Response(200, it.first, it.second) }
+    if (req.path.startsWith("/api/menu-manager/") && !isLoopback(req)) return error(403, "menu_manager_local_only")
+    if (req.path == "/api/menu-manager/menu" && req.method == "GET") {
+      if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context, force = true) }
+        .onFailure { Log.w(TAG, "menu refresh before local editor response failed", it) }
+      return json(200, JSONObject().put("mode", store.operationMode()).put("menu", store.menu()))
+    }
+    if (req.path == "/api/menu-manager/save" && req.method == "POST") {
+      if (store.operationMode() != "single") return json(409, JSONObject().put("error", "dual_mode_read_only").put("message", "雙機版菜單由橘點 POS 主機統一管理。"))
+      val body = parseBody(req) ?: return error(400, "invalid_json")
+      val editorMenu = body.optJSONObject("menu") ?: return error(400, "menu_required")
+      if (editorMenu.optJSONArray("categories") == null) return error(400, "categories_required")
+      val canonical = SafSync.menuSyncPayload(editorMenu, store.settings(), store.menu()) ?: return error(400, "invalid_menu")
+      store.saveMenu(canonical)
+      return json(200, JSONObject().put("ok", true).put("menu", canonical))
+    }
+    if (req.path == "/api/menu-manager/file" && req.method == "POST") return exportMenuManagerFile(req)
     if (req.path == "/api/ping" && req.method == "GET") return json(200, store.ping())
     if (req.path == "/api/menu" && req.method == "GET") {
       if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context) }.onFailure { Log.w(TAG, "menu refresh before response failed", it) }
@@ -268,8 +289,84 @@ internal class LocalHttpServer(private val context: Context) {
   }
 
   private fun staticAsset(path: String): Pair<String, String>? {
-    val asset = when (path) { "/", "/index.html" -> "index.html"; "/hq-orangepos", "/hq-orangepos/" -> "hq-orangepos.html"; "/hq-monitor.html" -> "hq-monitor.html"; else -> return null }
+    val asset = when (path) { "/", "/index.html" -> "index.html"; "/hq-orangepos", "/hq-orangepos/" -> "hq-orangepos.html"; "/hq-monitor.html" -> "hq-monitor.html"; "/menu-manager", "/menu-manager/" -> "menu-manager.html"; else -> return null }
     return try { context.assets.open("web/$asset").bufferedReader().use { ("text/html; charset=utf-8" to it.readText()) } } catch (_: Exception) { "text/html; charset=utf-8" to fallbackPage(asset) }
+  }
+  private fun isLoopback(req: Request): Boolean = runCatching {
+    val address = java.net.InetAddress.getByName(req.remoteIp)
+    address.isLoopbackAddress
+  }.getOrDefault(false)
+
+  private fun exportMenuManagerFile(req: Request): Response {
+    val body = parseBody(req) ?: return error(400, "invalid_json")
+    return when (body.optString("kind")) {
+      "template" -> {
+        val content = body.optString("content")
+        val header = "分類名稱,商品名稱,價格,客製化群組,是否必選(是/否),選擇方式(單選/多選),最多可選數量,選項名稱,加價金額"
+        if (content.toByteArray(StandardCharsets.UTF_8).size > 512 * 1024 || !content.removePrefix("\uFEFF").startsWith(header)) return error(400, "invalid_csv_template")
+        val bytes = (if (content.startsWith("\uFEFF")) content else "\uFEFF$content").toByteArray(StandardCharsets.UTF_8)
+        writeDownload("OrangePOS_Menu_Template.csv", "text/csv", bytes)
+      }
+      "menu" -> {
+        if (store.operationMode() != "single") return json(409, JSONObject().put("error", "dual_mode_read_only").put("message", "雙機版菜單由橘點 POS 主機管理，不可由小助手匯出。"))
+        val source = body.optJSONObject("menu") ?: return error(400, "menu_required")
+        val canonical = SafSync.menuSyncPayload(source, store.settings(), store.menu()) ?: return error(400, "invalid_menu")
+        val bytes = (canonical.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size > 10 * 1_048_576) return error(413, "menu_sync_too_large")
+        writeDownload("menu_sync.json", "application/json", bytes)
+      }
+      else -> error(400, "unknown_file_kind")
+    }
+  }
+
+  private fun writeDownload(fileName: String, mimeType: String, bytes: ByteArray): Response {
+    return try {
+      val uri: android.net.Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/OrangePOS/"
+        val existing = context.contentResolver.query(
+          MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+          arrayOf(MediaStore.MediaColumns._ID),
+          "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+          arrayOf(fileName, relativePath), null
+        )
+        existing?.use { cursor ->
+          while (cursor.moveToNext()) {
+            val id = cursor.getLong(0)
+            context.contentResolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id), null, null)
+          }
+        }
+        val values = ContentValues().apply {
+          put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+          put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+          put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+          put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val created = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+          ?: return json(500, JSONObject().put("error", "download_destination_unavailable"))
+        try {
+          context.contentResolver.openOutputStream(created, "w")?.use { it.write(bytes); it.flush() }
+            ?: throw IllegalStateException("download_output_stream_unavailable")
+          context.contentResolver.update(created, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+          created
+        } catch (failure: Exception) {
+          context.contentResolver.delete(created, null, null)
+          throw failure
+        }
+      } else {
+        val tree = SafSync.folderUri(context) ?: return json(409, JSONObject().put("error", "download_unavailable_before_android_10").put("message", "此 Android 版本需先授權 Download/OrangePOS 共用資料夾。"))
+        val root = DocumentFile.fromTreeUri(context, tree)?.takeIf { it.isDirectory && it.canWrite() }
+          ?: return error(409, "shared_folder_permission_unavailable")
+        root.findFile(fileName)?.let { if (!it.delete()) return error(409, "download_replace_failed") }
+        val target = root.createFile(mimeType, fileName) ?: return error(500, "download_create_failed")
+        val output = context.contentResolver.openOutputStream(target.uri, "wt") ?: return error(500, "download_open_failed")
+        output.use { it.write(bytes); it.flush() }
+        target.uri
+      }
+      json(200, JSONObject().put("ok", true).put("fileName", fileName).put("uri", uri.toString()).put("folder", "Download/OrangePOS"))
+    } catch (error: Exception) {
+      Log.w(TAG, "menu manager file export failed", error)
+      json(500, JSONObject().put("error", "download_write_failed").put("message", error.message ?: "無法寫入 Download/OrangePOS。"))
+    }
   }
   private fun fallbackPage(file: String) = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><title>OrangePOS</title><body><h1>OrangePOS Remote Helper</h1><p>Missing bundled page: ${file.replace("<", "")}</p></body></html>"
   private fun parseBody(req: Request): JSONObject? = try { JSONObject(req.body) } catch (_: Exception) { null }

@@ -16,6 +16,8 @@ internal class LocalStore(private val context: Context) {
   companion object {
     private val processLock = Any()
     private const val MAX_DELIVERY_NOTE_CHARS = 20_000
+    private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
+    private const val LEGACY_DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev"
   }
   private val weekKeys = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
   private val prefs = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
@@ -31,6 +33,11 @@ internal class LocalStore(private val context: Context) {
   private fun putArr(key: String, value: JSONArray) { prefs.edit().putString(key, value.toString()).apply() }
   private fun cleanText(value: String?, limit: Int = 50): String = (value ?: "")
     .replace(Regex("[\\u0000-\\u001f\\u007f]"), " ").replace(Regex("\\s+"), " ").trim().take(limit.coerceIn(0, 50))
+  private fun normalizeSmtpHost(value: String): String {
+    val input = value.trim()
+    val host = input.replace(Regex("^https?://", RegexOption.IGNORE_CASE), "").trimEnd('/').lowercase(Locale.ROOT)
+    return when (host) { "", "gmail.com", "www.gmail.com", "smtp.gmail.com" -> "smtp.gmail.com"; else -> input }
+  }
 
   fun consumeOrderIpRateLimit(clientIp: String): JSONObject = synchronized(lock) {
     val now = System.currentTimeMillis()
@@ -1144,11 +1151,12 @@ internal class LocalStore(private val context: Context) {
   fun engineerConfig(): JSONObject = synchronized(lock) {
     val config = obj("engineer_config")
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
-    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword")
+    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword", "hqBackupEmail")
     secretFields.forEach { name -> if (encrypted.has(name)) config.put(name, runCatching { SecretVault.decrypt(encrypted.optString(name)) }.getOrDefault("")) else if (!config.has(name)) config.put(name, "") }
     for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "ecpaySellerTaxId", "amegoSellerTaxId", "invoiceSellerAddress", "invoicePrefix", "invoiceNextNumber", "invoiceRemaining", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
-      if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpPort" -> 465; "smtpUseTls" -> true; "invoiceRemaining" -> -1; else -> "" })
+      if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpHost" -> "smtp.gmail.com"; "smtpPort" -> 465; "smtpUseTls" -> true; "invoiceRemaining" -> -1; else -> "" })
     }
+    config.put("smtpHost", normalizeSmtpHost(config.optString("smtpHost", "smtp.gmail.com")))
     val invoicePrinter = config.optJSONObject("invoicePrinter") ?: JSONObject()
     if (!invoicePrinter.has("enabled")) invoicePrinter.put("enabled", false)
     if (!invoicePrinter.has("connection")) invoicePrinter.put("connection", "network")
@@ -1162,7 +1170,7 @@ internal class LocalStore(private val context: Context) {
     if (!config.has("invoiceModuleEnabled")) config.put("invoiceModuleEnabled", true)
     if (!config.has("reconciliationModuleEnabled")) config.put("reconciliationModuleEnabled", true)
     if (!config.has("stealthModeEnabled")) config.put("stealthModeEnabled", false)
-    if (config.optString("redirectServerUrl").isBlank()) config.put("redirectServerUrl", "https://orangepos.m0931640881.workers.dev")
+    if (config.optString("redirectServerUrl").isBlank() || config.optString("redirectServerUrl") == LEGACY_DEFAULT_REDIRECT_SERVER_URL) config.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
     if (config.optString("storeId").isBlank()) config.put("storeId", "store01")
     if (config.optString("operationMode") !in setOf("dual", "single")) config.put("operationMode", "dual")
     if (!config.has("autoAcceptOrders")) config.put("autoAcceptOrders", true)
@@ -1200,18 +1208,20 @@ internal class LocalStore(private val context: Context) {
     for ((key, defaultValue) in listOf("printerModuleEnabled" to true, "invoiceModuleEnabled" to true, "reconciliationModuleEnabled" to true, "stealthModeEnabled" to false)) {
       if (!saved.has(key)) saved.put(key, currentConfig.optBoolean(key, defaultValue))
     }
-    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword")
+    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword", "hqBackupEmail")
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
     secretFields.forEach { name ->
       val value = saved.optString(name, "")
       if (value.isNotEmpty()) encrypted.put(name, SecretVault.encrypt(value))
+      else if (name == "hqBackupEmail") encrypted.remove(name)
       saved.remove(name)
     }
     if (saved.optString("invoiceProvider") !in setOf("amego", "ecpay")) throw IllegalArgumentException("invoiceProvider must be amego or ecpay")
     if (saved.optString("invoiceEnvironment") !in setOf("test", "production")) throw IllegalArgumentException("invoiceEnvironment must be test or production")
     val remaining = saved.optInt("invoiceRemaining", -1)
     if (remaining < -1) throw IllegalArgumentException("invoiceRemaining must be -1 or greater")
-    if (saved.optString("redirectServerUrl").isBlank()) saved.put("redirectServerUrl", "https://orangepos.m0931640881.workers.dev")
+    if (saved.optString("redirectServerUrl").isBlank() || saved.optString("redirectServerUrl") == LEGACY_DEFAULT_REDIRECT_SERVER_URL) saved.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
+    saved.put("smtpHost", normalizeSmtpHost(saved.optString("smtpHost", "smtp.gmail.com")))
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")
     if (!saved.has("autoAcceptOrders")) saved.put("autoAcceptOrders", true)

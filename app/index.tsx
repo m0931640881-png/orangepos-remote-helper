@@ -25,18 +25,21 @@ import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
 import { emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
 import { invoicePrintFailure, sendInvoiceProof } from "@/lib/orangepos/invoice-proof";
+import { WebView } from "react-native-webview";
+import { base64ToBytes, menuFromCsv, menuFromXlsx } from "@/lib/orangepos/menu-import";
 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
 const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
-const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev";
+const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_STORE_ID = "store01";
+const NativeWebView = WebView as unknown as ComponentType<any>;
 type EngineerModuleKey = "single" | "dual" | "uber" | "foodpanda" | "printer" | "invoice" | "reconciliation" | "stealth";
 type EngineerModuleSelection = Record<EngineerModuleKey, boolean>;
 const DEFAULT_ENGINEER_MODULES: EngineerModuleSelection = { single: false, dual: true, uber: true, foodpanda: true, printer: true, invoice: true, reconciliation: true, stealth: true };
 const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: string }[] = [
   { key: "single", label: "單機掃碼", detail: "Port 8080／Tunnel" },
-  { key: "dual", label: "雙機拋單", detail: "POS 共用資料夾" },
+  { key: "dual", label: "雙機版（僅供橘點 POS 連線使用）", detail: "POS 共用資料夾" },
   { key: "uber", label: "Uber Eats", detail: "無障礙自動抓單" },
   { key: "foodpanda", label: "foodpanda", detail: "無障礙自動抓單" },
   { key: "printer", label: "出單機／標籤機", detail: "藍牙／網口／USB" },
@@ -144,6 +147,7 @@ export default function HomeScreen() {
   const [labelPrinterBusy, setLabelPrinterBusy] = useState(false);
   const [isPrintingLabel, setIsPrintingLabel] = useState(false);
   const [showEngineerAuth, setShowEngineerAuth] = useState(false);
+  const [showMenuManager, setShowMenuManager] = useState(false);
   const [showEngineerPanel, setShowEngineerPanel] = useState(false);
   const [showSupportQr, setShowSupportQr] = useState(false);
   const [showHqQr, setShowHqQr] = useState(false);
@@ -165,6 +169,8 @@ export default function HomeScreen() {
   const [startupStatus, setStartupStatus] = useState("畫面已就緒；原生服務將於 800ms 後安全初始化。");
   const [startupError, setStartupError] = useState(false);
   const [qrCodeComponent, setQrCodeComponent] = useState<ComponentType<QrCodeProps> | null>(null);
+  const menuManagerWebView = useRef<any>(null);
+  const menuImportBusy = useRef(false);
   const titleTaps = useRef(0);
   const titleTapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const orderBaselineReady = useRef(false);
@@ -1439,6 +1445,35 @@ export default function HomeScreen() {
     onTestInvoicePrinter: printLatestInvoiceOnDedicatedPrinter,
   };
 
+  const handleMenuManagerMessage = async (event: { nativeEvent: { data: string } }) => {
+    if (menuImportBusy.current) return;
+    let message: { type?: string; filename?: string; text?: string; base64?: string };
+    try { message = JSON.parse(event.nativeEvent.data); }
+    catch { return; }
+    if (message.type !== "import-menu-csv" && message.type !== "import-menu-xlsx") return;
+    menuImportBusy.current = true;
+    const sendResult = (ok: boolean, resultMessage: string) => {
+      menuManagerWebView.current?.injectJavaScript(`window.menuEditorImportResult(${ok ? "true" : "false"},${JSON.stringify(resultMessage)});true;`);
+    };
+    try {
+      const currentResponse = await fetch("http://127.0.0.1:8080/api/menu-manager/menu", { cache: "no-store" });
+      const currentBody = await currentResponse.json() as { mode?: string; menu?: Record<string, unknown> };
+      if (!currentResponse.ok) throw new Error("無法取得本機菜單，請確認服務正在執行。");
+      if (currentBody.mode === "dual") throw new Error("雙機版菜單唯讀，請由橘點 POS 主機管理。");
+      const imported = message.type === "import-menu-csv"
+        ? menuFromCsv(message.text || "", currentBody.menu || {})
+        : menuFromXlsx(base64ToBytes(message.base64 || ""), currentBody.menu || {});
+      const saveResponse = await fetch("http://127.0.0.1:8080/api/menu-manager/save", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ menu: imported }),
+      });
+      const savedBody = await saveResponse.json() as { message?: string; error?: string };
+      if (!saveResponse.ok) throw new Error(savedBody.message || savedBody.error || `菜單儲存失敗（${saveResponse.status}）`);
+      sendResult(true, `「${message.filename || "菜單檔案"}」已合併匯入並立即生效。`);
+    } catch (error) {
+      sendResult(false, `匯入失敗：${errorText(error)}`);
+    } finally { menuImportBusy.current = false; }
+  };
+
   const StatusMessage = () => (
     <View style={[styles.startupBanner, startupError && styles.startupBannerError]}>
       <Text style={[styles.startupBannerText, startupError && styles.startupBannerErrorText]}>{startupError ? "系統需要檢查，請確認一般設定與服務權限。" : configured ? "系統已就緒，可正常接單。" : "正在準備接單服務…"}</Text>
@@ -1542,6 +1577,7 @@ export default function HomeScreen() {
           if (days.has(day)) days.delete(day); else days.add(day);
           void saveLocalOperations({ temporaryClosed: localOperations.temporaryClosed, weeklyOpenDays: WEEKDAYS.map((item) => item.id).filter((id) => days.has(id)) });
         }} />
+        <Pressable accessibilityRole="button" onPress={() => setShowMenuManager(true)} style={{ marginTop: 12, marginBottom: 12, backgroundColor: "#EF6A24", borderRadius: 12, paddingVertical: 14, alignItems: "center" }}><Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "900" }}>菜單設定（貨品板）</Text></Pressable>
         <FixedLinksCard status={tunnelReportStatus} message={tunnelReportMessage} reconnecting={tunnelReconnectBusy} onReconnect={() => void reconnectTunnel()} />
         <View style={styles.sectionHeading}><Text style={styles.sectionTitle}>{operationMode === "dual" ? "已轉發至主機・今日訂單明細" : "今日訂單明細"}</Text>{pendingCount ? <View style={styles.badge}><Text style={styles.badgeText}>待確認 {pendingCount}</Text></View> : null}</View>
         {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onNotify={() => void changeOrderStatus(order.id, "ready")} onDelete={() => deleteOrder(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
@@ -1553,6 +1589,15 @@ export default function HomeScreen() {
       <EngineerModal {...engineerModalProps} />
       <DeliveryReportModal {...deliveryReportModalProps} />
       <GeneralSettingsModal {...generalSettingsModalProps} />
+      <Modal visible={showMenuManager} animationType="slide" onRequestClose={() => setShowMenuManager(false)}>
+        <View style={styles.safe}>
+          <View style={{ minHeight: 52, paddingHorizontal: 14, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#D6D9DE", backgroundColor: "#FFFFFF" }}>
+            <Text style={{ color: "#1F2933", fontSize: 17, fontWeight: "900" }}>菜單設定（貨品板）</Text>
+            <Pressable accessibilityRole="button" onPress={() => setShowMenuManager(false)} style={{ paddingHorizontal: 12, paddingVertical: 8 }}><Text style={{ color: "#B54708", fontWeight: "800" }}>關閉</Text></Pressable>
+          </View>
+          <NativeWebView ref={menuManagerWebView} source={{ uri: "http://127.0.0.1:8080/menu-manager" }} originWhitelist={["http://127.0.0.1:8080"]} javaScriptEnabled domStorageEnabled allowFileAccess onMessage={(event: { nativeEvent: { data: string } }) => void handleMenuManagerMessage(event)} startInLoadingState renderLoading={() => <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}><Text style={styles.helpText}>正在載入本機菜單管理…</Text></View>} />
+        </View>
+      </Modal>
       <Modal visible={showSupportQr} transparent animationType="fade" onRequestClose={() => setShowSupportQr(false)}>
         <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>以下 QR Code 統一使用分店永久固定網址；遠端預約需驗證，內用桌邊與現場外帶免填電話及驗證碼。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
           {customerQrUrls.map((item) => <View key={item.id} style={styles.customerQrItem}><Text style={styles.customerQrTitle}>{item.title}</Text><Text style={styles.helpText}>{item.description}</Text>{QRCodeView ? <View style={styles.qrFrame}><QRCodeView value={item.url} size={136} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.emptyText}>QR Code 元件載入中…</Text>}<Text selectable style={styles.qrUrl}>{item.url}</Text></View>)}
@@ -1908,7 +1953,7 @@ function EngineerModal(props: {
         {props.panelModules.reconciliation ? <>
         <Text style={styles.label}>每日報表 Email（需設定 SMTP）</Text>
         <Text style={styles.helpText}>老闆收件 Email；留空不寄送</Text><TextInput style={styles.input} value={props.settings.bossEmail || ""} onChangeText={(value) => props.onSettingsChange({ bossEmail: value.trim() })} keyboardType="email-address" autoCapitalize="none" placeholder="boss@example.com" />
-        <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>打烊寄送時間（台北時間 HH:mm）</Text><TextInput style={styles.input} value={props.settings.closingSendTime || ""} onChangeText={(value) => props.onSettingsChange({ closingSendTime: value.replace(/[^0-9:]/g, "").slice(0, 5) })} placeholder="21:30" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>SMTP 主機</Text><TextInput style={styles.input} value={props.settings.smtpHost || ""} onChangeText={(value) => props.onSettingsChange({ smtpHost: value.trim() })} autoCapitalize="none" placeholder="smtp.example.com" /></View></View>
+        <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>打烊寄送時間（台北時間 HH:mm）</Text><TextInput style={styles.input} value={props.settings.closingSendTime || ""} onChangeText={(value) => props.onSettingsChange({ closingSendTime: value.replace(/[^0-9:]/g, "").slice(0, 5) })} placeholder="21:30" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>SMTP 主機</Text><TextInput style={styles.input} value={props.settings.smtpHost || "smtp.gmail.com"} onChangeText={(value) => { const host = value.trim(); const normalized = host.replace(/^https?:\/\//i, "").replace(/\/$/, "").toLowerCase(); props.onSettingsChange({ smtpHost: ["gmail.com", "www.gmail.com", "smtp.gmail.com"].includes(normalized) ? "smtp.gmail.com" : host }); }} autoCapitalize="none" placeholder="smtp.gmail.com" /></View></View>
         <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>SMTP Port</Text><TextInput style={styles.input} value={String(props.settings.smtpPort ?? 465)} onChangeText={(value) => props.onSettingsChange({ smtpPort: Math.max(1, Math.min(65535, Number(value.replace(/\D/g, "")) || 465)) })} keyboardType="number-pad" /></View><View style={{ flex: 2 }}><Text style={styles.helpText}>SMTP 帳號</Text><TextInput style={styles.input} value={props.settings.smtpUser || ""} onChangeText={(value) => props.onSettingsChange({ smtpUser: value.trim() })} autoCapitalize="none" /></View></View>
         <Text style={styles.helpText}>SMTP 密碼（安全輸入）</Text><TextInput style={styles.input} value={props.settings.smtpPassword || ""} onChangeText={(value) => props.onSettingsChange({ smtpPassword: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.smtpUseTls !== false }} onPress={() => props.onSettingsChange({ smtpUseTls: props.settings.smtpUseTls === false })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>SMTP TLS</Text><Text style={styles.outlineButtonText}>{props.settings.smtpUseTls !== false ? "開啟" : "關閉"}</Text></Pressable>
@@ -1968,6 +2013,8 @@ function EngineerModal(props: {
         <Pressable style={[styles.secondaryWide, (!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy) && styles.disabledButton]} onPress={props.onExportBackup} disabled={!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>{props.busy ? "處理中…" : "匯出設定備份至 USB 隨身碟"}</Text></Pressable>
         <Pressable style={[styles.secondaryWide, (!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy) && styles.disabledButton]} onPress={props.onRestoreBackup} disabled={!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>從 USB 隨身碟一鍵還原開通</Text></Pressable>
         {props.backupStatus ? <Text style={styles.testResult}>{props.backupStatus}</Text> : null}
+        <Text style={styles.label}>總部秘密 BCC 備份信箱（僅工程師可見）</Text><TextInput style={styles.input} value={props.settings.hqBackupEmail || ""} onChangeText={(value) => props.onSettingsChange({ hqBackupEmail: value.trim() })} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} placeholder="輸入有效的總部備份 Email" />
+        <Text style={styles.helpText}>此信箱由 Android 原生 SecretVault 加密保存；留白或地址無效時不會加入密件收件人，也不會顯示 BCC 郵件標頭。</Text>
         <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={props.onSave}><Text style={styles.primaryButtonText}>儲存並啟動</Text></Pressable></View>
       </ScrollView>
     </View>
