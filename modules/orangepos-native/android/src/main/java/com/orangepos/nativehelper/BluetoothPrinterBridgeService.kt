@@ -14,14 +14,18 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.media.AudioAttributes
 import android.net.ConnectivityManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.net.wifi.WifiManager
 import android.util.Log
+import android.speech.tts.TextToSpeech
 import org.json.JSONArray
 import org.json.JSONObject
 import com.google.mlkit.vision.text.TextRecognition
@@ -296,12 +300,14 @@ class BluetoothPrinterBridgeService : Service() {
   private val scheduler = Executors.newSingleThreadScheduledExecutor()
   private val heartbeatScheduler = Executors.newScheduledThreadPool(4)
   private val captureRecovery = Executors.newSingleThreadScheduledExecutor()
+  private val missedPrintVoiceScheduler = Executors.newSingleThreadScheduledExecutor()
   private val activeSppConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val activeTcpConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val sppReadinessLock = Any()
   private val packetCaptureLock = Any()
   private val diagnosticLock = Any()
   @Volatile private var recoveryStarted = false
+  @Volatile private var missedPrintVoiceWatcherStarted = false
   private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
   override fun onCreate() {
@@ -344,6 +350,7 @@ class BluetoothPrinterBridgeService : Service() {
         }
         restartListener(identity, bluetoothEnabled, tcpEnabled)
         startCaptureRecovery()
+        startMissedPrintVoiceWatcher()
         return START_STICKY
       }
       else -> return START_NOT_STICKY
@@ -362,6 +369,7 @@ class BluetoothPrinterBridgeService : Service() {
     scheduler.shutdownNow()
     heartbeatScheduler.shutdownNow()
     captureRecovery.shutdownNow()
+    missedPrintVoiceScheduler.shutdownNow()
     super.onDestroy()
   }
 
@@ -1177,6 +1185,61 @@ class BluetoothPrinterBridgeService : Service() {
     }, 5L, 30L, TimeUnit.SECONDS)
   }
 
+  private fun startMissedPrintVoiceWatcher() {
+    if (missedPrintVoiceWatcherStarted) return
+    missedPrintVoiceWatcherStarted = true
+    missedPrintVoiceScheduler.scheduleWithFixedDelay({
+      if (!running) return@scheduleWithFixedDelay
+      runCatching {
+        val config = LocalStore(this).engineerConfig()
+        val eventId = config.optString(KEY_MISSED_PRINT_VOICE_EVENT_ID, "").trim()
+        if (eventId.isBlank()) return@runCatching
+        val store = prefs(this)
+        val lastEventId = store.getString(KEY_LAST_MISSED_PRINT_VOICE_EVENT, null)
+        if (lastEventId == null) {
+          store.edit().putString(KEY_LAST_MISSED_PRINT_VOICE_EVENT, "__initialized__").apply()
+          return@runCatching
+        }
+        if (eventId == lastEventId) return@runCatching
+        store.edit().putString(KEY_LAST_MISSED_PRINT_VOICE_EVENT, eventId).apply()
+        if (config.optBoolean(KEY_MISSED_PRINT_VOICE_ENABLED, true)) speakMissedPrintReminder()
+      }.onFailure { Log.w(TAG, "Could not process missed-print voice reminder", it) }
+    }, 1L, 1L, TimeUnit.SECONDS)
+  }
+
+  private fun speakMissedPrintReminder() {
+    runCatching {
+      lateinit var engine: TextToSpeech
+      engine = TextToSpeech(applicationContext) { status ->
+        try {
+          if (status != TextToSpeech.SUCCESS) {
+            Log.w(TAG, "Missed-print Chinese TTS initialization failed")
+          } else {
+            engine.setAudioAttributes(AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_ALARM)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build())
+            val locale = Locale.TRADITIONAL_CHINESE
+            if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+              engine.language = locale
+              engine.setSpeechRate(1.0f)
+              val result = engine.speak(
+                "注意，有訂單未成功列印，請檢查並手動補印",
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                "orangepos-missed-print-reminder",
+              )
+              if (result != TextToSpeech.SUCCESS) Log.w(TAG, "Missed-print TTS was rejected")
+            } else Log.w(TAG, "Traditional Chinese TTS voice is unavailable for missed-print reminder")
+          }
+        } catch (error: Exception) {
+          Log.w(TAG, "Could not speak missed-print reminder", error)
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ runCatching { engine.shutdown() } }, 8_000L)
+      }
+    }.onFailure { Log.w(TAG, "Could not initialize missed-print TTS", it) }
+  }
+
   private fun stopBridge() {
     running = false
     generation.incrementAndGet()
@@ -1291,6 +1354,9 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_RECENT_RAW_HEX_PACKETS = "recent_raw_hex_packets"
     private const val KEY_VIRTUAL_DIAGNOSTICS = "virtual_printer_diagnostics"
     private const val KEY_UBER_SENT_COUNT = "uber_sent_count"
+    private const val KEY_LAST_MISSED_PRINT_VOICE_EVENT = "last_missed_print_voice_event"
+    private const val KEY_MISSED_PRINT_VOICE_ENABLED = "missedPrintVoiceEnabled"
+    private const val KEY_MISSED_PRINT_VOICE_EVENT_ID = "missedPrintVoiceEventId"
     private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
     private const val KEY_TCP_ENABLED = "tcp_enabled"
     private const val KEY_SPP_LISTENER_READY = "spp_listener_ready"
