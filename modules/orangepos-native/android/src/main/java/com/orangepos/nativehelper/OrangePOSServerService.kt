@@ -39,6 +39,8 @@ class OrangePOSServerService : Service() {
     private const val CHANNEL_ID = "orangepos_remote_helper_server"
     private const val NOTIFICATION_ID = 8080
     private const val DEFAULT_WORKER_URL = "https://orangepos.orangepos-tw.workers.dev"
+    private const val DELIVERY_VOICE_LEDGER = "delivery_voice_announced"
+    private val deliveryVoiceLock = Any()
 
     @Volatile var latestTunnelUrl: String = ""
       private set
@@ -82,6 +84,33 @@ class OrangePOSServerService : Service() {
       val platformName = if (platform == "uber") "Uber Eats" else "foodpanda"
       val phrase = if (amount >= threshold) "注意！有高金額外送大單，請優先確認備料" else "您有新的 $platformName 訂單"
       speakDeliveryAlert(context, phrase)
+    }
+
+    fun announceCapturedDeliveryOrder(context: Context, orderId: String, platform: String, orderNumber: String, itemCount: Int) {
+      val appContext = context.applicationContext
+      if (!LocalStore(appContext).engineerConfig().optBoolean("deliveryVoiceEnabled", true)) return
+      val platformName = when (platform.lowercase(java.util.Locale.ROOT)) {
+        "uber" -> "Uber Eats"
+        "foodpanda" -> "foodpanda"
+        else -> return
+      }
+      val id = orderId.trim().take(100)
+      if (id.isBlank()) return
+      val prefs = appContext.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
+      val now = System.currentTimeMillis()
+      val claimed = synchronized(deliveryVoiceLock) {
+        val ledger = try { JSONObject(prefs.getString(DELIVERY_VOICE_LEDGER, "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+        val keys = ledger.keys().asSequence().toList()
+        keys.forEach { key -> if (ledger.optLong(key, 0L) < now - 24L * 60 * 60 * 1000) ledger.remove(key) }
+        if (ledger.has(id)) false else {
+          ledger.put(id, now)
+          prefs.edit().putString(DELIVERY_VOICE_LEDGER, ledger.toString()).commit()
+        }
+      }
+      if (!claimed) return
+      val safeNumber = orderNumber.trim().filter { it.isLetterOrDigit() || it == '-' }.take(24).ifBlank { id.takeLast(6) }
+      val phrase = "$platformName 新訂單，單號 $safeNumber，共 ${itemCount.coerceAtLeast(0)} 件"
+      speakDeliveryVoice(appContext, phrase)
     }
 
     fun announceDeliveryTest(context: Context) {
@@ -159,6 +188,31 @@ class OrangePOSServerService : Service() {
           Handler(Looper.getMainLooper()).postDelayed({ runCatching { engine.shutdown() } }, 7000)
         }
       }.onFailure { Log.w("OrangePOSSvc", "Could not announce delivery order", it); playAlarmTones("doorbell") }
+    }
+
+    private fun speakDeliveryVoice(context: Context, phrase: String) {
+      runCatching {
+        lateinit var engine: TextToSpeech
+        engine = TextToSpeech(context.applicationContext) { status ->
+          try {
+            if (status != TextToSpeech.SUCCESS) {
+              Log.w("OrangePOSSvc", "Chinese TTS initialization failed; delivery announcement was not played")
+            } else {
+              engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+              val locale = java.util.Locale.TRADITIONAL_CHINESE
+              if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+                engine.language = locale
+                engine.setSpeechRate(1.0f)
+                if (engine.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "orangepos-delivery-new-order") != TextToSpeech.SUCCESS) {
+                  Log.w("OrangePOSSvc", "Chinese TTS rejected delivery announcement")
+                }
+              } else Log.w("OrangePOSSvc", "Traditional Chinese TTS voice is unavailable")
+            }
+          } catch (error: Exception) { Log.w("OrangePOSSvc", "Delivery TTS failed", error) }
+          Handler(Looper.getMainLooper()).postDelayed({ runCatching { engine.shutdown() } }, 10_000)
+        }
+      }.onFailure { Log.w("OrangePOSSvc", "Could not initialize delivery TTS", it) }
     }
 
     private fun playAlarmTones(pattern: String) {

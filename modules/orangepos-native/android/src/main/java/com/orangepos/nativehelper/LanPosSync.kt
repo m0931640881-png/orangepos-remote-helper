@@ -36,7 +36,10 @@ internal object LanPosSync {
   private val menuSyncing = AtomicBoolean(false)
 
   private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-  fun enabled(context: Context): Boolean = LocalStore(context.applicationContext).engineerConfig().optBoolean("lanPosEnabled", false)
+  fun enabled(context: Context): Boolean {
+    val store = LocalStore(context.applicationContext)
+    return store.engineerConfig().optBoolean("lanPosEnabled", false) && store.dualModeEnabled()
+  }
   fun rememberedHost(context: Context): String = prefs(context).getString(HOST_KEY, "")?.takeIf(::isPrivateIpv4).orEmpty()
   fun setHost(context: Context, host: String): Boolean {
     val value = host.trim()
@@ -192,7 +195,7 @@ internal object LanPosSync {
   }
 
   fun sendMenu(context: Context, menu: JSONObject): Boolean {
-    if (!enabled(context)) return false
+    if (!enabled(context) || !LocalStore(context.applicationContext).dualModeEnabled()) return false
     val host = rememberedHost(context)
     if (host.isBlank()) { startScan(context); return false }
     val canonical = SafSync.canonicalMenu(menu, "hq", LocalStore(context).menu()) ?: return false

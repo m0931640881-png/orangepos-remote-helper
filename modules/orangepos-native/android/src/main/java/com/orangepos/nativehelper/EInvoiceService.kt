@@ -21,7 +21,7 @@ internal object EInvoiceService {
   private const val PREFS = "orangepos_remote_helper"
   private const val LEDGER = "invoice_issue_ledger"
   private const val AMEGO_TEST_TAX_ID = "12345678"
-  private const val AMEGO_TEST_APP_KEY = "sUn49EvwtHcGjBLd2Grb"
+  private const val AMEGO_TEST_APP_KEY = "sHeq7t8G1wiQvhAuIM27"
   private const val ECPAY_TEST_MERCHANT_ID = "2000132"
   private const val ECPAY_TEST_HASH_KEY = "ejCk326UnaZWKisg"
   private const val ECPAY_TEST_HASH_IV = "q9jcZX8Ib9LM8wYk"
@@ -35,6 +35,8 @@ internal object EInvoiceService {
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val store = LocalStore(context)
     val config = store.engineerConfig()
+    if (!store.isHqModuleAllowed("invoice")) return JSONObject(order.toString()).put("invoiceStatus", "blocked_hq_module")
+      .put("invoiceError", "總部尚未放行電子發票模組；未呼叫供應商。")
     if (!config.optBoolean("invoiceModuleEnabled", true) || !config.optBoolean("invoiceAutoIssue", false)) return JSONObject(order.toString())
     val provider = config.optString("invoiceProvider", "amego")
     val env = config.optString("invoiceEnvironment", "test")
@@ -88,13 +90,19 @@ internal object EInvoiceService {
       val printDataComplete = hasOfficialQr && sellerTaxId.matches(Regex("\\d{8}")) && config.optString("invoiceSellerAddress").isNotBlank() && invoice.optString("invoiceNumber").isNotBlank() && invoice.optString("randomCode").isNotBlank()
       invoice.put("invoicePrintStatus", if (printDataComplete) "pending" else "blocked_missing_qr")
       if (!printDataComplete) invoice.put("invoicePrintError", if (provider == "ecpay") "ECPay Issue 未回傳正式雙 QR 列印資料；未送印。需使用供應商核准的 POS 列印資料/API。" else "AMEGO 未回傳完整證明聯 QR／賣方統編；未送印。")
-      val remaining = response.optInt("remainingInvoiceCount", config.optInt("invoiceRemaining", -1))
-      if (remaining >= 0) { invoice.put("remainingInvoiceCount", remaining); config.put("invoiceRemaining", remaining) }
+      val envSuffix = if (env == "production") "Production" else "Test"
+      val remaining = response.optInt("remainingInvoiceCount", config.optInt("invoice${envSuffix}Remaining", -1))
+      if (remaining >= 0) {
+        invoice.put("remainingInvoiceCount", remaining)
+        config.put("invoice${envSuffix}Remaining", remaining).put("invoiceRemaining", remaining)
+      }
       val invoiceNumber = invoice.optString("invoiceNumber")
       val numberMatch = Regex("^([A-Za-z]{2})(\\d+)$").matchEntire(invoiceNumber)
       if (numberMatch != null) {
-        config.put("invoicePrefix", numberMatch.groupValues[1].uppercase(java.util.Locale.ROOT))
-        config.put("invoiceNextNumber", (numberMatch.groupValues[2].toLongOrNull()?.plus(1L) ?: 0L).toString().takeIf { it != "0" } ?: numberMatch.groupValues[2])
+        val prefix = numberMatch.groupValues[1].uppercase(java.util.Locale.ROOT)
+        val nextNumber = (numberMatch.groupValues[2].toLongOrNull()?.plus(1L) ?: 0L).toString().takeIf { it != "0" } ?: numberMatch.groupValues[2]
+        config.put("invoice${envSuffix}Prefix", prefix).put("invoice${envSuffix}NextNumber", nextNumber)
+          .put("invoicePrefix", prefix).put("invoiceNextNumber", nextNumber)
       }
       if (remaining >= 0 || numberMatch != null) store.saveEngineerConfig(config)
       ledger.put(id, JSONObject().put("status", "issued").put("provider", provider).put("invoice", invoice).put("issuedAt", Instant.now().toString()))

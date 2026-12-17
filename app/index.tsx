@@ -634,23 +634,16 @@ export default function HomeScreen() {
           setRoutingSettingsLoaded(true);
           setConfigured(isConfigured);
 
-          const needsSharedFolder = restoredModes.dual && saved.lanPosEnabled !== true;
-          updateStartupStatus(needsSharedFolder ? "正在檢查 Download/OrangePOS 授權…" : restoredModes.dual ? "跨機 Wi‑Fi 模式：正在啟動主機搜尋與菜單同步…" : "單機作業模式：正在啟動本機伺服器…");
-          const folder = needsSharedFolder ? await native.testSharedFolder() : null;
+          const hasWifiHost = saved.lanPosEnabled === true && !!(saved.lanPosHostIp || "").trim();
+          const hasSharedFolder = !!saved.folderUri && saved.folderUri !== "selection-pending";
+          const needsHostSetup = restoredModes.dual && !hasWifiHost && !hasSharedFolder;
+          updateStartupStatus(restoredModes.dual ? "雙機版已選取；可稍後授權共享資料夾或設定 Wi‑Fi POS 主機 IP，不會阻擋服務啟動。" : "單機作業模式：正在啟動本機伺服器…");
           if (cancelled) return;
-          if (needsSharedFolder && (!folder?.ok || !folder.canRead || !folder.canWrite)) {
-            setServerOnline(false);
-            const reason = folder?.error || "尚未授權可讀寫的 Download/OrangePOS 資料夾";
-            updateStartupStatus(`SAF 共享資料夾未授權或不可讀寫；服務未啟動：${reason}`, true);
-            const refreshError = await refresh();
-            if (refreshError) updateStartupStatus(`SAF 共享資料夾未授權或不可讀寫。訂單狀態讀取失敗：${refreshError}`, true);
-            return;
-          }
 
           const failures: string[] = [];
           const networkEnabled = restoredModes.single || restoredModes.dual;
           const backgroundServiceEnabled = networkEnabled || restoredModes.uber || restoredModes.foodpanda;
-          updateStartupStatus(backgroundServiceEnabled ? needsSharedFolder ? "共用資料夾授權已通過，正在啟動常駐接單服務…" : "跨機 Wi‑Fi／單機服務不需 SAF，正在啟動常駐接單服務…" : "接單服務目前關閉。", false);
+          updateStartupStatus(backgroundServiceEnabled ? needsHostSetup ? "雙機模式可正常啟動；尚未設定 POS 主機 IP 或共用資料夾，可稍後在雙機卡片完成。" : "跨機 Wi‑Fi／單機服務不需 SAF，正在啟動常駐接單服務…" : "接單服務目前關閉。", false);
           if (backgroundServiceEnabled) {
             try {
               const started = await native.startServer();
@@ -669,8 +662,8 @@ export default function HomeScreen() {
           if (cancelled) return;
           updateStartupStatus(
             failures.length ? failures.join("\n") : isConfigured
-              ? networkEnabled ? needsSharedFolder ? "初始化完成：常駐服務與共用資料夾已檢查。" : restoredModes.dual ? "初始化完成：跨機 Wi‑Fi POS 同步服務已啟動。" : "初始化完成：單機接單服務已啟動。" : backgroundServiceEnabled ? "初始化完成：外送抓單常駐服務已啟動；請確認已開啟無障礙權限。" : "接單服務保持關閉；請在設定中選擇需要的接單模式。"
-              : "資料夾授權有效，背景服務已啟動；尚未完成工程師開通設定。",
+              ? networkEnabled ? restoredModes.dual ? needsHostSetup ? "初始化完成：雙機模式已啟動；尚未設定 POS 主機 IP／共享資料夾，請稍後在雙機卡片完成。" : "初始化完成：雙機 Wi‑Fi POS 同步服務已啟動。" : "初始化完成：單機接單服務已啟動。" : backgroundServiceEnabled ? "初始化完成：外送抓單常駐服務已啟動；請確認已開啟無障礙權限。" : "接單服務保持關閉；請在設定中選擇需要的接單模式。"
+              : "本機背景服務已啟動；工程師開通設定尚未完成。雙機主機或共用資料夾可稍後在設定卡片完成。",
             failures.length > 0,
           );
         } catch (error) {
@@ -1404,13 +1397,6 @@ export default function HomeScreen() {
       const current = await native.getEngineerConfig();
       const rawCurrentModes: ModuleModes = current.modes || { single: current.operationMode === "single", dual: current.operationMode !== "single", uber: false, foodpanda: false };
       const currentModes: ModuleModes = { ...rawCurrentModes, single: rawCurrentModes.single === true && rawCurrentModes.dual !== true };
-      if (key === "dual" && enabled && current.lanPosEnabled !== true) {
-        const folder = await native.testSharedFolder();
-        if (!folder.ok || !folder.canRead || !folder.canWrite) {
-          Alert.alert("雙機拋單尚未就緒", "請先授權 Download/OrangePOS 共用資料夾，或先設定跨機 Wi‑Fi POS 主機，再啟用雙機拋單。");
-          return;
-        }
-      }
       let modes: ModuleModes = currentModes;
       if (key === "single" || key === "dual" || key === "uber" || key === "foodpanda") {
         modes = { ...currentModes, [key]: enabled };
@@ -1466,6 +1452,41 @@ export default function HomeScreen() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const saveDualSettings = async () => {
+    setBusy(true);
+    try {
+      const native = await loadNativeBridge();
+      const current = await native.getEngineerConfig();
+      const currentModes: ModuleModes = current.modes || { single: false, dual: true, uber: false, foodpanda: false };
+      const modes = { ...currentModes, single: false, dual: true };
+      const next: EngineerConfig = { ...current, ...config, modes, operationMode: "dual", lanPosHostIp: (config.lanPosHostIp || "").trim() };
+      const saved = await native.saveEngineerConfig(next);
+      if (!saved.saved) throw new Error("雙機主機 IP 未能保存至原生設定");
+      setConfig(next);
+      await native.startServer();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const serverOk = await native.getServerStatus();
+      setServerOnline(serverOk);
+      const savedMessage = next.lanPosHostIp ? `POS 主機 IP ${next.lanPosHostIp} 已保存。` : "尚未填入 POS 主機 IP，可稍後再設定。";
+      Alert.alert(serverOk ? "雙機設定已保存" : "雙機設定已保存・服務待啟動", serverOk ? savedMessage : `${savedMessage}\n本機服務目前未回報監聽中；請確認 Android 背景服務權限，保存的設定不會遺失。`);
+    } catch (error) {
+      Alert.alert("雙機設定保存失敗", errorText(error));
+    } finally { setBusy(false); }
+  };
+
+  const saveDeliveryVoiceEnabled = async (enabled: boolean) => {
+    setBusy(true);
+    try {
+      const native = await loadNativeBridge();
+      const current = await native.getEngineerConfig();
+      const saved = await native.saveEngineerConfig({ ...current, deliveryVoiceEnabled: enabled });
+      if (!saved.saved) throw new Error("外送語音設定未能保存至原生 SharedPreferences");
+      setConfig((existing) => ({ ...existing, deliveryVoiceEnabled: enabled }));
+    } catch (error) {
+      Alert.alert("外送語音設定保存失敗", errorText(error));
+    } finally { setBusy(false); }
   };
 
   const requestBluetoothPermissions = async (permissionNames: string[]) => {
@@ -1574,6 +1595,7 @@ export default function HomeScreen() {
     uberCommissionRate, setUberCommissionRate, foodpandaCommissionRate, setFoodpandaCommissionRate,
     onShowDeliveryReport: () => { setDeliveryReportReturnToEngineer(true); setShowEngineerPanel(false); setShowDeliveryReport(true); }, onSaveDeliveryRates: () => void saveDeliveryRates(),
     onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void saveEngineerModuleSettings(key),
+    onSaveDualSettings: () => void saveDualSettings(), onToggleDeliveryVoice: (enabled: boolean) => void saveDeliveryVoiceEnabled(enabled),
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
     ticketStartNumber, setTicketStartNumber, orderSoundEnabled, setOrderSoundEnabled, orderSound, setOrderSound,
     onTestSound: async () => { const native = await loadNativeBridge(); if (!(await native.previewOrderSound(orderSound))) throw new Error("音效無法播放，請檢查裝置音量及 Android 通知權限。"); },
@@ -2021,6 +2043,7 @@ function EngineerModal(props: {
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
   onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void;
+  onSaveDualSettings: () => void; onToggleDeliveryVoice: (enabled: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   printerDevices: PrinterDevice[]; printerStatus: string; printerBusy: boolean;
   ticketStartNumber: string; setTicketStartNumber: (value: string) => void; orderSoundEnabled: boolean; setOrderSoundEnabled: (value: boolean) => void;
@@ -2164,8 +2187,8 @@ function EngineerModal(props: {
         {props.panelModules.invoice ? <>
         <Text style={styles.label}>電子發票設定（憑證留空即不開票）</Text>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "amego", label: "光貿 AMEGO" }, { id: "ecpay", label: "綠界 ECPay" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceProvider: choice.id })} style={[extraStyles.modeChoice, (props.settings.invoiceProvider || "amego") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceProvider || "amego") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
-        <View style={extraStyles.modeChoiceRow}>{([{ id: "test", label: "測試環境" }, { id: "production", label: "正式環境" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceEnvironment: choice.id })} style={[extraStyles.modeChoice, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
-        {props.settings.invoiceEnvironment === "test" ? <Text style={styles.helpText}>{props.settings.invoiceProvider === "ecpay" ? "測試憑證已固定帶入：特店 2000132／官方測試 HashKey、HashIV。" : "測試憑證已固定帶入：統編 12345678／官方 AMEGO App Key。"}此設定不會覆蓋正式環境帳密；AMEGO 測試 API 使用官方文件 API 主機。</Text> : <Text style={styles.helpText}>正式環境使用下方保存的店家正式憑證；測試環境不會讀取或覆蓋這些欄位。</Text>}
+        <View style={extraStyles.modeChoiceRow}>{([{ id: "test", label: "測試環境" }, { id: "production", label: "正式環境" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceEnvironment: choice.id, invoicePrefix: choice.id === "test" ? props.settings.invoiceTestPrefix || "" : props.settings.invoiceProductionPrefix || "", invoiceNextNumber: choice.id === "test" ? props.settings.invoiceTestNextNumber || "" : props.settings.invoiceProductionNextNumber || "", invoiceRemaining: choice.id === "test" ? props.settings.invoiceTestRemaining ?? -1 : props.settings.invoiceProductionRemaining ?? -1 })} style={[extraStyles.modeChoice, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        {props.settings.invoiceEnvironment === "test" ? <Text style={styles.helpText}>{props.settings.invoiceProvider === "ecpay" ? "綠界 Stage 測試特店 2000132、官方 HashKey／HashIV 由原生服務帶入。" : "光貿官方測試統編 12345678 與 App Key 由原生服務帶入。"}測試發票由供應商依測試帳戶配號；成功回傳的測試字軌與餘量會獨立保存，正式帳密與正式字軌不會被覆蓋。</Text> : <Text style={styles.helpText}>正式環境只讀寫店家正式憑證與正式字軌；測試設定獨立保存、不會覆蓋正式資料。</Text>}
         {props.settings.invoiceProvider === "ecpay" ? props.settings.invoiceEnvironment === "test" ? null : <>
           <Text style={styles.helpText}>綠界正式特店編號</Text><TextInput style={styles.input} value={props.settings.ecpayMerchantId || ""} onChangeText={(value) => props.onSettingsChange({ ecpayMerchantId: value.trim() })} autoCapitalize="none" placeholder="留空表示未設定" />
           <Text style={styles.helpText}>正式 HashKey（安全輸入）</Text><TextInput style={styles.input} value={props.settings.ecpayHashKey || ""} onChangeText={(value) => props.onSettingsChange({ ecpayHashKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
@@ -2177,7 +2200,7 @@ function EngineerModal(props: {
         </>}
         <Text style={styles.helpText}>發票賣方營業地址（證明聯列印必填）</Text><TextInput style={styles.input} value={props.settings.invoiceSellerAddress || ""} onChangeText={(value) => props.onSettingsChange({ invoiceSellerAddress: value.slice(0, 120) })} placeholder="請輸入營業人登記地址" />
         <Text style={styles.helpText}>MOF QR 加密金鑰（安全輸入；未設定不產生電子發票雙 QR）</Text><TextInput style={styles.input} value={props.settings.mofQrAesKey || ""} onChangeText={(value) => props.onSettingsChange({ mofQrAesKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
-        <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>字軌（兩碼）</Text><TextInput style={styles.input} value={props.settings.invoicePrefix || ""} onChangeText={(value) => props.onSettingsChange({ invoicePrefix: value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) })} autoCapitalize="characters" maxLength={2} /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>下張號碼</Text><TextInput style={styles.input} value={props.settings.invoiceNextNumber || ""} onChangeText={(value) => props.onSettingsChange({ invoiceNextNumber: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>剩餘張數</Text><TextInput style={styles.input} value={String(props.settings.invoiceRemaining ?? "")} onChangeText={(value) => props.onSettingsChange({ invoiceRemaining: value === "" ? -1 : Math.max(0, Number(value.replace(/\D/g, "")) || 0) })} keyboardType="number-pad" /></View></View>
+        {props.settings.invoiceEnvironment === "test" ? <Text style={styles.helpText}>測試字軌由供應商自動配號，不提供通用固定測試字軌。{props.settings.invoicePrefix ? `本測試環境最近字軌：${props.settings.invoicePrefix}；下張號碼：${props.settings.invoiceNextNumber || "由供應商決定"}。` : "成功開立測試發票後，這裡會顯示供應商實際回傳字軌。"}</Text> : <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>正式字軌（兩碼）</Text><TextInput style={styles.input} value={props.settings.invoicePrefix || ""} onChangeText={(value) => props.onSettingsChange({ invoicePrefix: value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) })} autoCapitalize="characters" maxLength={2} /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>正式下張號碼</Text><TextInput style={styles.input} value={props.settings.invoiceNextNumber || ""} onChangeText={(value) => props.onSettingsChange({ invoiceNextNumber: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>正式剩餘張數</Text><TextInput style={styles.input} value={String(props.settings.invoiceRemaining ?? "")} onChangeText={(value) => props.onSettingsChange({ invoiceRemaining: value === "" ? -1 : Math.max(0, Number(value.replace(/\D/g, "")) || 0) })} keyboardType="number-pad" /></View></View>}
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.invoiceAutoIssue === true }} onPress={() => props.onSettingsChange({ invoiceAutoIssue: !(props.settings.invoiceAutoIssue === true) })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>新訂單自動開立電子發票</Text><Text style={styles.outlineButtonText}>{props.settings.invoiceAutoIssue === true ? "開啟" : "關閉（預設）"}</Text></Pressable>
         {invoiceQuota.lowStock ? <Text style={[styles.testResult, { color: "#B42318", fontWeight: "900" }]}>紅燈：目前字軌剩餘 {invoiceQuota.remaining} 張，低於 50 張，請立即補充。</Text> : <Text style={styles.helpText}>目前字軌餘量：{invoiceQuota.remaining >= 0 ? `${invoiceQuota.remaining} 張` : "尚未取得供應商餘量"}</Text>}
         {invoiceQuota.periodChangeReminder ? <Text style={[styles.testResult, { color: "#A34B2A", fontWeight: "800" }]}>雙月更換字軌提醒：請於本期更換下期字軌。</Text> : null}
@@ -2202,6 +2225,7 @@ function EngineerModal(props: {
         </> : null}
         <Text style={styles.label}>新訂單提示音</Text>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.orderSoundEnabled }} onPress={() => props.setOrderSoundEnabled(!props.orderSoundEnabled)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>接單提示音</Text><Text style={styles.outlineButtonText}>{props.orderSoundEnabled ? "開啟" : "關閉"}</Text></Pressable>
+        <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.deliveryVoiceEnabled !== false, disabled: props.busy }} disabled={props.busy} onPress={() => props.onToggleDeliveryVoice(props.settings.deliveryVoiceEnabled === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>外送新單語音播報</Text><Text style={styles.outlineButtonText}>{props.settings.deliveryVoiceEnabled !== false ? "開啟" : "關閉"}</Text></Pressable>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         <Pressable style={styles.outlineButton} onPress={() => void props.onTestSound().catch((error) => Alert.alert("音效試聽失敗", errorText(error)))}><Text style={styles.outlineButtonText}>試聽目前選取音效</Text></Pressable>
         {(props.panelModules.single || props.panelModules.dual) ? <>
@@ -2217,20 +2241,19 @@ function EngineerModal(props: {
         {props.panelModules.stealth ? <View style={extraStyles.moduleDetailCard}><Text style={styles.operationLabel}>深度隱形模式</Text><Text style={styles.helpText}>{props.settings.stealthModeEnabled ? "桌面啟動圖示已隱藏；可透過 op://88 深連結喚醒小助手。" : "桌面啟動圖示顯示中；啟用方塊會隱藏桌面圖示，op://88 深連結仍可開啟工程師面板。"}</Text><Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("stealth")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable></View> : null}
         {props.panelModules.dual ? <>
           <View style={extraStyles.moduleDetailCard}>
-            <Text style={styles.operationLabel}>跨機 Wi‑Fi POS 主機</Text>
+            <Text style={styles.operationLabel}>雙機版（僅供橘點 POS 連線使用）</Text>
             <Text style={styles.helpText}>掃描同一 Wi‑Fi 網段 .1–.254 的 POS 主機 Port 8899（GET /api/lan/menu-sync），找到後記住 IP 並每 3 秒同步菜單與售完狀態；連續 2 次失敗會背景靜默重掃。</Text>
             <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.lanPosEnabled === true }} onPress={() => props.onSettingsChange({ lanPosEnabled: props.settings.lanPosEnabled !== true })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用跨機 Wi‑Fi 同步</Text><Text style={styles.outlineButtonText}>{props.settings.lanPosEnabled === true ? "開啟" : "關閉"}</Text></Pressable>
-            {props.settings.lanPosEnabled === true ? <>
-              <Text style={styles.helpText}>主機狀態：{lanStatusText}</Text>
-              <Text style={styles.helpText}>手動備用主機 IPv4（私有區網）</Text>
-              <TextInput style={styles.input} value={props.settings.lanPosHostIp || ""} onChangeText={(value) => props.onSettingsChange({ lanPosHostIp: value.replace(/[^0-9.]/g, "").slice(0, 15) })} keyboardType="decimal-pad" placeholder="例如 192.168.1.50" autoCapitalize="none" />
-              <Pressable style={[styles.secondaryWide, (lanScanBusy || lanStatus.scanning) && styles.disabledButton]} disabled={lanScanBusy || lanStatus.scanning} onPress={() => void scanLanPosHost()}><Text style={styles.secondaryText}>{lanScanBusy || lanStatus.scanning ? "正在掃描…" : "掃描／重新掃描 POS 主機"}</Text></Pressable>
-              <Text style={styles.helpText}>手動 IP 會在按「儲存並啟動」後生效。啟用 Wi‑Fi 同步時不要求 SAF；停用時改用 Download/OrangePOS 共用資料夾。</Text>
-            </> : null}
+            <Text style={styles.helpText}>主機狀態：{lanStatusText}</Text>
+            <Text style={styles.helpText}>跨機 Wi-Fi POS 主機 IP 位址</Text>
+            <TextInput style={styles.input} value={props.settings.lanPosHostIp || ""} onChangeText={(value) => props.onSettingsChange({ lanPosHostIp: value.replace(/[^0-9.]/g, "").slice(0, 15) })} keyboardType="decimal-pad" placeholder="例如 192.168.1.50" autoCapitalize="none" />
+            <Pressable style={[styles.secondaryWide, (lanScanBusy || lanStatus.scanning) && styles.disabledButton]} disabled={lanScanBusy || lanStatus.scanning} onPress={() => void scanLanPosHost()}><Text style={styles.secondaryText}>{lanScanBusy || lanStatus.scanning ? "正在掃描…" : "掃描／重新掃描 POS 主機"}</Text></Pressable>
+            <Text style={styles.helpText}>可先選擇雙機模式並稍後設定資料夾或主機 IP；兩者都不會阻擋展開本卡片。</Text>
+            <Pressable style={styles.primaryButton} disabled={props.busy} onPress={props.onSaveDualSettings}><Text style={styles.primaryButtonText}>儲存 POS 主機 IP 與雙機設定</Text></Pressable>
           </View>
           <Text style={styles.label}>POS 共享資料夾（Download/OrangePOS）</Text>
           <Text style={styles.helpText}>授權狀態：{props.folderUri && props.folderUri !== "selection-pending" ? "已保存資料夾授權" : "尚未授權"}。雙機模式會保留此 URI；Wi‑Fi 主機同步可同時使用，資料夾作為 SAF 備援。</Text>
-          <Pressable style={styles.outlineButton} onPress={props.onChooseFolder}><Text style={styles.outlineButtonText}>{props.folderUri && props.folderUri !== "selection-pending" ? "已授權・重新選擇共同資料夾" : "選擇 Download/OrangePOS 共同資料夾"}</Text></Pressable>
+          <Pressable style={styles.outlineButton} onPress={props.onChooseFolder}><Text style={styles.outlineButtonText}>授權 Download/OrangePOS 共用資料夾</Text></Pressable>
           {props.folderUri && props.folderUri !== "selection-pending" ? <Text numberOfLines={2} style={styles.uriText}>{props.folderUri}</Text> : null}
           <Pressable style={[styles.secondaryWide, !props.folderUri && styles.disabledButton]} onPress={props.onTestFolder} disabled={!props.folderUri || props.busy}><Text style={styles.secondaryText}>{props.busy ? "測試中…" : "一鍵測試讀取主系統菜單檔"}</Text></Pressable>
           {props.folderTest ? <Text style={styles.testResult}>{props.folderTest}</Text> : null}

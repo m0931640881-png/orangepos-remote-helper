@@ -138,12 +138,14 @@ export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
   autoAcceptOrders?: boolean;
-  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
+  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple"; deliveryVoiceEnabled?: boolean;
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;
   ecpayMerchantId?: string; ecpayHashKey?: string; ecpayHashIV?: string; ecpaySellerTaxId?: string; amegoSellerTaxId?: string; amegoAppKey?: string; invoiceSellerAddress?: string;
   mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
+  invoiceProductionPrefix?: string; invoiceProductionNextNumber?: string; invoiceProductionRemaining?: number;
+  invoiceTestPrefix?: string; invoiceTestNextNumber?: string; invoiceTestRemaining?: number;
   bossEmail?: string; hqBackupEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
   businessLicenseCode?: string;
   operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; invoicePrinter?: InvoicePrinterSettings; deliveryPrinter?: DeliveryPrinterSettings; activated?: boolean;

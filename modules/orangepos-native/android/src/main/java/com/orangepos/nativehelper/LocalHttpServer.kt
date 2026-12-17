@@ -132,7 +132,10 @@ internal class LocalHttpServer(private val context: Context) {
       return json(200, JSONObject().put("ok", true).put("menu", canonical))
     }
     if (req.path == "/api/menu-manager/file" && req.method == "POST") return exportMenuManagerFile(req)
-    if (req.path == "/api/ping" && req.method == "GET") return json(200, store.ping())
+    if (req.path == "/api/ping" && req.method == "GET") {
+      val ping = store.ping().put("hqModules", store.hqModuleAccess())
+      return json(200, ping)
+    }
     if (req.path == "/api/menu" && req.method == "GET") {
       if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context) }.onFailure { Log.w(TAG, "menu refresh before response failed", it) }
       return json(200, store.menu())
@@ -224,6 +227,17 @@ internal class LocalHttpServer(private val context: Context) {
       when (req.path) {
         "/api/lan/menu-sync" -> if (req.method == "GET") return json(200, SafSync.canonicalMenu(store.menu(), "pos") ?: JSONObject())
         "/api/hq/config" -> if (req.method == "GET") return json(200, store.hqStatus()) else if (req.method == "POST") return updateHqSettings(req)
+        "/api/hq/modules" -> when (req.method) {
+          "GET" -> return json(200, JSONObject().put("modules", store.hqModuleAccess()))
+          "POST" -> {
+            val body = parseBody(req) ?: return error(400, "invalid_json")
+            val module = body.optString("module").trim()
+            val enabled = body.opt("enabled") as? Boolean ?: return error(400, "enabled_boolean_required")
+            val result = store.setHqModuleAccess(module, enabled)
+            return json(if (result.optBoolean("ok")) 200 else 400, result)
+          }
+          else -> return error(405, "method_not_allowed")
+        }
         "/api/hq/menu" -> if (req.method == "GET") {
           if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context, force = true) }
             .onFailure { Log.w(TAG, "menu refresh before HQ editor response failed", it) }
@@ -422,6 +436,7 @@ internal class LocalHttpServer(private val context: Context) {
   private fun updateHqMenu(req: Request): Response {
     val body = parseBody(req) ?: return error(400, "invalid_json")
     if (!body.has("categories") || body.optJSONArray("categories") == null) return error(400, "categories_required")
+    if (store.operationMode() == "dual" && !store.isHqModuleAllowed("dual")) return error(403, "hq_module_disabled")
     val exported = SafSync.menuSyncPayload(body, store.settings(), store.menu())
       ?: return error(400, "invalid_menu")
     if (store.operationMode() == "single") {

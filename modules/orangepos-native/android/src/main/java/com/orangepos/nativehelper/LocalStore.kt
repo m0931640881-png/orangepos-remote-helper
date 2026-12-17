@@ -28,6 +28,7 @@ internal class LocalStore(private val context: Context) {
     private const val LICENSE_HMAC_KEY_ALIAS = "orangepos.offline.license.hmac.v1"
     private const val LICENSE_PERIOD_MS = 7L * 24 * 60 * 60 * 1000
     private const val ENGINEER_PASSWORD_SHA256 = "965dea16e1258d066988aa6306715b3c370a3dfb7f1e172c7741c65c779629e6"
+    private const val HQ_MODULE_ACCESS_KEY = "hq_module_access"
   }
   private val weekKeys = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
   private val prefs = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
@@ -1253,9 +1254,24 @@ internal class LocalStore(private val context: Context) {
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
     val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword", "hqBackupEmail")
     secretFields.forEach { name -> if (encrypted.has(name)) config.put(name, runCatching { SecretVault.decrypt(encrypted.optString(name)) }.getOrDefault("")) else if (!config.has(name)) config.put(name, "") }
-    for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "ecpaySellerTaxId", "amegoSellerTaxId", "invoiceSellerAddress", "invoicePrefix", "invoiceNextNumber", "invoiceRemaining", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
-      if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpHost" -> "smtp.gmail.com"; "smtpPort" -> 465; "smtpUseTls" -> true; "invoiceRemaining" -> -1; else -> "" })
+    val legacyInvoicePrefix = config.optString("invoicePrefix", "")
+    val legacyInvoiceNextNumber = config.optString("invoiceNextNumber", "")
+    val legacyInvoiceRemaining = config.optInt("invoiceRemaining", -1)
+    val legacyInvoiceSuffix = if (config.optString("invoiceEnvironment") == "production") "Production" else "Test"
+    if (!config.has("invoiceProductionPrefix")) config.put("invoiceProductionPrefix", if (legacyInvoiceSuffix == "Production") legacyInvoicePrefix else "")
+    if (!config.has("invoiceProductionNextNumber")) config.put("invoiceProductionNextNumber", if (legacyInvoiceSuffix == "Production") legacyInvoiceNextNumber else "")
+    if (!config.has("invoiceProductionRemaining")) config.put("invoiceProductionRemaining", if (legacyInvoiceSuffix == "Production") legacyInvoiceRemaining else -1)
+    if (!config.has("invoiceTestPrefix")) config.put("invoiceTestPrefix", if (legacyInvoiceSuffix == "Test") legacyInvoicePrefix else "")
+    if (!config.has("invoiceTestNextNumber")) config.put("invoiceTestNextNumber", if (legacyInvoiceSuffix == "Test") legacyInvoiceNextNumber else "")
+    if (!config.has("invoiceTestRemaining")) config.put("invoiceTestRemaining", if (legacyInvoiceSuffix == "Test") legacyInvoiceRemaining else -1)
+    for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "ecpaySellerTaxId", "amegoSellerTaxId", "invoiceSellerAddress", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
+      if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpHost" -> "smtp.gmail.com"; "smtpPort" -> 465; "smtpUseTls" -> true; else -> "" })
     }
+    val invoiceSuffix = if (config.optString("invoiceEnvironment") == "production") "Production" else "Test"
+    config.put("invoicePrefix", config.optString("invoice${invoiceSuffix}Prefix", ""))
+      .put("invoiceNextNumber", config.optString("invoice${invoiceSuffix}NextNumber", ""))
+      .put("invoiceRemaining", config.optInt("invoice${invoiceSuffix}Remaining", -1))
+    if (!config.has("deliveryVoiceEnabled")) config.put("deliveryVoiceEnabled", true)
     config.put("smtpHost", normalizeSmtpHost(config.optString("smtpHost", "smtp.gmail.com")))
     val invoicePrinter = config.optJSONObject("invoicePrinter") ?: JSONObject()
     if (!invoicePrinter.has("enabled")) invoicePrinter.put("enabled", false)
@@ -1288,10 +1304,10 @@ internal class LocalStore(private val context: Context) {
   fun modes(): JSONObject = JSONObject(engineerConfig().optJSONObject("modes")?.toString() ?: "{}")
   fun shouldRunNetworkServer(): Boolean = modes().optBoolean("single", false) || modes().optBoolean("dual", false)
   fun shouldRunBackgroundService(): Boolean = shouldRunNetworkServer() || modes().optBoolean("uber", false) || modes().optBoolean("foodpanda", false)
-  fun dualModeEnabled(): Boolean = modes().optBoolean("dual", false)
+  fun dualModeEnabled(): Boolean = modes().optBoolean("dual", false) && hqModuleAccess().optBoolean("dual", false)
   fun deliveryPlatformEnabled(platform: String): Boolean = when (platform) {
-    "uber" -> modes().optBoolean("uber", false)
-    "foodpanda" -> modes().optBoolean("foodpanda", false)
+    "uber" -> modes().optBoolean("uber", false) && hqModuleAccess().optBoolean("delivery", false)
+    "foodpanda" -> modes().optBoolean("foodpanda", false) && hqModuleAccess().optBoolean("delivery", false)
     else -> false
   }
   fun operationMode(): String = synchronized(lock) {
@@ -1304,6 +1320,9 @@ internal class LocalStore(private val context: Context) {
   fun saveEngineerConfig(config: JSONObject) = synchronized(lock) {
     val saved = JSONObject(config.toString())
     val currentConfig = engineerConfig()
+    for (key in listOf("invoiceProductionPrefix", "invoiceProductionNextNumber", "invoiceProductionRemaining", "invoiceTestPrefix", "invoiceTestNextNumber", "invoiceTestRemaining")) {
+      if (!saved.has(key)) saved.put(key, currentConfig.opt(key))
+    }
     for ((key, defaultValue) in listOf("printerModuleEnabled" to true, "invoiceModuleEnabled" to true, "reconciliationModuleEnabled" to true, "stealthModeEnabled" to false)) {
       if (!saved.has(key)) saved.put(key, currentConfig.optBoolean(key, defaultValue))
     }
@@ -1317,8 +1336,15 @@ internal class LocalStore(private val context: Context) {
     }
     if (saved.optString("invoiceProvider") !in setOf("amego", "ecpay")) throw IllegalArgumentException("invoiceProvider must be amego or ecpay")
     if (saved.optString("invoiceEnvironment") !in setOf("test", "production")) throw IllegalArgumentException("invoiceEnvironment must be test or production")
-    val remaining = saved.optInt("invoiceRemaining", -1)
+    val invoiceSuffix = if (saved.optString("invoiceEnvironment") == "production") "Production" else "Test"
+    if (saved.has("invoicePrefix")) saved.put("invoice${invoiceSuffix}Prefix", saved.optString("invoicePrefix"))
+    if (saved.has("invoiceNextNumber")) saved.put("invoice${invoiceSuffix}NextNumber", saved.optString("invoiceNextNumber"))
+    if (saved.has("invoiceRemaining")) saved.put("invoice${invoiceSuffix}Remaining", saved.optInt("invoiceRemaining", -1))
+    val remaining = saved.optInt("invoice${invoiceSuffix}Remaining", -1)
     if (remaining < -1) throw IllegalArgumentException("invoiceRemaining must be -1 or greater")
+    saved.remove("invoicePrefix")
+    saved.remove("invoiceNextNumber")
+    saved.remove("invoiceRemaining")
     if (saved.optString("redirectServerUrl").isBlank() || saved.optString("redirectServerUrl") == LEGACY_DEFAULT_REDIRECT_SERVER_URL) saved.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
     saved.put("smtpHost", normalizeSmtpHost(saved.optString("smtpHost", "smtp.gmail.com")))
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
@@ -1624,6 +1650,20 @@ internal class LocalStore(private val context: Context) {
     return CreateResult(400, response)
   }
   fun hqStatus(): JSONObject { val s = settings(); return JSONObject().put("acceptingOrders", s.optBoolean("acceptingOrders", true)) }
+  fun hqModuleAccess(): JSONObject = synchronized(lock) {
+    val access = try { JSONObject(prefs.getString(HQ_MODULE_ACCESS_KEY, "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+    for (module in listOf("dual", "invoice", "delivery")) if (!access.has(module)) access.put(module, false)
+    access
+  }
+  fun isHqModuleAllowed(module: String): Boolean = hqModuleAccess().optBoolean(module, false)
+  fun setHqModuleAccess(module: String, enabled: Boolean): JSONObject = synchronized(lock) {
+    if (module !in setOf("dual", "invoice", "delivery")) return@synchronized JSONObject().put("ok", false).put("error", "unknown_module")
+    val access = hqModuleAccess().put(module, enabled)
+    if (!prefs.edit().putString(HQ_MODULE_ACCESS_KEY, access.toString()).commit()) {
+      return@synchronized JSONObject().put("ok", false).put("error", "module_access_save_failed")
+    }
+    JSONObject().put("ok", true).put("module", module).put("enabled", enabled).put("modules", access)
+  }
 
   private fun jsonObjectRows(value: Any?): List<JSONObject> = when (value) {
     is JSONArray -> (0 until value.length()).mapNotNull { value.optJSONObject(it) }

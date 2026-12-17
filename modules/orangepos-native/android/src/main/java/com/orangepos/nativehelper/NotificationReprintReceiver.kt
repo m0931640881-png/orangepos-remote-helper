@@ -53,6 +53,17 @@ class NotificationReprintReceiver : BroadcastReceiver() {
         HeadlessJsTaskService.acquireWakeLockNow(appContext)
         appContext.startService(Intent(appContext, NotificationReprintTaskService::class.java)
           .setAction(ACTION_PRINT_CAPTURE).putExtra(EXTRA_TASK_ACTION, ACTION_PRINT_CAPTURE).putExtra(EXTRA_ORDER_JSON, encoded))
+        val items = claimed.optJSONArray("items")
+        val itemCount = if (items == null) 0 else (0 until items.length()).sumOf { index ->
+          items.optJSONObject(index)?.optInt("quantity", 0)?.coerceAtLeast(0) ?: 0
+        }
+        OrangePOSServerService.announceCapturedDeliveryOrder(
+          appContext,
+          id,
+          claimed.optString("platform"),
+          claimed.optString("platformOrderId", id.takeLast(6)),
+          itemCount,
+        )
         true
       } catch (error: Exception) {
         activeCaptureIds.remove(id)
