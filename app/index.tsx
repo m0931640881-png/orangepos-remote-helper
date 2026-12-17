@@ -1618,7 +1618,7 @@ export default function HomeScreen() {
   const StatusMessage = () => (
     <View style={[styles.startupBanner, startupError && styles.startupBannerError]}>
       <Text style={[styles.startupBannerText, startupError && styles.startupBannerErrorText]}>{startupError ? "系統需要檢查，請確認一般設定與服務權限。" : configured ? "系統已就緒，可正常接單。" : "正在準備接單服務…"}</Text>
-      {licenseStatus.valid ? <Text style={[styles.startupBannerText, { fontSize: 12, marginTop: 3 }]}>{licenseStatus.permanent ? "授權狀態：永久正式版" : `授權保護期：剩餘 ${licenseStatus.trialDaysRemaining} 天`}</Text> : null}
+      {licenseStatus.valid && !licenseStatus.permanent ? <Text style={[styles.startupBannerText, { fontSize: 12, marginTop: 3 }]}>授權保護期：剩餘 {licenseStatus.trialDaysRemaining} 天</Text> : null}
     </View>
   );
   const QRCodeView = qrCodeComponent;
@@ -2073,8 +2073,15 @@ function EngineerModal(props: {
           {([
             { n: "①", title: "電池省電無限制", ready: props.batteryReady, action: props.onOpenBatterySettings, info: props.batteryReady ? "已設為無限制" : "點此檢查電池設定" },
             { n: "②", title: "出單機／標籤機已啟用", ready: props.printerReady, action: props.onOpenPrinterSettings, info: props.printerReady ? "至少一台已啟用" : "點此設定印表機" },
-            { n: "③", title: "授權狀態", ready: props.licenseStatus.valid, action: () => panelScroll.current?.scrollToEnd({ animated: true }), info: props.licenseStatus.licensed ? "永久開通" : props.licenseStatus.valid ? `試用中・剩 ${props.licenseStatus.trialDaysRemaining} 天` : "未授權・點此前往授權設定" },
+            { n: "③", title: "授權狀態", ready: props.licenseStatus.valid, action: () => panelScroll.current?.scrollTo({ y: 0, animated: true }), info: props.licenseStatus.permanent ? "永久正式版（已永久開通）" : props.licenseStatus.valid ? `7 天保護期（剩餘 ${props.licenseStatus.trialDaysRemaining} 天）` : "未授權・請在下方工程師授權卡處理" },
           ]).map((step) => <Pressable key={step.n} accessibilityRole="button" onPress={step.action} style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 9 }}><Text style={{ color: step.ready ? "#16804A" : "#B42318", fontSize: 18, fontWeight: "900" }}>{step.ready ? "🟢" : "🔴"}</Text><View style={{ flex: 1 }}><Text style={styles.operationLabel}>{step.n} {step.title}</Text><Text style={styles.helpText}>{step.info}</Text></View><Text style={styles.outlineButtonText}>{step.ready ? "就緒" : "設定"}</Text></Pressable>)}
+        </View>
+        <View style={{ backgroundColor: "#FFF4E8", borderColor: "#F29A42", borderWidth: 1.5, borderRadius: 14, padding: 14, marginBottom: 12 }}>
+          <Text style={{ color: "#8A4300", fontSize: 17, fontWeight: "900" }}>商業授權開通（工程師專用）</Text>
+          <Text selectable style={[styles.testResult, { marginTop: 8, fontWeight: "800" }]}>本機 4 碼機器碼：{props.licenseStatus.machineCode || "載入中"}</Text>
+          <Text style={[styles.helpText, { marginTop: 5, fontWeight: "700" }]}>目前授權狀態：{props.licenseStatus.permanent ? "永久正式版（已永久開通）" : props.licenseStatus.valid ? `7 天保護期（剩餘 ${props.licenseStatus.trialDaysRemaining} 天）` : props.licenseStatus.state === "expired" ? "7 天保護期已到期，待工程師開通" : "尚未開通"}</Text>
+          {props.licenseStatus.permanent ? <Text style={{ color: "#16804A", fontSize: 15, fontWeight: "900", marginTop: 10 }}>永久授權已保存於本機安全儲存區。</Text> : <Pressable accessibilityRole="button" accessibilityLabel="開通永久正式版" disabled={props.licenseBusy} onPress={() => void props.onActivatePermanentLicense()} style={{ backgroundColor: props.licenseBusy ? "#B8B8B8" : "#E87817", borderRadius: 12, paddingVertical: 13, paddingHorizontal: 14, alignItems: "center", marginTop: 12 }}><Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "900" }}>{props.licenseBusy ? "正在安全保存…" : "開通永久正式版"}</Text></Pressable>}
+          {props.licenseFeedback ? <Text style={[styles.testResult, { marginTop: 8 }]}>{props.licenseFeedback}</Text> : null}
         </View>
         <View style={{ backgroundColor: "#F2F6F3", borderRadius: 14, padding: 12, marginBottom: 12 }}>
           <Text style={styles.operationTitle}>虛擬印表機接收（工程師專用）</Text>
@@ -2161,11 +2168,6 @@ function EngineerModal(props: {
         <Text style={styles.helpText}>排程於設定時間附近每分鐘檢查；寄送成功後當日不重寄。需網路及有效 SMTP 帳密，尚未用店家郵件伺服器驗證。</Text>
         <Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("reconciliation")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable>
         </> : null}
-        <Text style={styles.label}>離線授權管理</Text>
-        <Text selectable style={styles.testResult}>本機機器碼：{props.licenseStatus.machineCode || "載入中"}</Text>
-        <Text style={styles.helpText}>{props.licenseStatus.permanent ? "永久正式版已開通並保存在本機。" : props.licenseStatus.valid ? `授權保護期：剩餘 ${props.licenseStatus.trialDaysRemaining} 天。` : "目前未授權或保護期已到期。"}僅可透過工程師密碼從此後台開通永久版。</Text>
-        <Pressable style={[styles.secondaryWide, (props.licenseBusy || props.licenseStatus.permanent) && styles.disabledButton]} disabled={props.licenseBusy || props.licenseStatus.permanent} onPress={() => void props.onActivatePermanentLicense()}><Text style={styles.secondaryText}>{props.licenseStatus.permanent ? "永久正式版已開通" : props.licenseBusy ? "正在安全保存…" : "開通永久正式版"}</Text></Pressable>
-        {props.licenseFeedback ? <Text style={styles.testResult}>{props.licenseFeedback}</Text> : null}
         {props.panelModules.single ? <>
           <Text style={styles.label}>每日流水牌號起始值（僅單機模式）</Text>
           <TextInput style={styles.input} value={props.ticketStartNumber} onChangeText={(value) => props.setTicketStartNumber(value.replace(/\D/g, "").slice(0, 6))} keyboardType="number-pad" maxLength={6} placeholder="1" />
