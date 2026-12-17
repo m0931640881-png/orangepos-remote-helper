@@ -4,6 +4,7 @@ import {
   AppState,
   Alert,
   BackHandler,
+  Image,
   Linking,
   Modal,
   Platform,
@@ -17,6 +18,7 @@ import {
   View,
   type ScrollViewInstance,
 } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { BluetoothPrinterBridgeStatus, DeliveryPrinterSettings, DeliveryReport, EngineerConfig, InvoicePrinterSettings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
@@ -32,6 +34,11 @@ import { base64ToBytes, menuFromCsv, menuFromXlsx } from "@/lib/orangepos/menu-i
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
 const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
+const ENGINEER_DIAGNOSTICS_VISIBLE_KEY = "orange-pos-engineer-diagnostics-visible-v1";
+const ENGINEER_DIAGNOSTICS_CLEAR_AT_KEY = "orange-pos-engineer-diagnostics-clear-at-v1";
+const ENGINEER_DIAGNOSTICS_BASELINE_KEY = "orange-pos-engineer-diagnostics-baseline-v1";
+const VIRTUAL_PRINT_EVENTS_KEY = "orange-pos-virtual-print-events-v1";
+const VIRTUAL_PRINT_OUTCOMES_KEY = "orange-pos-virtual-print-outcomes-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_STORE_ID = "store01";
 const NativeWebView = WebView as unknown as ComponentType<any>;
@@ -74,6 +81,29 @@ async function loadNativeBridge() {
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error ?? "未知錯誤");
+}
+
+type VirtualPrintEvent = { id: string; orderId: string; kind: "auto" | "reprint"; at: number };
+type VirtualPrintOutcome = { success: boolean; reason?: string; at: number; reprinted?: boolean };
+
+async function persistVirtualPrintOutcome(orderId: string, success: boolean, reason = "", kind: "auto" | "reprint" = "auto") {
+  try {
+    const now = Date.now();
+    const [rawEvents, rawOutcomes] = await Promise.all([
+      AsyncStorage.getItem(VIRTUAL_PRINT_EVENTS_KEY), AsyncStorage.getItem(VIRTUAL_PRINT_OUTCOMES_KEY),
+    ]);
+    const events = rawEvents ? JSON.parse(rawEvents) as VirtualPrintEvent[] : [];
+    const outcomes = rawOutcomes ? JSON.parse(rawOutcomes) as Record<string, VirtualPrintOutcome> : {};
+    outcomes[orderId] = { success, reason, at: now, reprinted: (kind === "reprint" && success) || outcomes[orderId]?.reprinted };
+    if (success) {
+      const id = kind === "auto" ? `auto:${orderId}` : `reprint:${orderId}:${now}`;
+      if (!events.some((event) => event.id === id)) events.push({ id, orderId, kind, at: now });
+    }
+    await Promise.all([
+      AsyncStorage.setItem(VIRTUAL_PRINT_EVENTS_KEY, JSON.stringify(events.slice(-5000))),
+      AsyncStorage.setItem(VIRTUAL_PRINT_OUTCOMES_KEY, JSON.stringify(outcomes)),
+    ]);
+  } catch (error) { console.warn("Could not persist virtual-printer diagnostics", error); }
 }
 
 export function ErrorBoundary(props: ErrorBoundaryProps) {
@@ -256,6 +286,11 @@ export default function HomeScreen() {
     try {
       const native = await loadNativeBridge();
       const [nextOrders, online, operations, tunnelConfig] = await Promise.all([native.getOrders(), native.getServerStatus(), native.getLocalOperations(), native.getEngineerConfig()]);
+      for (const order of nextOrders) {
+        if (order.source === "uber" && order.printSubmitted === true) {
+          void persistVirtualPrintOutcome(order.id, true, "", "auto").catch(() => undefined);
+        }
+      }
       const dualMode = tunnelConfig.modes?.dual ?? tunnelConfig.operationMode === "dual";
       const shouldPrintLocally = (order: RemoteOrder) => !dualMode || order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda";
       const failedDeliveryPrint = (order: RemoteOrder) => order.serviceMode === "delivery" && order.status === "preparing" &&
@@ -275,10 +310,11 @@ export default function HomeScreen() {
               const outputPrinter = persistedConfig ? deliveryOutputSettings(activePrinter, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter) : activePrinter;
               const results = await printConfiguredOrder(order, outputPrinter, storeNameRef.current || "橘點門市", Math.max(1, outputPrinter.copies));
               const failed = results.allResults.find((item) => !item.success);
+              if (order.source === "uber") await persistVirtualPrintOutcome(order.id, !failed, failed?.error || "", order.reprintFlag ? "reprint" : "auto");
               if (!failed) await nativeBridge.markReprintPrintSubmitted(order.id);
               else await keepForReprint(order, outputPrinter, storeNameRef.current || "橘點門市", failed.error || "啟動後補印傳輸失敗");
               setPrinterStatus(failed ? `訂單 #${visibleOrderNumber(order)} 補印失敗：${failed.error || "出單機未完成傳輸"}` : `✅ 已送出補印：單號 #${visibleOrderNumber(order)}；實際出紙仍需確認。`);
-            } catch (error) { await keepForReprint(order, activePrinter, storeNameRef.current || "橘點門市", errorText(error)); setPrinterStatus(`訂單 #${visibleOrderNumber(order)} 補印失敗：${errorText(error)}`); }
+            } catch (error) { if (order.source === "uber") await persistVirtualPrintOutcome(order.id, false, errorText(error), "auto").catch(() => undefined); await keepForReprint(order, activePrinter, storeNameRef.current || "橘點門市", errorText(error)); setPrinterStatus(`訂單 #${visibleOrderNumber(order)} 補印失敗：${errorText(error)}`); }
           })();
         });
         orderBaselineReady.current = true;
@@ -315,6 +351,7 @@ export default function HomeScreen() {
                 const receiptResult = results.receiptResults;
                 const labelResult = results.labelResults;
                 const failed = results.allResults.find((item) => !item.success);
+                if (order.source === "uber") await persistVirtualPrintOutcome(order.id, !failed, failed?.error || "", order.reprintFlag ? "reprint" : "auto");
                 if (failed) await keepForReprint(order, outputPrinter, storeNameRef.current || "橘點門市", failed.error || "自動列印傳輸失敗");
                 if (order.reprintFlag && !failed) await nativeBridge.markReprintPrintSubmitted(order.id);
                 if (!order.reprintFlag && order.serviceMode === "delivery" && !failed && receiptResult.length > 0) {
@@ -327,6 +364,7 @@ export default function HomeScreen() {
                 }
                 setPrinterStatus(failed ? `訂單 #${orderNumber(order.id)} ${order.reprintFlag ? "補印" : "自動列印"}失敗：${failed.error || "出單機未完成傳輸"}` : order.reprintFlag ? `✅ 已送出補印：單號 #${visibleOrderNumber(order)}；實際出紙仍需確認。` : `新單 #${orderNumber(order.id)} 已自動送出收據${labelResult.length ? "及標籤" : ""}；實際出紙仍需以紙張確認。`);
               } catch (error) {
+                if (order.source === "uber") await persistVirtualPrintOutcome(order.id, false, errorText(error), order.reprintFlag ? "reprint" : "auto").catch(() => undefined);
                 await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", errorText(error));
                 setPrinterStatus(`訂單 #${orderNumber(order.id)} ${order.reprintFlag ? "補印" : "自動列印／提示音"}失敗：${errorText(error)}`);
               }
@@ -1234,7 +1272,7 @@ export default function HomeScreen() {
     } finally { setLicenseBusy(false); }
   };
 
-  const performReprint = async (order: RemoteOrder, kind: "receipt" | "label") => {
+  const performReprint = async (order: RemoteOrder, kind: "receipt" | "label"): Promise<boolean> => {
     try {
       let sourceOrder = order;
       if (order.serviceMode === "delivery") {
@@ -1251,7 +1289,8 @@ export default function HomeScreen() {
       if (failed) await keepForReprint(sourceOrder, printerSettings, storeName || "橘點門市", failed.error || "歷史補印傳輸失敗");
       setPrinterStatus(failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${kind === "receipt" ? "收據" : "商品標籤"}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : "此單沒有啟用標籤的商品，沒有可列印的標籤。 ");
       if (failed) Alert.alert("補印失敗", failed.error || "印表機傳輸失敗");
-    } catch (error) { Alert.alert("補印失敗", errorText(error)); }
+      return !failed && result.allResults.length > 0;
+    } catch (error) { Alert.alert("補印失敗", errorText(error)); return false; }
   };
 
   const reprintOrder = (order: RemoteOrder) => {
@@ -1599,6 +1638,14 @@ export default function HomeScreen() {
     uberCommissionRate, setUberCommissionRate, foodpandaCommissionRate, setFoodpandaCommissionRate,
     onShowDeliveryReport: () => { setDeliveryReportReturnToEngineer(true); setShowEngineerPanel(false); setShowDeliveryReport(true); }, onSaveDeliveryRates: () => void saveDeliveryRates(),
     onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void saveEngineerModuleSettings(key),
+    orders,
+    onReprintUberCapture: async (orderId: string) => {
+      const order = orders.find((candidate) => candidate.id === orderId) || await (await loadNativeBridge()).getOrderById(orderId);
+      if (!order) { Alert.alert("無法補印", "本機訂單記錄已不存在，請至今日訂單明細確認。 "); return false; }
+      const success = await performReprint(order, "receipt");
+      await persistVirtualPrintOutcome(order.id, success, success ? "" : "補印未成功或未取得傳輸成功回報", "reprint").catch(() => undefined);
+      return success;
+    },
     onSaveDualSettings: () => void saveDualSettings(), onToggleDeliveryVoice: (enabled: boolean) => void saveDeliveryVoiceEnabled(enabled),
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
     ticketStartNumber, setTicketStartNumber, orderSoundEnabled, setOrderSoundEnabled, orderSound, setOrderSound,
@@ -2048,6 +2095,7 @@ function EngineerModal(props: {
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
   onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void;
   onSaveDualSettings: () => void; onToggleDeliveryVoice: (enabled: boolean) => void;
+  orders: RemoteOrder[]; onReprintUberCapture: (orderId: string) => Promise<boolean>;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   printerDevices: PrinterDevice[]; printerStatus: string; printerBusy: boolean;
   ticketStartNumber: string; setTicketStartNumber: (value: string) => void; orderSoundEnabled: boolean; setOrderSoundEnabled: (value: boolean) => void;
@@ -2064,6 +2112,12 @@ function EngineerModal(props: {
   const [lanStatus, setLanStatus] = useState<{ enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean }>({ status: "not_configured" });
   const [lanScanBusy, setLanScanBusy] = useState(false);
   const panelScroll = useRef<any>(null);
+  const [showCaptureDiagnostics, setShowCaptureDiagnostics] = useState(false);
+  const [captureLogsClearedAt, setCaptureLogsClearedAt] = useState(0);
+  const [diagnosticBaseline, setDiagnosticBaseline] = useState({ sent: 0, success: 0 });
+  const [virtualPrintEvents, setVirtualPrintEvents] = useState<VirtualPrintEvent[]>([]);
+  const [virtualPrintOutcomes, setVirtualPrintOutcomes] = useState<Record<string, VirtualPrintOutcome>>({});
+  const [reprintingCaptureId, setReprintingCaptureId] = useState("");
   useEffect(() => {
     if (!props.visible) return;
     let active = true;
@@ -2081,6 +2135,21 @@ function EngineerModal(props: {
           if (status.deviceName) props.setBluetoothIdentity(supportedBluetoothIdentity(status.deviceName));
         }
       } catch { /* Native status remains the last confirmed state. */ }
+      try {
+        const [visible, clearedAt, baseline, events, outcomes] = await Promise.all([
+          AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_VISIBLE_KEY),
+          AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_CLEAR_AT_KEY),
+          AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_BASELINE_KEY),
+          AsyncStorage.getItem(VIRTUAL_PRINT_EVENTS_KEY),
+          AsyncStorage.getItem(VIRTUAL_PRINT_OUTCOMES_KEY),
+        ]);
+        if (!active) return;
+        if (visible !== null) setShowCaptureDiagnostics(visible === "true");
+        if (clearedAt) setCaptureLogsClearedAt(Number(clearedAt) || 0);
+        if (baseline) setDiagnosticBaseline(JSON.parse(baseline) as { sent: number; success: number });
+        if (events) setVirtualPrintEvents(JSON.parse(events) as VirtualPrintEvent[]);
+        if (outcomes) setVirtualPrintOutcomes(JSON.parse(outcomes) as Record<string, VirtualPrintOutcome>);
+      } catch { /* Keep the most recent in-memory engineer diagnostics. */ }
     };
     void refreshBridge();
     const timer = setInterval(() => void refreshBridge(), 1500);
@@ -2130,16 +2199,54 @@ function EngineerModal(props: {
   const sppChannelStatusText = props.settings.virtualPrinterBluetoothEnabled === false
     ? "Secure 與 Insecure SPP：藍牙接收已關閉"
     : `Secure（加密）SPP：${bluetoothDiagnostics.secureSppListenerReady === true ? "已監聽" : "尚未監聽"}；Insecure（免加密）SPP：${bluetoothDiagnostics.insecureSppListenerReady === true ? "已監聽" : "尚未監聽"}`;
+  const diagnosticStatus = props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
+    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; truncated?: boolean; receivedAt?: number; isPrintContent?: boolean; previewByteCount?: number; time?: string }>;
+    virtualPrinterDiagnostics?: Array<Record<string, unknown>>; uberSentCount?: number;
+  };
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
-  const recentRawHexPackets = (props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
-    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; truncated?: boolean; receivedAt?: number; isPrintContent?: boolean; previewByteCount?: number }>;
-  }).recentRawHexPackets || [];
-  const sortedRawHexPackets = [...recentRawHexPackets].sort((left, right) => {
-    const leftLarge = left.isPrintContent ?? (left.byteCount ?? 0) > 20;
-    const rightLarge = right.isPrintContent ?? (right.byteCount ?? 0) > 20;
-    if (leftLarge !== rightLarge) return leftLarge ? -1 : 1;
-    return (right.receivedAt ?? 0) - (left.receivedAt ?? 0);
-  });
+  const recentRawHexPackets = diagnosticStatus.recentRawHexPackets || [];
+  const sortedRawHexPackets = recentRawHexPackets
+    .filter((packet) => (packet.receivedAt || 0) > captureLogsClearedAt)
+    .sort((left, right) => (right.receivedAt ?? 0) - (left.receivedAt ?? 0));
+  const virtualReceiptHistory = diagnosticStatus.virtualPrinterDiagnostics || [];
+  const latestReceiptImage = virtualReceiptHistory.find((entry) => typeof entry.imagePreviewUri === "string" && entry.imagePreviewUri.length > 0);
+  const currentUberSent = Math.max(0, Number(diagnosticStatus.uberSentCount || 0) - diagnosticBaseline.sent);
+  const currentPrintSuccess = Math.max(0, virtualPrintEvents.length - diagnosticBaseline.success);
+  const unprintedCount = Math.max(0, currentUberSent - currentPrintSuccess);
+  const latestRecord = virtualReceiptHistory[0];
+  const latestOrderId = String(latestRecord?.orderId || "");
+  const latestOrder = latestOrderId ? props.orders.find((candidate) => candidate.id === latestOrderId) : undefined;
+  const latestOutcome = latestOrderId ? virtualPrintOutcomes[latestOrderId] : undefined;
+  const latestStage4 = latestOutcome?.success === false
+    ? `單機列印錯誤：${latestOutcome.reason || "失敗原因未提供"}`
+    : latestOrder?.printSubmitted || latestOutcome?.success === true
+      ? "單機列印流程回報成功傳輸（紙張仍須目視確認）"
+      : String(latestRecord?.stage4 || "尚無列印結果");
+  const toggleCaptureDiagnostics = async () => {
+    const next = !showCaptureDiagnostics;
+    setShowCaptureDiagnostics(next);
+    await AsyncStorage.setItem(ENGINEER_DIAGNOSTICS_VISIBLE_KEY, String(next)).catch(() => undefined);
+  };
+  const clearVisibleCaptureLogs = async () => {
+    const at = Date.now();
+    setCaptureLogsClearedAt(at);
+    await AsyncStorage.setItem(ENGINEER_DIAGNOSTICS_CLEAR_AT_KEY, String(at)).catch(() => undefined);
+  };
+  const resetReconciliationCounters = async () => {
+    const next = { sent: Number(diagnosticStatus.uberSentCount || 0), success: virtualPrintEvents.length };
+    setDiagnosticBaseline(next);
+    await AsyncStorage.setItem(ENGINEER_DIAGNOSTICS_BASELINE_KEY, JSON.stringify(next)).catch(() => undefined);
+  };
+  const reprintVirtualReceipt = async (orderId: string) => {
+    if (!orderId || reprintingCaptureId) return;
+    setReprintingCaptureId(orderId);
+    try {
+      await props.onReprintUberCapture(orderId);
+      const [events, outcomes] = await Promise.all([AsyncStorage.getItem(VIRTUAL_PRINT_EVENTS_KEY), AsyncStorage.getItem(VIRTUAL_PRINT_OUTCOMES_KEY)]);
+      if (events) setVirtualPrintEvents(JSON.parse(events) as VirtualPrintEvent[]);
+      if (outcomes) setVirtualPrintOutcomes(JSON.parse(outcomes) as Record<string, VirtualPrintOutcome>);
+    } finally { setReprintingCaptureId(""); }
+  };
   const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（Epson ENPC 與 mDNS 已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或探索服務尚未就緒";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
   const updateLabelSettings = (patch: Partial<LabelPrinterSettings>) => props.setPrinterSettings((current) => ({ ...current, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(current.labelPrinter || {}), ...patch } }));
@@ -2169,7 +2276,7 @@ function EngineerModal(props: {
           <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.virtualPrinterTcpEnabled !== false }} onPress={() => props.onSettingsChange({ virtualPrinterTcpEnabled: props.settings.virtualPrinterTcpEnabled === false })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用 Wi‑Fi 網口 TCP 9100</Text><Text style={styles.outlineButtonText}>{props.settings.virtualPrinterTcpEnabled === false ? "關閉" : "開啟"}</Text></Pressable>
           <Text style={styles.label}>藍牙名稱（白名單）</Text>
           <View style={extraStyles.modeChoiceRow}>{BLUETOOTH_BRIDGE_IDENTITIES.map((identity) => <Pressable key={identity} accessibilityRole="button" accessibilityState={{ selected: props.bluetoothIdentity === identity }} onPress={() => props.onSelectBluetoothIdentity(identity)} style={[extraStyles.modeChoice, props.bluetoothIdentity === identity && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.bluetoothIdentity === identity && extraStyles.modeChoiceTextActive]}>{identity}</Text></Pressable>)}</View>
-          <Text style={[styles.helpText, { marginTop: 8 }]}>服務狀態：{bluetoothStateText}　已接收工作：{props.bluetoothBridgeStatus.receivedCount}</Text>
+          <Text style={[styles.helpText, { marginTop: 8 }]}>服務狀態：{bluetoothStateText}</Text>
           <Text style={{ color: bluetoothDiagnostics.bluetoothClassSpoofed === true ? "#16804A" : bluetoothDiagnostics.bluetoothClassSpoofAttempted === true ? "#B42318" : "#6B7280", fontSize: 13, marginTop: 5 }}>{bluetoothClassStatusText}</Text>
           {bluetoothDiagnostics.bluetoothClassSpoofAttempted === true && bluetoothDiagnostics.bluetoothClassSpoofed !== true && bluetoothDiagnostics.bluetoothClassError ? <Text style={{ color: "#B42318", fontSize: 12, marginTop: 3 }}>CoD 設定／讀回失敗資訊：{bluetoothDiagnostics.bluetoothClassError}</Text> : null}
           <Text style={styles.helpText}>{sppChannelStatusText}</Text>
@@ -2185,13 +2292,57 @@ function EngineerModal(props: {
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onStartBluetoothBridge}><Text style={styles.outlineButtonText}>{props.bluetoothBridgeBusy ? "處理中…" : "啟動／套用名稱"}</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onRequestBluetoothDiscoverability}><Text style={styles.outlineButtonText}>請求可搜尋 300 秒</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy || props.bluetoothBridgeStatus.state === "stopped"} style={styles.outlineButton} onPress={props.onStopBluetoothBridge}><Text style={styles.outlineButtonText}>停止接收服務</Text></Pressable>
-          {bluetoothLatestText ? <><Text style={styles.label}>最近收到的收據文字（供檢查，不等同已列印）</Text><Text selectable style={styles.helpText}>{bluetoothLatestText}</Text></> : null}
-          <Text style={styles.label}>最近收到的原始 Hex 封包（工程師抓包除錯）</Text>
-          {sortedRawHexPackets.length > 0 ? sortedRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 8 }}>
-            <Text style={styles.helpText}>{packet.transport || "未知通道"}・總計 {packet.byteCount ?? 0} bytes{(packet.isPrintContent ?? (packet.byteCount ?? 0) > 20) ? "（大封包置頂；Hex 顯示前 32 bytes）" : packet.truncated ? `（Hex 顯示前 ${packet.previewByteCount ?? 80} bytes）` : ""}</Text>
-            <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
-            <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}</Text>
-          </View>) : <Text style={styles.helpText}>尚未收到 SPP 或 TCP 9100 封包。</Text>}
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: showCaptureDiagnostics }} onPress={() => void toggleCaptureDiagnostics()} style={[extraStyles.cutterToggle, { marginTop: 10, backgroundColor: showCaptureDiagnostics ? "#FFF1E5" : "#FFFFFF" }]}>
+            <View style={{ flex: 1 }}><Text style={styles.operationLabel}>工程師收單診斷與補印監控</Text><Text style={styles.helpText}>{showCaptureDiagnostics ? "顯示中：抓包、對帳與補印監控" : "隱藏中：診斷資料已收合"}</Text></View>
+            <Text style={styles.outlineButtonText}>{showCaptureDiagnostics ? "顯示" : "隱藏"}</Text>
+          </Pressable>
+          {showCaptureDiagnostics ? <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#D6D9DE" }}>
+            <View style={{ backgroundColor: unprintedCount > 0 ? "#FFF0F0" : "#EEF8F1", borderRadius: 12, padding: 12, borderWidth: 1, borderColor: unprintedCount > 0 ? "#E5A1A1" : "#B9DEC5" }}>
+              <Text style={{ color: "#17211D", fontSize: 15, fontWeight: "900" }}>Uber 送單：{currentUberSent} 張 ｜ 成功送印：{currentPrintSuccess} 張 ｜ 未印漏單：<Text style={{ color: unprintedCount > 0 ? "#B42318" : "#16804A" }}>{unprintedCount} 張</Text></Text>
+              <Text style={[styles.helpText, { marginTop: 5 }]}>成功數依單機列印流程的無錯誤回報／本機 printSubmitted 記錄；不等同紙張感測器確認實際出紙。</Text>
+              <Pressable accessibilityRole="button" onPress={() => void resetReconciliationCounters()} style={[styles.outlineButton, { marginTop: 8 }]}><Text style={styles.outlineButtonText}>歸零重置計數</Text></Pressable>
+            </View>
+
+            <Text style={styles.label}>最新收據 Bitmap 原圖預覽</Text>
+            {latestReceiptImage ? <Image source={{ uri: String(latestReceiptImage.imagePreviewUri) }} resizeMode="contain" style={{ width: "100%", height: 260, backgroundColor: "#FFFFFF", borderRadius: 8 }} /> : <Text style={styles.helpText}>最近工作尚未還原出 Bitmap；若收據以文字模式傳送，仍會進入既有 OCR／解析管線。</Text>}
+            {virtualReceiptHistory[0] ? <View style={{ marginTop: 8, backgroundColor: "#FFFFFF", borderRadius: 10, padding: 10 }}>
+              <Text style={styles.operationLabel}>最新一筆四階段處理進度</Text>
+              {(["stage1", "stage2", "stage3", "stage4"] as const).map((key, index) => <Text key={key} style={[styles.helpText, { marginTop: 4 }]}>{["①", "②", "③", "④"][index]} {key === "stage4" ? latestStage4 : String(virtualReceiptHistory[0][key] || "尚無狀態")}</Text>)}
+            </View> : null}
+
+            <Text style={styles.label}>近期收據追蹤／一鍵補印（最多 50 筆）</Text>
+            {virtualReceiptHistory.length ? virtualReceiptHistory.map((entry, index) => {
+              const orderId = String(entry.orderId || "");
+              const order = props.orders.find((candidate) => candidate.id === orderId);
+              const outcome = orderId ? virtualPrintOutcomes[orderId] : undefined;
+              const reprinted = outcome?.reprinted === true;
+              const submitted = order?.printSubmitted === true || outcome?.success === true;
+              const failed = outcome?.success === false || entry.status === "failed";
+              const label = reprinted ? "🟢 已補印（傳輸回報）" : submitted ? "🟢 已列印（傳輸回報）" : "🔴 未列印／待確認";
+              const reason = outcome?.success === false ? outcome.reason : String(entry.failureReason || (order?.nativePrintPending ? "列印工作等待處理" : submitted ? "" : "尚未取得成功列印回報"));
+              return <View key={String(entry.id || index)} style={{ marginTop: 8, backgroundColor: "#FFFFFF", borderRadius: 10, padding: 10, borderWidth: 1, borderColor: failed ? "#E5A1A1" : "#E2E5E8" }}>
+                <Text style={styles.operationLabel}>{String(entry.time || "時間未記錄")}・{String(entry.platform || "待辨識平台")}・{String(entry.orderNumber || "未辨識單號")}</Text>
+                <Text style={styles.helpText}>{String(entry.summary || "尚無商品摘要")}　{Number(entry.receivedBytes || 0)} bytes</Text>
+                <Text style={{ color: reprinted || submitted ? "#16804A" : "#B42318", fontSize: 13, fontWeight: "900", marginTop: 4 }}>{label}</Text>
+                {reason ? <Text style={{ color: "#B42318", fontSize: 12, marginTop: 3 }}>原因／狀態：{reason}</Text> : null}
+                {orderId ? <Pressable accessibilityRole="button" disabled={!!reprintingCaptureId} onPress={() => void reprintVirtualReceipt(orderId)} style={{ alignSelf: "flex-end", marginTop: 7, backgroundColor: reprintingCaptureId === orderId ? "#B8B8B8" : "#E87817", borderRadius: 8, paddingHorizontal: 16, paddingVertical: 8 }}><Text style={{ color: "#FFFFFF", fontWeight: "900" }}>{reprintingCaptureId === orderId ? "補印中…" : "補印收據"}</Text></Pressable> : <Text style={[styles.helpText, { marginTop: 6 }]}>尚未建立可用本機訂單，無法由此記錄補印。</Text>}
+              </View>;
+            }) : <Text style={styles.helpText}>尚無近期虛擬印表機工作。</Text>}
+
+            {bluetoothLatestText ? <><Text style={styles.label}>最近收到的收據文字（供檢查，不等同已列印）</Text><Text selectable style={styles.helpText}>{bluetoothLatestText}</Text></> : null}
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
+              <Text style={[styles.label, { flex: 1, marginBottom: 0 }]}>最近收到的原始 Hex 封包（最多 100 筆）</Text>
+              <Pressable accessibilityRole="button" onPress={() => void clearVisibleCaptureLogs()} style={{ backgroundColor: "#7F1D1D", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7 }}><Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "900" }}>清除抓包紀錄</Text></Pressable>
+            </View>
+            <Text style={[styles.helpText, { marginTop: 4 }]}>清除會將此面板的顯示游標移至現在；Android 原生端仍暫存最多 100 筆，舊項目會自然被新資料淘汰。</Text>
+            <ScrollView nestedScrollEnabled style={{ maxHeight: 260, marginTop: 8, backgroundColor: "#FFFFFF", borderRadius: 8, padding: 8 }}>
+              {sortedRawHexPackets.length > 0 ? sortedRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 10, paddingBottom: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#D6D9DE" }}>
+                <Text style={styles.helpText}>{packet.time || (packet.receivedAt ? new Date(packet.receivedAt).toISOString().slice(11, 23) : "時間未記錄")}・{packet.transport || "未知通道"}・總計 {packet.byteCount ?? 0} bytes{(packet.byteCount ?? 0) > 20 ? "（大封包：顯示前 32 bytes Hex）" : packet.truncated ? `（Hex 顯示前 ${packet.previewByteCount ?? 80} bytes）` : ""}</Text>
+                <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
+                <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}</Text>
+              </View>) : <Text style={styles.helpText}>清除時間之後尚無新抓包。</Text>}
+            </ScrollView>
+          </View> : null}
         </View>
         <View style={extraStyles.moduleConsole}>
           <Text style={styles.operationTitle}>功能模組控制台</Text>

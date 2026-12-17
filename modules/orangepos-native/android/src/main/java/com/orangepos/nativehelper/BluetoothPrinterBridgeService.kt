@@ -11,6 +11,9 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -24,6 +27,8 @@ import org.json.JSONObject
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -34,6 +39,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.util.Collections
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -293,6 +300,7 @@ class BluetoothPrinterBridgeService : Service() {
   private val activeTcpConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val sppReadinessLock = Any()
   private val packetCaptureLock = Any()
+  private val diagnosticLock = Any()
   @Volatile private var recoveryStarted = false
   private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
@@ -705,7 +713,7 @@ class BluetoothPrinterBridgeService : Service() {
     prefs(this).edit().putInt(KEY_ACTIVE_SPP_CLIENTS, sppCount).putInt(KEY_ACTIVE_TCP_CLIENTS, tcpCount).apply()
   }
 
-  private fun bufferPrintBytes(data: ByteArray, buffer: ByteArrayOutputStream, lock: Any, identity: String, allowIdleFlush: Boolean = true): ScheduledFuture<*>? {
+  private fun bufferPrintBytes(data: ByteArray, buffer: ByteArrayOutputStream, lock: Any, identity: String, transport: String, allowIdleFlush: Boolean = true): ScheduledFuture<*>? {
     if (data.isEmpty()) return null
     val completeJobs = mutableListOf<ByteArray>()
     var idleFlush: ScheduledFuture<*>? = null
@@ -723,10 +731,10 @@ class BluetoothPrinterBridgeService : Service() {
         buffer.write(incomplete)
       }
       if (allowIdleFlush && BluetoothReceiptDecoder.hasReceiptContent(buffer.toByteArray())) {
-        idleFlush = scheduler.schedule({ flushJob(buffer, lock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
+        idleFlush = scheduler.schedule({ flushJob(buffer, lock, identity, transport) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
       }
     }
-    completeJobs.forEach { raw -> scheduler.execute { processJob(raw, identity) } }
+    completeJobs.forEach { raw -> scheduler.execute { processJob(raw, identity, transport) } }
     return idleFlush
   }
 
@@ -751,6 +759,7 @@ class BluetoothPrinterBridgeService : Service() {
     if (data.isEmpty()) return
     val isPrintContent = data.size > LARGE_PACKET_THRESHOLD_BYTES
     val capturedBytes = minOf(data.size, if (isPrintContent) MAX_LARGE_PACKET_PREVIEW_BYTES else MAX_CAPTURED_HEX_BYTES)
+    val receivedAt = System.currentTimeMillis()
     val hex = formatHex(data, capturedBytes)
     val txReplyHex = repliesSent.joinToString(" | ") { reply -> formatHex(reply, reply.size) }
     val packet = JSONObject()
@@ -761,22 +770,20 @@ class BluetoothPrinterBridgeService : Service() {
       .put("previewByteCount", capturedBytes)
       .put("txReplyHex", txReplyHex)
       .put("truncated", data.size > capturedBytes)
-      .put("receivedAt", System.currentTimeMillis().toDouble())
+      .put("receivedAt", receivedAt.toDouble())
+      .put("time", SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date(receivedAt)))
     synchronized(packetCaptureLock) {
       val store = prefs(this)
       val previous = runCatching { JSONArray(store.getString(KEY_RECENT_RAW_HEX_PACKETS, "[]") ?: "[]") }
         .getOrDefault(JSONArray())
-      val pinned = mutableListOf<JSONObject>()
-      val ordinary = mutableListOf<JSONObject>()
+      val entries = mutableListOf<JSONObject>()
       for (index in 0 until previous.length()) {
         val entry = previous.optJSONObject(index) ?: continue
-        val isLarge = entry.optBoolean("isPrintContent", entry.optInt("byteCount", 0) > LARGE_PACKET_THRESHOLD_BYTES)
-        if (isLarge) pinned += JSONObject(entry.toString()) else ordinary += JSONObject(entry.toString())
+        entries += JSONObject(entry.toString())
       }
-      if (isPrintContent) pinned.add(0, packet) else ordinary.add(0, packet)
+      entries.add(0, packet)
       val recent = JSONArray()
-      pinned.take(MAX_RECENT_PINNED_HEX_PACKETS).forEach { recent.put(it) }
-      ordinary.take(MAX_RECENT_ORDINARY_HEX_PACKETS).forEach { recent.put(it) }
+      entries.sortedByDescending { it.optLong("receivedAt", 0L) }.take(MAX_RECENT_HEX_PACKETS).forEach { recent.put(it) }
       store.edit().putString(KEY_RECENT_RAW_HEX_PACKETS, recent.toString()).apply()
     }
   }
@@ -825,7 +832,7 @@ class BluetoothPrinterBridgeService : Service() {
           }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
-            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, allowIdleFlush = !filtered.awaitingRaster)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, "TCP 9100", allowIdleFlush = !filtered.awaitingRaster)
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -837,7 +844,7 @@ class BluetoothPrinterBridgeService : Service() {
       flushFuture?.cancel(false)
       val pending = streamScanner.drainPending()
       synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
-      flushJob(jobBuffer, bufferLock, identity)
+      flushJob(jobBuffer, bufferLock, identity, "TCP 9100")
     }
   }
 
@@ -900,7 +907,7 @@ class BluetoothPrinterBridgeService : Service() {
           }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
-            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, allowIdleFlush = !filtered.awaitingRaster)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, "Bluetooth SPP", allowIdleFlush = !filtered.awaitingRaster)
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -914,24 +921,75 @@ class BluetoothPrinterBridgeService : Service() {
       flushFuture?.cancel(false)
       val pending = streamScanner.drainPending()
       synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
-      flushJob(jobBuffer, bufferLock, identity)
+      flushJob(jobBuffer, bufferLock, identity, "Bluetooth SPP")
     }
   }
 
-  private fun flushJob(buffer: ByteArrayOutputStream, lock: Any, identity: String) {
+  private fun flushJob(buffer: ByteArrayOutputStream, lock: Any, identity: String, transport: String) {
     val raw = synchronized(lock) {
       if (buffer.size() == 0) return
       buffer.toByteArray().also { buffer.reset() }
     }
-    processJob(raw, identity)
+    processJob(raw, identity, transport)
   }
 
-  private fun processJob(raw: ByteArray, identity: String) {
+  private data class RasterPreviewStrip(val width: Int, val height: Int, val pixels: IntArray)
+
+  private fun processJob(raw: ByteArray, identity: String, transport: String) {
     if (!BluetoothReceiptDecoder.hasReceiptContent(raw)) return
+    val receivedAt = System.currentTimeMillis()
+    val diagnosticId = UUID.randomUUID().toString()
+    val bitmap = runCatching { createRasterPreviewBitmap(raw) }
+      .onFailure { Log.w(TAG, "Could not restore raster preview", it) }.getOrNull()
+    var bitmapPath = ""
+    var bitmapUri = ""
+    val bitmapWidth = bitmap?.width ?: 0
+    val bitmapHeight = bitmap?.height ?: 0
+    if (bitmap != null) {
+      runCatching {
+        val directory = File(cacheDir, "virtual_printer_diagnostics").apply { mkdirs() }
+        val image = File(directory, "$diagnosticId.png")
+        FileOutputStream(image).use { output ->
+          if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) throw IOException("bitmap_png_encode_failed")
+        }
+        bitmapPath = image.absolutePath
+        bitmapUri = "file://${image.absolutePath}"
+      }.onFailure { Log.w(TAG, "Could not persist receipt bitmap preview", it) }
+      bitmap.recycle()
+    }
+    val entry = JSONObject()
+      .put("id", diagnosticId)
+      .put("receivedAt", receivedAt.toDouble())
+      .put("time", SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date(receivedAt)))
+      .put("transport", transport)
+      .put("receivedBytes", raw.size)
+      .put("bitmapRestored", bitmapPath.isNotBlank())
+      .put("bitmapWidth", bitmapWidth)
+      .put("bitmapHeight", bitmapHeight)
+      .put("imagePreviewUri", bitmapUri)
+      .put("bitmapCachePath", bitmapPath)
+      .put("platform", "")
+      .put("orderNumber", "")
+      .put("orderId", "")
+      .put("summary", "")
+      .put("status", "processing")
+      .put("failureReason", "")
+      .put("stage1", "$transport 接收資料（${raw.size} bytes）")
+      .put("stage2", if (bitmapPath.isNotBlank()) "點陣圖還原成功（$bitmapWidth × $bitmapHeight）" else "未還原到收據 Bitmap（文字收據仍會交由 OCR 管線處理）")
+      .put("stage3", "即將呼叫現有 OCR 管線")
+      .put("stage4", "等待處理結果")
+    saveVirtualDiagnostic(entry)
+
     try {
       val decoded = BluetoothReceiptDecoder.decode(raw, recognizer)
+      entry.put("platform", decoded.platform ?: "")
+        .put("orderNumber", decoded.orderNumber ?: "")
+        .put("summary", decoded.items.joinToString("、") { item -> "${item.optString("name")} ×${item.optInt("quantity", 1)}" }.take(500))
+        .put("stage3", if (recognizer != null) "已呼叫現有中文 OCR／解析管線" else "已呼叫既有解析流程；ML Kit OCR 未初始化")
       val json = decoded.toJson(identity)
       json.put("rawText", sanitizeReceiptPreview(decoded.rawText))
+      json.put("diagnosticId", diagnosticId)
+      json.put("imagePreviewUri", bitmapUri)
       val store = prefs(this)
       store.edit()
         .putString(KEY_LATEST_JOB, json.toString())
@@ -939,10 +997,20 @@ class BluetoothPrinterBridgeService : Service() {
         .putLong(KEY_LAST_JOB_AT, System.currentTimeMillis())
         .putString(KEY_ERROR, "")
         .apply()
+      if (decoded.platform == "uber") {
+        synchronized(diagnosticLock) {
+          val current = prefs(this).getLong(KEY_UBER_SENT_COUNT, 0L)
+          prefs(this).edit().putLong(KEY_UBER_SENT_COUNT, current + 1L).apply()
+        }
+      }
       updateState(this, "listening", identity, "")
       if (decoded.items.isEmpty() && decoded.amount == null &&
         Regex("\\bTEST(?:\\s+PRINT)?\\b|測試", RegexOption.IGNORE_CASE).containsMatchIn(decoded.rawText)) {
         val dispatched = NotificationReprintReceiver.dispatchVirtualPrinterTest(this)
+        entry.put("status", "test_print")
+          .put("stage4", if (dispatched) "測試列印提示已交由單機列印流程（不計營業額）" else "測試列印提示派送失敗")
+          .put("failureReason", if (dispatched) "" else "測試列印派送未接受")
+        saveVirtualDiagnostic(entry)
         Log.i(TAG, "Virtual printer connection-test strip dispatch accepted=$dispatched; no order, sales, invoice, or labels created")
         return
       }
@@ -968,17 +1036,120 @@ class BluetoothPrinterBridgeService : Service() {
           decoded.platform, decoded.orderNumber ?: "", capture, JSONArray(), false, decoded.captureFingerprint
         )
         if (savedOrder != null) {
+          val orderId = savedOrder.optString("id")
+          entry.put("orderId", orderId)
           val dispatched = NotificationReprintReceiver.dispatchCapture(this, savedOrder)
-          Log.i(TAG, "Virtual receipt capture persisted as ${savedOrder.optString("id")}; print task dispatch accepted=$dispatched")
+          entry.put("status", if (dispatched) "printing" else "failed")
+            .put("stage4", if (dispatched) "已交由既有單機列印管線；等待列印結果回報" else "單機列印工作派送失敗")
+            .put("failureReason", if (dispatched) "" else "NotificationReprintReceiver 未接受列印工作")
+          Log.i(TAG, "Virtual receipt capture persisted as $orderId; print task dispatch accepted=$dispatched")
         } else {
+          val reason = decoded.captureEligibilityReason.ifBlank { "未建立新訂單（可能是重複單或本機防重規則拒絕）" }
+          entry.put("status", "failed").put("failureReason", reason)
+            .put("stage4", "未建立／派送本機訂單：$reason")
           Log.i(TAG, "Virtual receipt kept for review only or ignored as duplicate (platform=${decoded.platform}, reason=${decoded.captureEligibilityReason})")
         }
+      } else {
+        val reason = decoded.captureEligibilityReason.ifBlank { "OCR 未解析出符合既有建單條件的外送訂單" }
+        entry.put("status", "failed").put("failureReason", reason)
+          .put("stage4", "跳過單機列印：$reason")
       }
-      Log.i(TAG, "Received SPP print job (${raw.size} bytes, ${decoded.imageCount} raster images, order=${decoded.orderNumber ?: "unparsed"})")
+      saveVirtualDiagnostic(entry)
+      Log.i(TAG, "Received virtual print job (${raw.size} bytes, ${decoded.imageCount} raster images, order=${decoded.orderNumber ?: "unparsed"})")
     } catch (error: Exception) {
-      updateState(this, "error", identity, error.message ?: "receipt_parse_failed")
-      Log.e(TAG, "Could not decode SPP receipt", error)
+      val message = error.message ?: "receipt_parse_failed"
+      entry.put("status", "failed")
+        .put("stage3", "現有 OCR／解析管線錯誤：$message")
+        .put("stage4", "未觸發單機列印")
+        .put("failureReason", message)
+      saveVirtualDiagnostic(entry)
+      updateState(this, "error", identity, message)
+      Log.e(TAG, "Could not decode virtual printer receipt", error)
     }
+  }
+
+  private fun saveVirtualDiagnostic(entry: JSONObject) {
+    synchronized(diagnosticLock) {
+      val store = prefs(this)
+      val previous = runCatching { JSONArray(store.getString(KEY_VIRTUAL_DIAGNOSTICS, "[]") ?: "[]") }.getOrDefault(JSONArray())
+      val entries = mutableListOf<JSONObject>()
+      for (index in 0 until previous.length()) {
+        val old = previous.optJSONObject(index) ?: continue
+        if (old.optString("id") != entry.optString("id")) entries += JSONObject(old.toString())
+      }
+      entries.add(0, JSONObject(entry.toString()))
+      val retained = JSONArray()
+      entries.sortedByDescending { it.optLong("receivedAt", 0L) }.take(MAX_VIRTUAL_DIAGNOSTICS).forEach { retained.put(it) }
+      val retainedIds = (0 until retained.length()).mapNotNull { retained.optJSONObject(it)?.optString("id") }.toSet()
+      entries.filter { it.optString("id") !in retainedIds }.forEach { old ->
+        old.optString("bitmapCachePath").takeIf { it.isNotBlank() }?.let { runCatching { File(it).delete() } }
+      }
+      store.edit().putString(KEY_VIRTUAL_DIAGNOSTICS, retained.toString()).apply()
+    }
+  }
+
+  private fun createRasterPreviewBitmap(raw: ByteArray): Bitmap? {
+    val strips = mutableListOf<RasterPreviewStrip>()
+    fun u8(index: Int) = raw[index].toInt() and 0xff
+    var index = 0
+    var totalPixels = 0L
+    while (index < raw.size) {
+      val remain = raw.size - index
+      if (remain >= 8 && u8(index) == 0x1d && u8(index + 1) == 0x76 && u8(index + 2) == 0x30) {
+        val widthBytes = u8(index + 4) + (u8(index + 5) shl 8)
+        val height = u8(index + 6) + (u8(index + 7) shl 8)
+        val width = widthBytes * 8
+        val payloadBytes = widthBytes.toLong() * height
+        val payload = index + 8
+        if (widthBytes < 1 || height < 1 || width.toLong() * height > 8_000_000L || totalPixels + width.toLong() * height > 8_000_000L || payloadBytes > raw.size - payload) { index++; continue }
+        val pixels = IntArray(width * height) { Color.WHITE }
+        for (y in 0 until height) for (x in 0 until width) {
+          val value = u8(payload + y * widthBytes + x / 8)
+          if ((value and (0x80 ushr (x % 8))) != 0) pixels[y * width + x] = Color.BLACK
+        }
+        strips += RasterPreviewStrip(width, height, pixels)
+        totalPixels += width.toLong() * height
+        index = payload + payloadBytes.toInt()
+        continue
+      }
+      if (remain >= 5 && u8(index) == 0x1b && u8(index + 1) == 0x2a) {
+        val mode = u8(index + 2)
+        if (mode == 0 || mode == 1 || mode == 32 || mode == 33) {
+          val width = u8(index + 3) + (u8(index + 4) shl 8)
+          val rows = if (mode == 0 || mode == 1) 8 else 24
+          val bytesPerColumn = rows / 8
+          val payloadBytes = width.toLong() * bytesPerColumn
+          val payload = index + 5
+          if (width < 1 || width.toLong() * rows > 8_000_000L || totalPixels + width.toLong() * rows > 8_000_000L || payloadBytes > raw.size - payload) { index++; continue }
+          val pixels = IntArray(width * rows) { Color.WHITE }
+          for (x in 0 until width) for (y in 0 until rows) {
+            val value = u8(payload + x * bytesPerColumn + y / 8)
+            if ((value and (0x80 ushr (y % 8))) != 0) pixels[y * width + x] = Color.BLACK
+          }
+          strips += RasterPreviewStrip(width, rows, pixels)
+          totalPixels += width.toLong() * rows
+          index = payload + payloadBytes.toInt()
+          continue
+        }
+      }
+      index++
+      if (strips.size > 100 || totalPixels > 8_000_000L) return null
+    }
+    if (strips.isEmpty()) return null
+    val width = strips.maxOf { it.width }
+    val height = strips.sumOf { it.height }
+    if (width.toLong() * height > 8_000_000L) return null
+    val bitmap = Bitmap.createBitmap(width + 48, height + 48, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(Color.WHITE)
+    var top = 24
+    strips.forEach { strip ->
+      val piece = Bitmap.createBitmap(strip.pixels, strip.width, strip.height, Bitmap.Config.ARGB_8888)
+      canvas.drawBitmap(piece, 24f, top.toFloat(), null)
+      piece.recycle()
+      top += strip.height
+    }
+    return bitmap
   }
 
   private fun sanitizeReceiptPreview(text: String): String =
@@ -1104,8 +1275,8 @@ class BluetoothPrinterBridgeService : Service() {
     private const val MAX_CAPTURED_HEX_BYTES = 80
     private const val LARGE_PACKET_THRESHOLD_BYTES = 20
     private const val MAX_LARGE_PACKET_PREVIEW_BYTES = 32
-    private const val MAX_RECENT_PINNED_HEX_PACKETS = 3
-    private const val MAX_RECENT_ORDINARY_HEX_PACKETS = 3
+    private const val MAX_RECENT_HEX_PACKETS = 100
+    private const val MAX_VIRTUAL_DIAGNOSTICS = 50
     private const val HEX_DIGITS = "0123456789ABCDEF"
     private const val MAX_JOB_BYTES = 2 * 1024 * 1024
     private const val TCP_PORT = 9100
@@ -1118,6 +1289,8 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_LAST_JOB_AT = "last_job_at"
     private const val KEY_LATEST_JOB = "latest_job"
     private const val KEY_RECENT_RAW_HEX_PACKETS = "recent_raw_hex_packets"
+    private const val KEY_VIRTUAL_DIAGNOSTICS = "virtual_printer_diagnostics"
+    private const val KEY_UBER_SENT_COUNT = "uber_sent_count"
     private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
     private const val KEY_TCP_ENABLED = "tcp_enabled"
     private const val KEY_SPP_LISTENER_READY = "spp_listener_ready"
@@ -1239,6 +1412,10 @@ class BluetoothPrinterBridgeService : Service() {
         "lastConnectionAt" to store.getLong(KEY_LAST_CONNECTION_AT, 0L).toDouble(),
         "lastJobAt" to store.getLong(KEY_LAST_JOB_AT, 0L).toDouble(),
         "latestJob" to lastJob,
+        "uberSentCount" to store.getLong(KEY_UBER_SENT_COUNT, 0L).toDouble(),
+        "virtualPrinterDiagnostics" to runCatching {
+          jsonToNative(JSONArray(store.getString(KEY_VIRTUAL_DIAGNOSTICS, "[]") ?: "[]")) ?: emptyList<Any?>()
+        }.getOrDefault(emptyList<Any?>()),
         "recentRawHexPackets" to runCatching {
           jsonToNative(JSONArray(store.getString(KEY_RECENT_RAW_HEX_PACKETS, "[]") ?: "[]")) ?: emptyList<Any?>()
         }.getOrDefault(emptyList<Any?>()),
