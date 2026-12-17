@@ -88,11 +88,16 @@ class BluetoothPrinterBridgeService : Service() {
         return START_NOT_STICKY
       }
       ACTION_START, null -> {
-        val identity = intent?.getStringExtra(EXTRA_IDENTITY) ?: prefs(this).getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY
+        val requestedIdentity = intent?.getStringExtra(EXTRA_IDENTITY) ?: prefs(this).getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY
+        val identity = if (requestedIdentity in LEGACY_IDENTITIES) DEFAULT_IDENTITY else requestedIdentity
         if (identity !in ALLOWED_IDENTITIES) {
-          updateState(this, "error", identity, "unsupported_identity")
+          updateState(this, "error", requestedIdentity, "unsupported_identity")
           stopSelf(startId)
           return START_NOT_STICKY
+        }
+        if (identity != requestedIdentity) {
+          Log.i(TAG, "Migrating legacy virtual-printer identity $requestedIdentity to $identity")
+          prefs(this).edit().putString(KEY_IDENTITY, identity).apply()
         }
         selectedIdentity = identity
         bluetoothEnabled = intent?.getBooleanExtra(EXTRA_BLUETOOTH_ENABLED, true) ?: prefs(this).getBoolean(KEY_BLUETOOTH_ENABLED, true)
@@ -778,7 +783,8 @@ class BluetoothPrinterBridgeService : Service() {
     const val EXTRA_BLUETOOTH_ENABLED = "bluetooth_enabled"
     const val EXTRA_TCP_ENABLED = "tcp_enabled"
     const val DEFAULT_IDENTITY = "TM-m30-ORANGE"
-    val ALLOWED_IDENTITIES = setOf("TM-m30-ORANGE", "Star Micronics", "CK710-UWB-ORANGE")
+    private val LEGACY_IDENTITIES = setOf("Star Micronics", "CK710-UWB-ORANGE")
+    val ALLOWED_IDENTITIES = setOf("TM-m30-ORANGE", "XP-N160II")
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private const val TAG = "BluetoothPrinterBridge"
     private const val CHANNEL_ID = "orangepos_bluetooth_bridge"

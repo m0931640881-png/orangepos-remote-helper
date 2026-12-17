@@ -60,7 +60,11 @@ function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinte
   return { ...base, connection: target.connection, host: target.host, port: target.port, bluetoothAddress: target.bluetoothAddress,
     usbDeviceId: target.usbDeviceId, printerName: target.printerName, paperWidth: "paperWidth" in target ? target.paperWidth : base.paperWidth };
 }
-const BLUETOOTH_BRIDGE_IDENTITIES = ["TM-m30-ORANGE", "Star Micronics", "CK710-UWB-ORANGE"] as const;
+const BLUETOOTH_BRIDGE_IDENTITIES = ["TM-m30-ORANGE", "XP-N160II"] as const;
+type BluetoothBridgeIdentity = typeof BLUETOOTH_BRIDGE_IDENTITIES[number];
+function supportedBluetoothIdentity(identity: string): BluetoothBridgeIdentity {
+  return identity === "XP-N160II" ? "XP-N160II" : "TM-m30-ORANGE";
+}
 
 type QrCodeProps = { value: string; size: number; color: string; backgroundColor: string };
 
@@ -360,7 +364,7 @@ export default function HomeScreen() {
       setTunnelReportMessage(tunnelConfig.tunnelReportMessage || "尚未取得 Tunnel 公開網址");
       const bluetoothBridge = await native.getBluetoothPrinterBridgeStatus();
       setBluetoothBridgeStatus(bluetoothBridge);
-      setBluetoothIdentity(bluetoothBridge.deviceName || "TM-m30-ORANGE");
+      setBluetoothIdentity(supportedBluetoothIdentity(bluetoothBridge.deviceName || "TM-m30-ORANGE"));
       setBatteryUnrestricted(await native.isIgnoringBatteryOptimizations());
       const savedQueue = await readPendingPrintQueue();
       setPendingPrintQueue(savedQueue);
@@ -1504,7 +1508,7 @@ export default function HomeScreen() {
       const current = await native.getEngineerConfig();
       const useBluetooth = config.virtualPrinterBluetoothEnabled !== false;
       const useTcp = config.virtualPrinterTcpEnabled !== false;
-      const selectedIdentity = bluetoothIdentity as NonNullable<EngineerConfig["virtualPrinterIdentity"]>;
+      const selectedIdentity = supportedBluetoothIdentity(bluetoothIdentity);
       if (useBluetooth) {
         const permissions = PermissionsAndroid.PERMISSIONS as Record<string, string>;
         await requestBluetoothPermissions([
@@ -1512,7 +1516,7 @@ export default function HomeScreen() {
           permissions.BLUETOOTH_ADVERTISE || "android.permission.BLUETOOTH_ADVERTISE",
         ]);
       }
-      const configSave = await native.saveEngineerConfig({ ...current, virtualPrinterIdentity: selectedIdentity, virtualPrinterBluetoothEnabled: useBluetooth, virtualPrinterTcpEnabled: useTcp });
+      const configSave = await native.saveEngineerConfig({ ...current, virtualPrinterIdentity: selectedIdentity as NonNullable<EngineerConfig["virtualPrinterIdentity"]>, virtualPrinterBluetoothEnabled: useBluetooth, virtualPrinterTcpEnabled: useTcp });
       if (!configSave.saved) throw new Error("虛擬印表機設定未能永久保存");
       const result = await native.startBluetoothPrinterBridge(selectedIdentity, useBluetooth, useTcp);
       if (!result.ok) throw new Error(result.detail || result.error || "藍牙接收服務未啟動");
@@ -1538,7 +1542,7 @@ export default function HomeScreen() {
     finally { setBluetoothBridgeBusy(false); }
   };
 
-  const selectBluetoothIdentity = async (identity: NonNullable<EngineerConfig["virtualPrinterIdentity"]>) => {
+  const selectBluetoothIdentity = async (identity: BluetoothBridgeIdentity) => {
     if (bluetoothBridgeBusy) return;
     setBluetoothIdentity(identity);
     setBluetoothBridgeBusy(true);
@@ -1547,10 +1551,10 @@ export default function HomeScreen() {
       const current = await native.getEngineerConfig();
       const useBluetooth = current.virtualPrinterBluetoothEnabled !== false;
       const useTcp = current.virtualPrinterTcpEnabled !== false;
-      const saved = await native.saveEngineerConfig({ ...current, virtualPrinterIdentity: identity });
+      const saved = await native.saveEngineerConfig({ ...current, virtualPrinterIdentity: identity as NonNullable<EngineerConfig["virtualPrinterIdentity"]> });
       if (!saved.saved) throw new Error("白名單名稱未能永久保存");
-      setConfig((config) => ({ ...config, virtualPrinterIdentity: identity }));
-      if (bluetoothBridgeStatus.state === "stopped" || (!useBluetooth && !useTcp)) return;
+      setConfig((config) => ({ ...config, virtualPrinterIdentity: identity as NonNullable<EngineerConfig["virtualPrinterIdentity"]> }));
+      if (!useBluetooth && !useTcp) return;
       const started = await native.startBluetoothPrinterBridge(identity, useBluetooth, useTcp);
       if (!started.ok) throw new Error(started.detail || started.error || "虛擬印表機 listener 重啟失敗");
       setBluetoothBridgeStatus(await native.getBluetoothPrinterBridgeStatus());
@@ -2037,7 +2041,7 @@ function EngineerModal(props: {
   panelModules: EngineerModuleSelection; onTogglePanelModule: (key: EngineerModuleKey) => void;
   onOpenBatterySettings: () => void;
   batteryReady: boolean; printerReady: boolean; onOpenPrinterSettings: () => void;
-  bluetoothIdentity: string; setBluetoothIdentity: (identity: string) => void; onSelectBluetoothIdentity: (identity: NonNullable<EngineerConfig["virtualPrinterIdentity"]>) => void; bluetoothBridgeStatus: BluetoothPrinterBridgeStatus; setBluetoothBridgeStatus: (status: BluetoothPrinterBridgeStatus) => void; bluetoothBridgeBusy: boolean;
+  bluetoothIdentity: string; setBluetoothIdentity: (identity: string) => void; onSelectBluetoothIdentity: (identity: BluetoothBridgeIdentity) => void; bluetoothBridgeStatus: BluetoothPrinterBridgeStatus; setBluetoothBridgeStatus: (status: BluetoothPrinterBridgeStatus) => void; bluetoothBridgeBusy: boolean;
   onStartBluetoothBridge: () => void; onStopBluetoothBridge: () => void; onRequestBluetoothDiscoverability: () => void;
   deliveryBigOrderThreshold: string; setDeliveryBigOrderThreshold: (value: string) => void;
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
@@ -2074,7 +2078,7 @@ function EngineerModal(props: {
         const status = await (await loadNativeBridge()).getBluetoothPrinterBridgeStatus();
         if (active) {
           props.setBluetoothBridgeStatus(status);
-          if (status.deviceName) props.setBluetoothIdentity(status.deviceName);
+          if (status.deviceName) props.setBluetoothIdentity(supportedBluetoothIdentity(status.deviceName));
         }
       } catch { /* Native status remains the last confirmed state. */ }
     };

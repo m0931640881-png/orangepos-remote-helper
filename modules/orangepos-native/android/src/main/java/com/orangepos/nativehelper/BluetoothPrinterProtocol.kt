@@ -342,6 +342,8 @@ internal object BluetoothReceiptDecoder {
       val maxWidth = images.maxOf { it.width }.coerceAtLeast(1)
       val totalHeight = images.sumOf { it.height.toLong() }.coerceAtLeast(1L)
       val contentLimit = (MAX_RASTER_SIDE - OCR_BORDER_PX * 2).coerceAtLeast(1)
+      // Use one uniform scale for every raster strip; never normalize 58 mm and 80 mm
+      // packet widths to a guessed paper width or stretch the source bitmap.
       val bySide = minOf(contentLimit.toDouble() / maxWidth, contentLimit.toDouble() / totalHeight.toDouble(), 1.0)
       val byPixels = kotlin.math.sqrt((MAX_RASTER_PIXELS * 0.95) / (maxWidth.toDouble() * totalHeight.toDouble()))
       val scale = minOf(bySide, byPixels, 1.0).coerceAtLeast(0.0001)
@@ -437,6 +439,7 @@ internal object BluetoothReceiptDecoder {
   }
 
   private fun decodeGsV0(raw: ByteArray, offset: Int, widthBytes: Int, height: Int): Bitmap? {
+    // GS v 0 encodes bytes per horizontal row; the packet's exact pixel width is widthBytes * 8.
     val width = widthBytes * 8
     if (width > MAX_RASTER_SIDE || width.toLong() * height > MAX_RASTER_PIXELS) return null
     val pixels = IntArray(width * height) { 0xffffffff.toInt() }
@@ -448,6 +451,7 @@ internal object BluetoothReceiptDecoder {
   }
 
   private fun decodeEscStar(raw: ByteArray, offset: Int, width: Int, height: Int): Bitmap? {
+    // ESC * xL/xH is already a count of pixel columns (not bytes-per-row); preserve it as-is.
     if (width.toLong() * height > MAX_RASTER_PIXELS) return null
     val bytesPerColumn = height / 8
     val pixels = IntArray(width * height) { 0xffffffff.toInt() }
