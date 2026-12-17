@@ -45,7 +45,8 @@ private data class VirtualNetworkIdentity(val ip: ByteArray, val subnetMask: Byt
 /** Bluetooth Classic SPP receiver for order data sent by compatible printer clients. */
 class BluetoothPrinterBridgeService : Service() {
   @Volatile private var running = false
-  @Volatile private var serverSocket: BluetoothServerSocket? = null
+  @Volatile private var secureServerSocket: BluetoothServerSocket? = null
+  @Volatile private var insecureServerSocket: BluetoothServerSocket? = null
   @Volatile private var tcpServerSocket: ServerSocket? = null
   @Volatile private var epsonEnpcSocket: DatagramSocket? = null
   @Volatile private var starSdpSocket: DatagramSocket? = null
@@ -64,6 +65,7 @@ class BluetoothPrinterBridgeService : Service() {
   private val captureRecovery = Executors.newSingleThreadScheduledExecutor()
   private val activeSppConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val activeTcpConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
+  private val sppReadinessLock = Any()
   @Volatile private var recoveryStarted = false
   private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
@@ -126,19 +128,27 @@ class BluetoothPrinterBridgeService : Service() {
   private fun restartListener(identity: String, useBluetooth: Boolean, useTcp: Boolean) {
     val token = generation.incrementAndGet()
     running = true
-    runCatching { serverSocket?.close() }
-    serverSocket = null
+    runCatching { secureServerSocket?.close() }
+    runCatching { insecureServerSocket?.close() }
+    secureServerSocket = null
+    insecureServerSocket = null
     runCatching { tcpServerSocket?.close() }
     tcpServerSocket = null
     closeNetworkDiscovery()
     closeActiveConnections()
-    setListenerReady(spp = false, tcp = false)
+    resetSppListenerReadiness()
+    setListenerReady(tcp = false)
     prefs(this).edit().putBoolean(KEY_STAR_SDP_LISTENING, false).apply()
+    prefs(this).edit().putBoolean(KEY_BLUETOOTH_CLASS_SPOOF_ATTEMPTED, false)
+      .putBoolean(KEY_BLUETOOTH_CLASS_SPOOFED, false).putString(KEY_BLUETOOTH_CLASS_ERROR, "").apply()
     prefs(this).edit().putString(KEY_IDENTITY, identity).putBoolean(KEY_BLUETOOTH_ENABLED, useBluetooth)
       .putBoolean(KEY_TCP_ENABLED, useTcp).apply()
     updateState(this, "starting", identity, "")
     startForegroundCompat(buildNotification(if (useBluetooth && useTcp) "等待藍牙 SPP 與 Wi-Fi TCP 9100 連線" else if (useTcp) "等待 Wi-Fi TCP 9100 連線" else "等待藍牙 SPP 連線"))
-    if (useBluetooth) Thread({ acceptLoop(token, identity) }, "OrangePOS-Bluetooth-SPP-Accept").start()
+    if (useBluetooth) {
+      Thread({ acceptLoop(token, identity, secureChannel = true) }, "OrangePOS-Bluetooth-SPP-Secure-Accept").start()
+      Thread({ acceptLoop(token, identity, secureChannel = false) }, "OrangePOS-Bluetooth-SPP-Insecure-Accept").start()
+    }
     if (useTcp) Thread({ tcpAcceptLoop(token, identity) }, "OrangePOS-TCP-9100-Accept").start()
     if (useTcp) {
       Thread({ epsonEnpcLoop(token) }, "OrangePOS-Epson-ENPC-3289").start()
@@ -146,62 +156,83 @@ class BluetoothPrinterBridgeService : Service() {
     }
   }
 
-  private fun acceptLoop(token: Long, identity: String) {
+  private fun acceptLoop(token: Long, identity: String, secureChannel: Boolean) {
+    val channelName = if (secureChannel) "secure" else "insecure"
     val adapter = BluetoothAdapter.getDefaultAdapter()
     if (adapter == null) {
-      updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_not_supported")
-      if (!tcpEnabled) stopSelf()
+      if (generation.get() == token) {
+        setSppChannelReady(secureChannel, false)
+        updateSppFailureState(identity, "bluetooth_not_supported")
+      }
       return
     }
     try {
       requireConnectPermission()
       if (!adapter.isEnabled) {
-        updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_disabled")
-        if (!tcpEnabled) stopSelf()
+        if (generation.get() == token) {
+          setSppChannelReady(secureChannel, false)
+          updateSppFailureState(identity, "bluetooth_disabled")
+        }
         return
       }
       if (adapter.name != identity) runCatching { adapter.setName(identity) }
       actualBluetoothName = runCatching { adapter.name ?: "" }.getOrDefault("")
+      if (secureChannel && generation.get() == token) applyPrinterBluetoothClass(adapter)
       while (running && generation.get() == token) {
         var listener: BluetoothServerSocket? = null
         try {
-          listener = adapter.listenUsingRfcommWithServiceRecord(identity, SPP_UUID)
+          listener = if (secureChannel) {
+            adapter.listenUsingRfcommWithServiceRecord("SerialPort", SPP_UUID)
+          } else {
+            adapter.listenUsingInsecureRfcommWithServiceRecord("SerialPort", SPP_UUID)
+          }
           if (!running || generation.get() != token) {
             runCatching { listener?.close() }
             return
           }
-          serverSocket = listener
-          setListenerReady(spp = true)
+          if (secureChannel) secureServerSocket = listener else insecureServerSocket = listener
+          setSppChannelReady(secureChannel, true)
           updateState(this, "listening", identity, if (actualBluetoothName != identity) "bluetooth_name_change_rejected" else "")
-          startForegroundCompat(buildNotification("等待裝置連線・$identity"))
+          startForegroundCompat(buildNotification("等待藍牙 SPP（${if (secureChannel) "Secure" else "Insecure"}）連線・$identity"))
           while (running && generation.get() == token) {
             val socket = listener.accept()
             dispatchConnection(socket, tcp = false) { receiveConnection(socket, identity) }
           }
         } catch (error: SecurityException) {
-          updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_permission_revoked")
-          Log.e(TAG, "Bluetooth permission revoked while accepting SPP", error)
+          if (generation.get() == token) {
+            setSppChannelReady(secureChannel, false)
+            updateSppFailureState(identity, "${channelName}_bluetooth_permission_revoked")
+          }
+          Log.e(TAG, "Bluetooth permission revoked while accepting $channelName SPP", error)
           return
         } catch (error: IOException) {
           if (running && generation.get() == token) {
-            updateState(this, "reconnecting", identity, error.message ?: "accept_failed")
-            Log.w(TAG, "SPP accept interrupted; reopening server socket", error)
+            setSppChannelReady(secureChannel, false)
+            updateSppFailureState(identity, error.message ?: "${channelName}_accept_failed", reconnecting = true)
+            Log.w(TAG, "$channelName SPP accept interrupted; reopening server socket", error)
           }
         } finally {
-          if (generation.get() == token) setListenerReady(spp = false)
-          if (serverSocket === listener) serverSocket = null
+          if (generation.get() == token) setSppChannelReady(secureChannel, false)
+          if (secureChannel && secureServerSocket === listener) secureServerSocket = null
+          if (!secureChannel && insecureServerSocket === listener) insecureServerSocket = null
           runCatching { listener?.close() }
         }
         if (running && generation.get() == token) Thread.sleep(REOPEN_DELAY_MS)
       }
     } catch (error: SecurityException) {
-      updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_permission_missing")
-      Log.e(TAG, "Missing Bluetooth permissions", error)
+      if (generation.get() == token) {
+        setSppChannelReady(secureChannel, false)
+        updateSppFailureState(identity, "${channelName}_bluetooth_permission_missing")
+      }
+      Log.e(TAG, "Missing Bluetooth permissions for $channelName SPP", error)
     } catch (error: InterruptedException) {
       Thread.currentThread().interrupt()
     } catch (error: Exception) {
-      updateState(this, if (tcpEnabled) "listening" else "error", identity, error.message ?: "listener_failed")
-      Log.e(TAG, "Unable to start SPP listener", error)
+      if (generation.get() == token) {
+        setSppChannelReady(secureChannel, false)
+        updateSppFailureState(identity, error.message ?: "${channelName}_listener_failed")
+      }
+      Log.e(TAG, "Unable to start $channelName SPP listener", error)
     }
   }
 
@@ -364,11 +395,71 @@ class BluetoothPrinterBridgeService : Service() {
     editor.apply()
   }
 
-  private fun setListenerReady(spp: Boolean? = null, tcp: Boolean? = null) {
-    val editor = prefs(this).edit()
-    spp?.let { editor.putBoolean(KEY_SPP_LISTENER_READY, it) }
-    tcp?.let { editor.putBoolean(KEY_TCP_LISTENER_READY, it) }
-    editor.apply()
+  private fun setListenerReady(tcp: Boolean) = prefs(this).edit().putBoolean(KEY_TCP_LISTENER_READY, tcp).apply()
+
+  private fun resetSppListenerReadiness() {
+    synchronized(sppReadinessLock) {
+      prefs(this).edit().putBoolean(KEY_SPP_LISTENER_READY, false)
+        .putBoolean(KEY_SECURE_SPP_LISTENER_READY, false)
+        .putBoolean(KEY_INSECURE_SPP_LISTENER_READY, false).apply()
+    }
+  }
+
+  private fun setSppChannelReady(secureChannel: Boolean, ready: Boolean) {
+    synchronized(sppReadinessLock) {
+      val store = prefs(this)
+      val secureReady = if (secureChannel) ready else store.getBoolean(KEY_SECURE_SPP_LISTENER_READY, false)
+      val insecureReady = if (secureChannel) store.getBoolean(KEY_INSECURE_SPP_LISTENER_READY, false) else ready
+      store.edit().putBoolean(if (secureChannel) KEY_SECURE_SPP_LISTENER_READY else KEY_INSECURE_SPP_LISTENER_READY, ready)
+        .putBoolean(KEY_SPP_LISTENER_READY, secureReady || insecureReady).apply()
+    }
+  }
+
+  private fun updateSppFailureState(identity: String, error: String, reconnecting: Boolean = false) {
+    val store = prefs(this)
+    val anotherSppChannelReady = store.getBoolean(KEY_SECURE_SPP_LISTENER_READY, false) || store.getBoolean(KEY_INSECURE_SPP_LISTENER_READY, false)
+    val tcpIsReady = tcpEnabled && store.getBoolean(KEY_TCP_LISTENER_READY, false)
+    val state = when {
+      anotherSppChannelReady || tcpIsReady -> "listening"
+      reconnecting -> "reconnecting"
+      else -> "error"
+    }
+    updateState(this, state, identity, error)
+  }
+
+  private fun applyPrinterBluetoothClass(adapter: BluetoothAdapter) {
+    val expectedClass = 0x040680
+    val errors = mutableListOf<String>()
+    val setterSucceeded = runCatching {
+      val bluetoothClassType = Class.forName("android.bluetooth.BluetoothClass")
+      val constructor = bluetoothClassType.getDeclaredConstructor(Int::class.javaPrimitiveType!!).apply { isAccessible = true }
+      val printerClass = constructor.newInstance(expectedClass)
+      val setter = BluetoothAdapter::class.java.getDeclaredMethod("setBluetoothClass", bluetoothClassType).apply { isAccessible = true }
+      val result = setter.invoke(adapter, printerClass)
+      result !is Boolean || result
+    }.getOrElse { error ->
+      errors += "setBluetoothClass:${error.javaClass.simpleName}:${error.message.orEmpty()}"
+      false
+    }
+    if (!setterSucceeded && errors.isEmpty()) errors += "setBluetoothClass_returned_false"
+
+    runCatching {
+      val systemProperties = Class.forName("android.os.SystemProperties")
+      val set = systemProperties.getDeclaredMethod("set", String::class.java, String::class.java).apply { isAccessible = true }
+      set.invoke(null, "bluetooth.device.class_of_device", "0x040680")
+    }.onFailure { error -> errors += "system_property:${error.javaClass.simpleName}:${error.message.orEmpty()}" }
+
+    val observedClass = runCatching {
+      val getter = BluetoothAdapter::class.java.getMethod("getBluetoothClass")
+      val bluetoothClass = getter.invoke(adapter) ?: return@runCatching null
+      bluetoothClass.javaClass.getMethod("getDeviceClass").invoke(bluetoothClass) as? Int
+    }.onFailure { error -> errors += "readback:${error.javaClass.simpleName}:${error.message.orEmpty()}" }.getOrNull()
+    val spoofed = observedClass == expectedClass
+    if (!spoofed) errors += "readback_mismatch:${observedClass?.let { "0x${it.toString(16)}" } ?: "unavailable"}"
+    prefs(this).edit().putBoolean(KEY_BLUETOOTH_CLASS_SPOOF_ATTEMPTED, true)
+      .putBoolean(KEY_BLUETOOTH_CLASS_SPOOFED, spoofed)
+      .putString(KEY_BLUETOOTH_CLASS_ERROR, if (spoofed) "" else errors.joinToString("; ").take(500)).apply()
+    if (spoofed) Log.i(TAG, "Bluetooth class read back as 0x040680") else Log.w(TAG, "Bluetooth printer class could not be verified: ${errors.joinToString("; ")}")
   }
 
   private fun updateActiveClientCounts() {
@@ -603,12 +694,15 @@ class BluetoothPrinterBridgeService : Service() {
   private fun stopBridge() {
     running = false
     generation.incrementAndGet()
-    runCatching { serverSocket?.close() }
-    serverSocket = null
+    runCatching { secureServerSocket?.close() }
+    runCatching { insecureServerSocket?.close() }
+    secureServerSocket = null
+    insecureServerSocket = null
     runCatching { tcpServerSocket?.close() }
     tcpServerSocket = null
     closeNetworkDiscovery()
-    setListenerReady(spp = false, tcp = false)
+    resetSppListenerReadiness()
+    setListenerReady(tcp = false)
     closeActiveConnections()
     updateState(this, "stopped", selectedIdentity, "")
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
@@ -703,7 +797,12 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
     private const val KEY_TCP_ENABLED = "tcp_enabled"
     private const val KEY_SPP_LISTENER_READY = "spp_listener_ready"
+    private const val KEY_SECURE_SPP_LISTENER_READY = "secure_spp_listener_ready"
+    private const val KEY_INSECURE_SPP_LISTENER_READY = "insecure_spp_listener_ready"
     private const val KEY_TCP_LISTENER_READY = "tcp_listener_ready"
+    private const val KEY_BLUETOOTH_CLASS_SPOOF_ATTEMPTED = "bluetooth_class_spoof_attempted"
+    private const val KEY_BLUETOOTH_CLASS_SPOOFED = "bluetooth_class_spoofed"
+    private const val KEY_BLUETOOTH_CLASS_ERROR = "bluetooth_class_error"
     private const val KEY_ACTIVE_SPP_CLIENTS = "active_spp_clients"
     private const val KEY_ACTIVE_TCP_CLIENTS = "active_tcp_clients"
     private const val KEY_EPSON_ENPC_LISTENING = "discovery_epson_enpc_listening"
@@ -745,7 +844,10 @@ class BluetoothPrinterBridgeService : Service() {
       if (useBluetooth && adapter?.isEnabled != true && !useTcp) return mapOf("ok" to false, "error" to "bluetooth_disabled")
       return try {
         if (useBluetooth && adapter?.name != identity) runCatching { adapter?.setName(identity) }
-        prefs(context).edit().putBoolean(KEY_SPP_LISTENER_READY, false).putBoolean(KEY_TCP_LISTENER_READY, false)
+        prefs(context).edit().putBoolean(KEY_SPP_LISTENER_READY, false)
+          .putBoolean(KEY_SECURE_SPP_LISTENER_READY, false).putBoolean(KEY_INSECURE_SPP_LISTENER_READY, false)
+          .putBoolean(KEY_BLUETOOTH_CLASS_SPOOF_ATTEMPTED, false).putBoolean(KEY_BLUETOOTH_CLASS_SPOOFED, false)
+          .putString(KEY_BLUETOOTH_CLASS_ERROR, "").putBoolean(KEY_TCP_LISTENER_READY, false)
           .putInt(KEY_ACTIVE_SPP_CLIENTS, 0).putInt(KEY_ACTIVE_TCP_CLIENTS, 0).putBoolean(KEY_STAR_SDP_LISTENING, false).apply()
         updateState(context, "starting", identity, "")
         val intent = Intent(context, BluetoothPrinterBridgeService::class.java).setAction(ACTION_START).putExtra(EXTRA_IDENTITY, identity)
@@ -764,7 +866,9 @@ class BluetoothPrinterBridgeService : Service() {
     fun stop(context: Context): Boolean = try {
       context.stopService(Intent(context, BluetoothPrinterBridgeService::class.java))
       val identity = prefs(context).getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY
-      prefs(context).edit().putBoolean(KEY_SPP_LISTENER_READY, false).putBoolean(KEY_TCP_LISTENER_READY, false)
+      prefs(context).edit().putBoolean(KEY_SPP_LISTENER_READY, false)
+        .putBoolean(KEY_SECURE_SPP_LISTENER_READY, false).putBoolean(KEY_INSECURE_SPP_LISTENER_READY, false)
+        .putBoolean(KEY_TCP_LISTENER_READY, false)
         .putInt(KEY_ACTIVE_SPP_CLIENTS, 0).putInt(KEY_ACTIVE_TCP_CLIENTS, 0).putBoolean(KEY_STAR_SDP_LISTENING, false).apply()
       updateState(context, "stopped", identity, "")
       true
@@ -778,14 +882,22 @@ class BluetoothPrinterBridgeService : Service() {
       val sppClients = service?.let { synchronized(it.activeSppConnections) { it.activeSppConnections.size } } ?: 0
       val tcpClients = service?.let { synchronized(it.activeTcpConnections) { it.activeTcpConnections.size } } ?: 0
       val sppReady = service != null && store.getBoolean(KEY_SPP_LISTENER_READY, false)
+      val secureSppReady = service != null && store.getBoolean(KEY_SECURE_SPP_LISTENER_READY, false)
+      val insecureSppReady = service != null && store.getBoolean(KEY_INSECURE_SPP_LISTENER_READY, false)
       val tcpReady = service != null && store.getBoolean(KEY_TCP_LISTENER_READY, false)
       return mapOf(
         "state" to if (service == null) "stopped" else (store.getString(KEY_STATE, "stopped") ?: "stopped"),
         "deviceName" to (store.getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY),
         "actualBluetoothName" to runCatching { BluetoothAdapter.getDefaultAdapter()?.name ?: "" }.getOrDefault(""),
+        "bluetoothAdapterEnabled" to runCatching { BluetoothAdapter.getDefaultAdapter()?.isEnabled }.getOrNull(),
         "bluetoothEnabled" to store.getBoolean(KEY_BLUETOOTH_ENABLED, true),
         "tcpEnabled" to store.getBoolean(KEY_TCP_ENABLED, false),
         "sppListenerReady" to sppReady,
+        "secureSppListenerReady" to secureSppReady,
+        "insecureSppListenerReady" to insecureSppReady,
+        "bluetoothClassSpoofAttempted" to store.getBoolean(KEY_BLUETOOTH_CLASS_SPOOF_ATTEMPTED, false),
+        "bluetoothClassSpoofed" to store.getBoolean(KEY_BLUETOOTH_CLASS_SPOOFED, false),
+        "bluetoothClassError" to (store.getString(KEY_BLUETOOTH_CLASS_ERROR, "") ?: ""),
         "tcpListenerReady" to tcpReady,
         "activeSppClients" to sppClients,
         "activeTcpClients" to tcpClients,

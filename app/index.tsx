@@ -2109,7 +2109,23 @@ function EngineerModal(props: {
     finally { setLanScanBusy(false); }
   };
   const lanStatusText = lanStatus.scanning || lanStatus.status === "searching" ? "正在搜尋本機 Wi‑Fi 網段內的 POS 主機…" : lanStatus.status === "connected" ? `已連線：${lanStatus.hostIp || props.settings.lanPosHostIp || "POS 主機"}（菜單同步中）` : lanStatus.status === "connection_failed" ? `連線失敗，將背景重掃；目前記憶 IP：${lanStatus.hostIp || props.settings.lanPosHostIp || "尚無"}` : lanStatus.status === "not_found" ? "目前網段未找到 POS 主機；可再次掃描或輸入備用 IP。" : lanStatus.status === "wifi_unavailable" ? "尚未連上門市 Wi‑Fi，連線後再掃描。" : lanStatus.status === "saved" ? `已記住 POS 主機 IP：${lanStatus.hostIp || props.settings.lanPosHostIp || ""}` : `主機狀態：${lanStatus.status || "待搜尋"}`;
-  const bluetoothStateText = props.bluetoothBridgeStatus.state === "listening" ? "正在監聽 SPP 連線" : props.bluetoothBridgeStatus.state === "starting" ? "正在啟動" : props.bluetoothBridgeStatus.state === "reconnecting" ? "連線中斷，正在重新監聽" : props.bluetoothBridgeStatus.state === "error" ? `錯誤：${props.bluetoothBridgeStatus.error || "未知錯誤"}` : "已停止";
+  const bluetoothStateText = props.bluetoothBridgeStatus.state === "listening" ? "接收服務運作中" : props.bluetoothBridgeStatus.state === "starting" ? "正在啟動" : props.bluetoothBridgeStatus.state === "reconnecting" ? "連線中斷，正在重新監聽" : props.bluetoothBridgeStatus.state === "error" ? `錯誤：${props.bluetoothBridgeStatus.error || "未知錯誤"}` : "已停止";
+  const bluetoothDiagnostics = props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
+    secureSppListenerReady?: boolean; insecureSppListenerReady?: boolean;
+    bluetoothClassSpoofAttempted?: boolean; bluetoothClassSpoofed?: boolean; bluetoothClassError?: string; bluetoothAdapterEnabled?: boolean;
+  };
+  const bluetoothClassStatusText = props.settings.virtualPrinterBluetoothEnabled === false
+    ? "藍牙裝置類別：藍牙 SPP 未啟用，尚未檢查"
+    : bluetoothDiagnostics.bluetoothAdapterEnabled === false
+      ? "藍牙裝置類別：藍牙尚未開啟，CoD 偽裝尚未測試"
+    : bluetoothDiagnostics.bluetoothClassSpoofed === true
+      ? "藍牙裝置類別：🖨️ 已偽裝為打印機（0x040680）"
+      : bluetoothDiagnostics.bluetoothClassSpoofAttempted === true
+        ? "藍牙裝置類別：⚠️ 系統鎖定手機圖示（若 Uber Eats 過濾藍牙，請直接改連 Wi-Fi 網路印表機）"
+        : "藍牙裝置類別：尚未確認（CoD 0x040680 設定／讀回進行中）";
+  const sppChannelStatusText = props.settings.virtualPrinterBluetoothEnabled === false
+    ? "Secure 與 Insecure SPP：藍牙接收已關閉"
+    : `Secure（加密）SPP：${bluetoothDiagnostics.secureSppListenerReady === true ? "已監聽" : "尚未監聽"}；Insecure（免加密）SPP：${bluetoothDiagnostics.insecureSppListenerReady === true ? "已監聽" : "尚未監聽"}`;
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
   const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（Epson ENPC 與 mDNS 已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或探索服務尚未就緒";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
@@ -2141,6 +2157,9 @@ function EngineerModal(props: {
           <Text style={styles.label}>藍牙名稱（白名單）</Text>
           <View style={extraStyles.modeChoiceRow}>{BLUETOOTH_BRIDGE_IDENTITIES.map((identity) => <Pressable key={identity} accessibilityRole="button" accessibilityState={{ selected: props.bluetoothIdentity === identity }} onPress={() => props.onSelectBluetoothIdentity(identity)} style={[extraStyles.modeChoice, props.bluetoothIdentity === identity && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.bluetoothIdentity === identity && extraStyles.modeChoiceTextActive]}>{identity}</Text></Pressable>)}</View>
           <Text style={[styles.helpText, { marginTop: 8 }]}>服務狀態：{bluetoothStateText}　已接收工作：{props.bluetoothBridgeStatus.receivedCount}</Text>
+          <Text style={{ color: bluetoothDiagnostics.bluetoothClassSpoofed === true ? "#16804A" : bluetoothDiagnostics.bluetoothClassSpoofAttempted === true ? "#B42318" : "#6B7280", fontSize: 13, marginTop: 5 }}>{bluetoothClassStatusText}</Text>
+          {bluetoothDiagnostics.bluetoothClassSpoofAttempted === true && bluetoothDiagnostics.bluetoothClassSpoofed !== true && bluetoothDiagnostics.bluetoothClassError ? <Text style={{ color: "#B42318", fontSize: 12, marginTop: 3 }}>CoD 設定／讀回失敗資訊：{bluetoothDiagnostics.bluetoothClassError}</Text> : null}
+          <Text style={styles.helpText}>{sppChannelStatusText}</Text>
           {props.settings.virtualPrinterBluetoothEnabled !== false ? <Text style={{ color: props.bluetoothBridgeStatus.actualBluetoothName === props.bluetoothIdentity ? "#16804A" : "#B42318", fontSize: 13, marginTop: 5 }}>Android 系統實際藍牙名稱：{props.bluetoothBridgeStatus.actualBluetoothName || "尚未取得"}{props.bluetoothBridgeStatus.actualBluetoothName !== props.bluetoothIdentity ? `。請至「設定 ＞ 關於平板 ＞ 裝置名稱」手動改為 ${props.bluetoothIdentity}` : ""}</Text> : null}
           {props.settings.virtualPrinterTcpEnabled !== false ? <>
             <Text style={styles.helpText}>TCP 9100 區網位址：{props.bluetoothBridgeStatus.localIp ? `${props.bluetoothBridgeStatus.localIp}:9100` : "尚未取得本機區網 IP"}</Text>
