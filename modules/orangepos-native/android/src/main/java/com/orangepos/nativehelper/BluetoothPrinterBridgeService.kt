@@ -13,6 +13,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.net.wifi.WifiManager
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,6 +22,10 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.ServerSocket
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -30,7 +36,14 @@ import java.util.concurrent.atomic.AtomicLong
 class BluetoothPrinterBridgeService : Service() {
   @Volatile private var running = false
   @Volatile private var serverSocket: BluetoothServerSocket? = null
+  @Volatile private var tcpServerSocket: ServerSocket? = null
   @Volatile private var selectedIdentity = DEFAULT_IDENTITY
+  @Volatile private var bluetoothEnabled = true
+  @Volatile private var tcpEnabled = true
+  @Volatile private var actualBluetoothName = ""
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var wifiLock: WifiManager.WifiLock? = null
+  private val activeConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val generation = AtomicLong(0L)
   private val workers = Executors.newCachedThreadPool()
   private val scheduler = Executors.newSingleThreadScheduledExecutor()
@@ -40,6 +53,7 @@ class BluetoothPrinterBridgeService : Service() {
     super.onCreate()
     createNotificationChannel()
     startForegroundCompat(buildNotification("正在啟動藍牙收據接收器"))
+    acquireServiceLocks()
     recognizer = runCatching {
       TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }.onFailure { Log.e(TAG, "Could not initialize bundled Chinese OCR", it) }.getOrNull()
@@ -60,7 +74,14 @@ class BluetoothPrinterBridgeService : Service() {
           return START_NOT_STICKY
         }
         selectedIdentity = identity
-        restartListener(identity)
+        bluetoothEnabled = intent?.getBooleanExtra(EXTRA_BLUETOOTH_ENABLED, true) ?: prefs(this).getBoolean(KEY_BLUETOOTH_ENABLED, true)
+        tcpEnabled = intent?.getBooleanExtra(EXTRA_TCP_ENABLED, true) ?: prefs(this).getBoolean(KEY_TCP_ENABLED, true)
+        if (!bluetoothEnabled && !tcpEnabled) {
+          updateState(this, "stopped", identity, "no_transport_enabled")
+          stopSelf(startId)
+          return START_NOT_STICKY
+        }
+        restartListener(identity, bluetoothEnabled, tcpEnabled)
         return START_STICKY
       }
       else -> return START_NOT_STICKY
@@ -71,6 +92,7 @@ class BluetoothPrinterBridgeService : Service() {
 
   override fun onDestroy() {
     stopBridge()
+    releaseServiceLocks()
     runCatching { recognizer?.close() }
     recognizer = null
     workers.shutdownNow()
@@ -78,15 +100,20 @@ class BluetoothPrinterBridgeService : Service() {
     super.onDestroy()
   }
 
-  private fun restartListener(identity: String) {
+  private fun restartListener(identity: String, useBluetooth: Boolean, useTcp: Boolean) {
     val token = generation.incrementAndGet()
     running = true
     runCatching { serverSocket?.close() }
     serverSocket = null
-    prefs(this).edit().putString(KEY_IDENTITY, identity).apply()
+    runCatching { tcpServerSocket?.close() }
+    tcpServerSocket = null
+    closeActiveConnections()
+    prefs(this).edit().putString(KEY_IDENTITY, identity).putBoolean(KEY_BLUETOOTH_ENABLED, useBluetooth)
+      .putBoolean(KEY_TCP_ENABLED, useTcp).apply()
     updateState(this, "starting", identity, "")
-    startForegroundCompat(buildNotification("正在等待平板以 SPP 連線"))
-    Thread({ acceptLoop(token, identity) }, "OrangePOS-Bluetooth-SPP-Accept").start()
+    startForegroundCompat(buildNotification(if (useBluetooth && useTcp) "等待藍牙 SPP 與 Wi-Fi TCP 9100 連線" else if (useTcp) "等待 Wi-Fi TCP 9100 連線" else "等待藍牙 SPP 連線"))
+    if (useBluetooth) Thread({ acceptLoop(token, identity) }, "OrangePOS-Bluetooth-SPP-Accept").start()
+    if (useTcp) Thread({ tcpAcceptLoop(token, identity) }, "OrangePOS-TCP-9100-Accept").start()
   }
 
   private fun acceptLoop(token: Long, identity: String) {
@@ -103,21 +130,18 @@ class BluetoothPrinterBridgeService : Service() {
         stopSelf()
         return
       }
-      if (adapter.name != identity && !adapter.setName(identity)) {
-        updateState(this, "error", identity, "bluetooth_name_change_rejected")
-        stopSelf()
-        return
-      }
+      if (adapter.name != identity) runCatching { adapter.setName(identity) }
+      actualBluetoothName = runCatching { adapter.name ?: "" }.getOrDefault("")
       while (running && generation.get() == token) {
         var listener: BluetoothServerSocket? = null
         try {
           listener = adapter.listenUsingRfcommWithServiceRecord(identity, SPP_UUID)
           serverSocket = listener
-          updateState(this, "listening", identity, "")
+          updateState(this, "listening", identity, if (actualBluetoothName != identity) "bluetooth_name_change_rejected" else "")
           startForegroundCompat(buildNotification("等待裝置連線・$identity"))
           while (running && generation.get() == token) {
             val socket = listener.accept()
-            workers.execute { receiveConnection(socket, identity) }
+            dispatchConnection(socket) { receiveConnection(socket, identity) }
           }
         } catch (error: SecurityException) {
           updateState(this, "error", identity, "bluetooth_permission_revoked")
@@ -142,6 +166,91 @@ class BluetoothPrinterBridgeService : Service() {
     } catch (error: Exception) {
       updateState(this, "error", identity, error.message ?: "listener_failed")
       Log.e(TAG, "Unable to start SPP listener", error)
+    }
+  }
+
+  private fun tcpAcceptLoop(token: Long, identity: String) {
+    while (running && generation.get() == token) {
+      var listener: ServerSocket? = null
+      try {
+        listener = ServerSocket(TCP_PORT)
+        listener.reuseAddress = true
+        tcpServerSocket = listener
+        updateState(this, "listening", identity, "")
+        while (running && generation.get() == token) {
+          val socket = listener.accept()
+          dispatchConnection(socket) { receiveTcpConnection(socket, identity) }
+        }
+      } catch (error: IOException) {
+        if (running && generation.get() == token) {
+          updateState(this, "reconnecting", identity, "tcp_accept_interrupted")
+          Log.w(TAG, "TCP accept interrupted; reopening port $TCP_PORT", error)
+        }
+      } catch (error: Exception) {
+        updateState(this, "error", identity, "tcp_listener_failed")
+        Log.e(TAG, "Unable to start TCP receiver on port $TCP_PORT", error)
+      } finally {
+        if (tcpServerSocket === listener) tcpServerSocket = null
+        runCatching { listener?.close() }
+      }
+      if (running && generation.get() == token) try { Thread.sleep(REOPEN_DELAY_MS) }
+      catch (_: InterruptedException) { Thread.currentThread().interrupt(); return }
+    }
+  }
+
+  private fun receiveTcpConnection(socket: java.net.Socket, identity: String) {
+    val buffer = ByteArray(8192)
+    val jobBuffer = ByteArrayOutputStream()
+    val bufferLock = Any()
+    val statusFilter = EscPosStatusFilter()
+    var flushFuture: ScheduledFuture<*>? = null
+    try {
+      socket.use { connected ->
+        val input = connected.getInputStream()
+        val output = connected.getOutputStream()
+        while (running && !connected.isClosed) {
+          val count = input.read(buffer)
+          if (count < 0) break
+          if (count == 0) continue
+          val filtered = statusFilter.consume(buffer.copyOf(count))
+          filtered.replies.forEach { reply -> output.write(reply); output.flush() }
+          if (filtered.printData.isNotEmpty()) synchronized(bufferLock) {
+            if (jobBuffer.size() + filtered.printData.size > MAX_JOB_BYTES) {
+              jobBuffer.reset(); flushFuture?.cancel(false); updateState(this, "error", identity, "receipt_exceeded_2mb")
+            } else {
+              jobBuffer.write(filtered.printData)
+              flushFuture?.cancel(false)
+              flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
+              if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
+                flushFuture?.cancel(false)
+                flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
+              }
+            }
+          }
+          prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
+        }
+      }
+    } catch (error: IOException) {
+      Log.i(TAG, "TCP peer disconnected; listener remains available", error)
+    } finally {
+      flushFuture?.cancel(false)
+      val pending = statusFilter.drainPending()
+      synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
+      flushJob(jobBuffer, bufferLock, identity)
+    }
+  }
+
+  private fun dispatchConnection(connection: java.io.Closeable, receive: () -> Unit) {
+    activeConnections.add(connection)
+    try {
+      workers.execute {
+        try { receive() }
+        finally { activeConnections.remove(connection); runCatching { connection.close() } }
+      }
+    } catch (error: Exception) {
+      activeConnections.remove(connection)
+      runCatching { connection.close() }
+      Log.w(TAG, "Could not dispatch accepted printer connection", error)
     }
   }
 
@@ -224,8 +333,36 @@ class BluetoothPrinterBridgeService : Service() {
     generation.incrementAndGet()
     runCatching { serverSocket?.close() }
     serverSocket = null
+    runCatching { tcpServerSocket?.close() }
+    tcpServerSocket = null
+    closeActiveConnections()
     updateState(this, "stopped", selectedIdentity, "")
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
+  }
+
+  private fun closeActiveConnections() {
+    synchronized(activeConnections) {
+      activeConnections.forEach { connection -> runCatching { connection.close() } }
+      activeConnections.clear()
+    }
+  }
+
+  private fun acquireServiceLocks() {
+    runCatching {
+      val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
+      wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OrangePOS::VirtualPrinterBridge").apply { setReferenceCounted(false); acquire() }
+    }.onFailure { Log.w(TAG, "Could not acquire partial wake lock", it) }
+    runCatching {
+      val manager = getSystemService(Context.WIFI_SERVICE) as WifiManager
+      wifiLock = manager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OrangePOS::VirtualPrinterTCP9100").apply { setReferenceCounted(false); acquire() }
+    }.onFailure { Log.w(TAG, "Could not acquire Wi-Fi high-performance lock", it) }
+  }
+
+  private fun releaseServiceLocks() {
+    runCatching { wakeLock?.takeIf { it.isHeld }?.release() }.onFailure { Log.w(TAG, "Could not release partial wake lock", it) }
+    wakeLock = null
+    runCatching { wifiLock?.takeIf { it.isHeld }?.release() }.onFailure { Log.w(TAG, "Could not release Wi-Fi lock", it) }
+    wifiLock = null
   }
 
   private fun requireConnectPermission() {
@@ -264,8 +401,10 @@ class BluetoothPrinterBridgeService : Service() {
     const val ACTION_START = "com.orangepos.nativehelper.action.BLUETOOTH_BRIDGE_START"
     const val ACTION_STOP = "com.orangepos.nativehelper.action.BLUETOOTH_BRIDGE_STOP"
     const val EXTRA_IDENTITY = "identity"
-    const val DEFAULT_IDENTITY = "TM-m10-ORANGE"
-    val ALLOWED_IDENTITIES = setOf("TM-m10-ORANGE", "Star Micronics", "CK710-UWB-ORANGE")
+    const val EXTRA_BLUETOOTH_ENABLED = "bluetooth_enabled"
+    const val EXTRA_TCP_ENABLED = "tcp_enabled"
+    const val DEFAULT_IDENTITY = "TM-m30-ORANGE"
+    val ALLOWED_IDENTITIES = setOf("TM-m30-ORANGE", "Star Micronics", "CK710-UWB-ORANGE")
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private const val TAG = "BluetoothPrinterBridge"
     private const val CHANNEL_ID = "orangepos_bluetooth_bridge"
@@ -273,6 +412,7 @@ class BluetoothPrinterBridgeService : Service() {
     private const val REOPEN_DELAY_MS = 750L
     private const val JOB_IDLE_FLUSH_MS = 700L
     private const val MAX_JOB_BYTES = 2 * 1024 * 1024
+    private const val TCP_PORT = 9100
     private const val PREFS_NAME = "orangepos_bluetooth_bridge"
     private const val KEY_STATE = "state"
     private const val KEY_IDENTITY = "identity"
@@ -281,6 +421,8 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_LAST_CONNECTION_AT = "last_connection_at"
     private const val KEY_LAST_JOB_AT = "last_job_at"
     private const val KEY_LATEST_JOB = "latest_job"
+    private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
+    private const val KEY_TCP_ENABLED = "tcp_enabled"
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -298,19 +440,24 @@ class BluetoothPrinterBridgeService : Service() {
       prefs(context).edit().putString(KEY_STATE, state).putString(KEY_IDENTITY, identity).putString(KEY_ERROR, error).apply()
     }
 
-    fun start(context: Context, identity: String): Map<String, Any?> {
+    fun start(context: Context, identity: String, useBluetooth: Boolean = true, useTcp: Boolean = true): Map<String, Any?> {
       if (identity !in ALLOWED_IDENTITIES) return mapOf("ok" to false, "error" to "unsupported_identity")
-      val adapter = BluetoothAdapter.getDefaultAdapter() ?: return mapOf("ok" to false, "error" to "bluetooth_not_supported")
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+      if (!useBluetooth && !useTcp) return mapOf("ok" to false, "error" to "no_transport_enabled")
+      val adapter = if (useBluetooth) BluetoothAdapter.getDefaultAdapter() else null
+      if (useBluetooth && adapter == null) return mapOf("ok" to false, "error" to "bluetooth_not_supported")
+      if (useBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
         return mapOf("ok" to false, "error" to "bluetooth_connect_permission_missing")
       }
-      if (!adapter.isEnabled) return mapOf("ok" to false, "error" to "bluetooth_disabled")
+      if (useBluetooth && adapter?.isEnabled != true) return mapOf("ok" to false, "error" to "bluetooth_disabled")
       return try {
-        if (adapter.name != identity && !adapter.setName(identity)) return mapOf("ok" to false, "error" to "bluetooth_name_change_rejected")
+        if (useBluetooth && adapter?.name != identity) runCatching { adapter?.setName(identity) }
         updateState(context, "starting", identity, "")
         val intent = Intent(context, BluetoothPrinterBridgeService::class.java).setAction(ACTION_START).putExtra(EXTRA_IDENTITY, identity)
+          .putExtra(EXTRA_BLUETOOTH_ENABLED, useBluetooth).putExtra(EXTRA_TCP_ENABLED, useTcp)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
-        mapOf("ok" to true, "state" to "starting", "deviceName" to identity)
+        mapOf("ok" to true, "state" to "starting", "deviceName" to identity,
+          "actualBluetoothName" to if (useBluetooth) runCatching { adapter?.name ?: "" }.getOrDefault("") else "",
+          "bluetoothEnabled" to useBluetooth, "tcpEnabled" to useTcp, "tcpPort" to if (useTcp) TCP_PORT else 0)
       } catch (error: SecurityException) {
         mapOf("ok" to false, "error" to "bluetooth_permission_missing", "detail" to (error.message ?: ""))
       } catch (error: Exception) {
@@ -332,6 +479,11 @@ class BluetoothPrinterBridgeService : Service() {
       return mapOf(
         "state" to (store.getString(KEY_STATE, "stopped") ?: "stopped"),
         "deviceName" to (store.getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY),
+        "actualBluetoothName" to runCatching { BluetoothAdapter.getDefaultAdapter()?.name ?: "" }.getOrDefault(""),
+        "bluetoothEnabled" to store.getBoolean(KEY_BLUETOOTH_ENABLED, true),
+        "tcpEnabled" to store.getBoolean(KEY_TCP_ENABLED, false),
+        "tcpPort" to if (store.getBoolean(KEY_TCP_ENABLED, false)) TCP_PORT else 0,
+        "localIp" to localIpv4(),
         "error" to (store.getString(KEY_ERROR, "") ?: ""),
         "receivedCount" to store.getLong(KEY_RECEIVED_COUNT, 0L).toDouble(),
         "lastConnectionAt" to store.getLong(KEY_LAST_CONNECTION_AT, 0L).toDouble(),
@@ -339,5 +491,11 @@ class BluetoothPrinterBridgeService : Service() {
         "latestJob" to lastJob,
       )
     }
+
+    private fun localIpv4(): String = runCatching {
+      Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence().filter { it.isUp && !it.isLoopback }
+        .flatMap { Collections.list(it.inetAddresses).asSequence() }.filterIsInstance<Inet4Address>()
+        .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }?.hostAddress ?: ""
+    }.getOrDefault("")
   }
 }

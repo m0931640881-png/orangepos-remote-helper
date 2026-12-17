@@ -113,6 +113,16 @@ export type InvoicePrinterSettings = {
   printerName?: string;
   paperWidth: 58 | 80;
 };
+export type DeliveryPrinterSettings = {
+  enabled: boolean;
+  shareInvoicePrinter: boolean;
+  connection: "network" | "bluetooth-spp" | "usb";
+  host: string;
+  port: number;
+  bluetoothAddress: string;
+  usbDeviceId: string;
+  printerName?: string;
+};
 export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
@@ -125,7 +135,8 @@ export type EngineerConfig = {
   mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
   bossEmail?: string; hqBackupEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
   businessLicenseCode?: string;
-  operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; invoicePrinter?: InvoicePrinterSettings; activated?: boolean;
+  operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; invoicePrinter?: InvoicePrinterSettings; deliveryPrinter?: DeliveryPrinterSettings; activated?: boolean;
+  virtualPrinterBluetoothEnabled?: boolean; virtualPrinterTcpEnabled?: boolean; virtualPrinterIdentity?: "TM-m30-ORANGE" | "Star Micronics" | "CK710-UWB-ORANGE";
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
   lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosStatus?: { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
 };
@@ -155,6 +166,7 @@ export type DeliveryOrderSnapshot = {
 export type BluetoothPrinterBridgeStatus = {
   state: string; deviceName: string; error: string; receivedCount: number;
   lastConnectionAt: number; lastJobAt: number; latestJob?: Record<string, unknown> | null;
+  actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; localIp?: string;
 };
 export type LocalOperations = {
   temporaryClosed: boolean;
@@ -213,7 +225,7 @@ type NativeOrangePOS = {
   markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
   markDeliverySnapshotPrintFailed(orderId: string): boolean;
   markInvoicePrintResult(orderId: string, status: string, error: string): boolean;
-  startBluetoothPrinterBridge(identity: string): { ok: boolean; state?: string; deviceName?: string; error?: string; detail?: string };
+  startBluetoothPrinterBridge(identity: string, bluetoothEnabled: boolean, tcpEnabled: boolean): { ok: boolean; state?: string; deviceName?: string; actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; error?: string; detail?: string };
   stopBluetoothPrinterBridge(): boolean;
   getBluetoothPrinterBridgeStatus(): BluetoothPrinterBridgeStatus;
   requestBluetoothPrinterDiscoverability(): { ok: boolean; durationSeconds?: number; userConfirmationRequired?: boolean; error?: string };
@@ -264,7 +276,7 @@ export const OrangePOSNative = {
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },
   async previewOrderSound(sound: string): Promise<boolean> { return getNative()?.previewOrderSound(sound) ?? false; },
   async previewDeliveryTestAlert(): Promise<boolean> { return getNative()?.previewDeliveryTestAlert() ?? false; },
-  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.orangepos-tw.workers.dev", storeId: "store01", smtpHost: "smtp.gmail.com" }; },
+  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.orangepos-tw.workers.dev", storeId: "store01", smtpHost: "smtp.gmail.com", virtualPrinterIdentity: "TM-m30-ORANGE", virtualPrinterBluetoothEnabled: false, virtualPrinterTcpEnabled: false }; },
   async getServerStatus(): Promise<boolean> { return getNative()?.getServerStatus() ?? false; },
   async getLanBaseUrl(): Promise<string> { return getNative()?.getLanBaseUrl() ?? ""; },
   async getLocalOperations(): Promise<LocalOperations> { return getNative()?.getLocalOperations() ?? { temporaryClosed: false, weeklyOpenDays: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], businessHours: { open: "09:00", close: "21:00" }, todaySalesAmount: 0 }; },
@@ -273,9 +285,9 @@ export const OrangePOSNative = {
   async getDeliverySnapshot(orderId: string): Promise<DeliveryOrderSnapshot | null> { return getNative()?.getDeliverySnapshot(orderId) ?? null; },
   async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
   async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
-  async startBluetoothPrinterBridge(identity: string) { return getNative()?.startBluetoothPrinterBridge(identity) ?? { ok: false, error: "native_module_unavailable" }; },
+  async startBluetoothPrinterBridge(identity: string, bluetoothEnabled = true, tcpEnabled = true) { return getNative()?.startBluetoothPrinterBridge(identity, bluetoothEnabled, tcpEnabled) ?? { ok: false, error: "native_module_unavailable" }; },
   async stopBluetoothPrinterBridge(): Promise<boolean> { return getNative()?.stopBluetoothPrinterBridge() ?? false; },
-  async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m10-ORANGE", error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
+  async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", tcpEnabled: false, tcpPort: 0, localIp: "", error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
   async requestBluetoothPrinterDiscoverability() { return getNative()?.requestBluetoothPrinterDiscoverability() ?? { ok: false, error: "native_module_unavailable" }; },
   async markInvoicePrintResult(orderId: string, status: "submitted" | "failed" | "blocked_missing_qr", error = ""): Promise<boolean> { return getNative()?.markInvoicePrintResult(orderId, status, error) ?? false; },
   async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },

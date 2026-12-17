@@ -80,8 +80,8 @@ class OrangePOSModule : Module() {
       LocalStore(context).markInvoicePrintResult(id, status, error)
     }
 
-    Function("startBluetoothPrinterBridge") { identity: String ->
-      BluetoothPrinterBridgeService.start(context, identity)
+    Function("startBluetoothPrinterBridge") { identity: String, bluetoothEnabled: Boolean, tcpEnabled: Boolean ->
+      BluetoothPrinterBridgeService.start(context, identity, bluetoothEnabled, tcpEnabled)
     }
 
     Function("stopBluetoothPrinterBridge") {

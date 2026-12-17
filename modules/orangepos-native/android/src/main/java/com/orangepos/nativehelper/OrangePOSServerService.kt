@@ -628,6 +628,13 @@ class OrangePOSBootReceiver : android.content.BroadcastReceiver() {
       val store = LocalStore(context.applicationContext)
       val config = store.engineerConfig()
       if (!config.optBoolean("activated", false)) return
+      if (config.optBoolean("virtualPrinterBluetoothEnabled", false) || config.optBoolean("virtualPrinterTcpEnabled", false)) {
+        val identity = config.optString("virtualPrinterIdentity", BluetoothPrinterBridgeService.DEFAULT_IDENTITY)
+          .takeIf { it in BluetoothPrinterBridgeService.ALLOWED_IDENTITIES } ?: BluetoothPrinterBridgeService.DEFAULT_IDENTITY
+        val bluetooth = config.optBoolean("virtualPrinterBluetoothEnabled", false)
+        val tcp = config.optBoolean("virtualPrinterTcpEnabled", false)
+        BluetoothPrinterBridgeService.start(context.applicationContext, identity, bluetooth, tcp)
+      }
       val runNetwork = store.shouldRunNetworkServer()
       if (!store.shouldRunBackgroundService()) return
       val networkReady = !runNetwork || when {

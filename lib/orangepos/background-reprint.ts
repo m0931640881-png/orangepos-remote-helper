@@ -1,5 +1,5 @@
 import { ToastAndroid } from "react-native";
-import type { LabelPrinterSettings, PrinterSettings, RemoteOrder } from "./native";
+import type { DeliveryPrinterSettings, InvoicePrinterSettings, LabelPrinterSettings, PrinterSettings, RemoteOrder } from "./native";
 import { OrangePOSNative } from "./native";
 import { printConfiguredOrder } from "./printing";
 import { cacheOrderHistory } from "./order-history-cache";
@@ -15,6 +15,14 @@ const DEFAULT_PRINTER: PrinterSettings = {
   paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！",
   labelPrinter: DEFAULT_LABEL_PRINTER,
 };
+
+function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinterSettings, invoice?: InvoicePrinterSettings): PrinterSettings {
+  if (!delivery?.enabled) return base;
+  const target = delivery.shareInvoicePrinter ? invoice : delivery;
+  if (!target || (delivery.shareInvoicePrinter && !invoice?.enabled)) throw new Error("外送共用電子發票印表機已勾選，但電子發票專用印表機尚未啟用。");
+  return { ...base, connection: target.connection, host: target.host, port: target.port, bluetoothAddress: target.bluetoothAddress,
+    usbDeviceId: target.usbDeviceId, printerName: target.printerName, paperWidth: "paperWidth" in target ? target.paperWidth : base.paperWidth };
+}
 
 const ACTION_TEST_DELIVERY = "com.orangepos.nativehelper.ACTION_TEST_DELIVERY";
 const ACTION_PRINT_CAPTURE = "com.orangepos.nativehelper.ACTION_PRINT_CAPTURE";
@@ -48,7 +56,8 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         ...(config.printer || {}),
         labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
       };
-      retryPrinter = printer;
+      const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter);
+      retryPrinter = outputPrinter;
       retryStoreName = config.storeName || "橘點門市";
       const order: RemoteOrder = {
         id: automatic ? captured.id! : `manual-capture-reprint-${Date.now()}`,
@@ -72,11 +81,11 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         rawAccessibilityNodes: captured.rawAccessibilityNodes || [],
       };
       retryOrder = order;
-      const results = await printConfiguredOrder(order, printer, config.storeName || "橘點門市", Math.max(1, printer.copies));
+      const results = await printConfiguredOrder(order, outputPrinter, config.storeName || "橘點門市", Math.max(1, outputPrinter.copies));
       const failed = results.allResults.find((result) => !result.success);
       if (failed) {
         const message = failed.error || "目前外送訂單列印傳輸失敗。";
-        await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
+        await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer: outputPrinter, storeName: config.storeName || "橘點門市", reason: message });
         failureQueued = true;
         throw new Error(message);
       }
@@ -131,6 +140,7 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       ...(config.printer || {}),
       labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
     };
+    const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter);
     try { await native.previewDeliveryTestAlert(); } catch (error) { console.warn("Delivery test voice alert was unavailable; continuing to print.", error); }
     const id = `delivery-test-${Date.now()}`;
     const items = Array.from({ length: 8 }, (_, index) => ({
@@ -145,7 +155,7 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       id, phone: "", pickupTime: "", status: "preparing", total: 800, items,
       createdAt: Date.now(), source: "uber", sourceLabel: "外送測試單", serviceMode: "delivery", platformOrderId: "TEST-001",
     };
-    const results = await printConfiguredOrder(testOrder, printer, config.storeName || "橘點門市", 1);
+    const results = await printConfiguredOrder(testOrder, outputPrinter, config.storeName || "橘點門市", 1);
     const failed = results.allResults.find((result) => !result.success);
     if (failed) {
       const message = failed.error || "測試單印表機傳輸失敗。";
@@ -185,6 +195,7 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       ...(config.printer || {}),
       labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
     };
+    const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter);
     const order: RemoteOrder = {
       id: snapshot.orderId,
       phone: "",
@@ -204,11 +215,11 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       totalEstimated: snapshot.totalEstimated === true,
       amountAvailable: snapshot.amountAvailable === true,
     };
-    const results = await printConfiguredOrder(order, printer, config.storeName || "橘點門市", Math.max(1, printer.copies));
+    const results = await printConfiguredOrder(order, outputPrinter, config.storeName || "橘點門市", Math.max(1, outputPrinter.copies));
     const failed = results.allResults.find((result) => !result.success);
     if (failed) {
       const message = failed.error || "印表機傳輸失敗。";
-      await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
+      await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer: outputPrinter, storeName: config.storeName || "橘點門市", reason: message });
       throw new Error(message);
     }
     notify("最後一筆歷史外送訂單已送出補印。請確認實際出紙。");

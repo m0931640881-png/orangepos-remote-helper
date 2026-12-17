@@ -16,7 +16,7 @@ import {
   View,
   type ScrollViewInstance,
 } from "react-native";
-import type { BluetoothPrinterBridgeStatus, DeliveryReport, EngineerConfig, InvoicePrinterSettings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
+import type { BluetoothPrinterBridgeStatus, DeliveryPrinterSettings, DeliveryReport, EngineerConfig, InvoicePrinterSettings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
 import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printerTarget } from "@/lib/orangepos/printing";
@@ -50,7 +50,16 @@ const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: st
 const DEFAULT_LABEL_PRINTER: LabelPrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", widthMm: 40, heightMm: 30, enabled: false };
 const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelPrinter: DEFAULT_LABEL_PRINTER };
 const DEFAULT_INVOICE_PRINTER: InvoicePrinterSettings = { enabled: false, connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80 };
-const BLUETOOTH_BRIDGE_IDENTITIES = ["TM-m10-ORANGE", "Star Micronics", "CK710-UWB-ORANGE"] as const;
+const DEFAULT_DELIVERY_PRINTER: DeliveryPrinterSettings = { enabled: false, shareInvoicePrinter: false, connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "" };
+
+function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinterSettings, invoice?: InvoicePrinterSettings): PrinterSettings {
+  if (!delivery?.enabled) return base;
+  const target = delivery.shareInvoicePrinter ? invoice : delivery;
+  if (!target || (delivery.shareInvoicePrinter && !invoice?.enabled)) throw new Error("外送共用電子發票印表機已勾選，但電子發票專用印表機尚未啟用。");
+  return { ...base, connection: target.connection, host: target.host, port: target.port, bluetoothAddress: target.bluetoothAddress,
+    usbDeviceId: target.usbDeviceId, printerName: target.printerName, paperWidth: "paperWidth" in target ? target.paperWidth : base.paperWidth };
+}
+const BLUETOOTH_BRIDGE_IDENTITIES = ["TM-m30-ORANGE", "Star Micronics", "CK710-UWB-ORANGE"] as const;
 
 type QrCodeProps = { value: string; size: number; color: string; backgroundColor: string };
 
@@ -100,8 +109,8 @@ export default function HomeScreen() {
   const [showGeneralSettings, setShowGeneralSettings] = useState(false);
   const [autoAcceptOrders, setAutoAcceptOrders] = useState(true);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(false);
-  const [bluetoothIdentity, setBluetoothIdentity] = useState("TM-m10-ORANGE");
-  const [bluetoothBridgeStatus, setBluetoothBridgeStatus] = useState<BluetoothPrinterBridgeStatus>({ state: "stopped", deviceName: "TM-m10-ORANGE", error: "", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null });
+  const [bluetoothIdentity, setBluetoothIdentity] = useState("TM-m30-ORANGE");
+  const [bluetoothBridgeStatus, setBluetoothBridgeStatus] = useState<BluetoothPrinterBridgeStatus>({ state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", tcpEnabled: false, tcpPort: 0, localIp: "", error: "", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null });
   const [bluetoothBridgeBusy, setBluetoothBridgeBusy] = useState(false);
   const [pendingPrintQueue, setPendingPrintQueue] = useState<PendingPrintEntry[]>([]);
   const [reprintQueueBusy, setReprintQueueBusy] = useState(false);
@@ -255,12 +264,14 @@ export default function HomeScreen() {
           void (async () => {
             try {
               const nativeBridge = await loadNativeBridge();
-              const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", Math.max(1, activePrinter.copies));
+              const persistedConfig = order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda" ? await nativeBridge.getEngineerConfig() : undefined;
+              const outputPrinter = persistedConfig ? deliveryOutputSettings(activePrinter, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter) : activePrinter;
+              const results = await printConfiguredOrder(order, outputPrinter, storeNameRef.current || "橘點門市", Math.max(1, outputPrinter.copies));
               const failed = results.allResults.find((item) => !item.success);
               if (!failed) await nativeBridge.markReprintPrintSubmitted(order.id);
-              else await keepForReprint(order, activePrinter, storeNameRef.current || "橘點門市", failed.error || "啟動後補印傳輸失敗");
+              else await keepForReprint(order, outputPrinter, storeNameRef.current || "橘點門市", failed.error || "啟動後補印傳輸失敗");
               setPrinterStatus(failed ? `訂單 #${visibleOrderNumber(order)} 補印失敗：${failed.error || "出單機未完成傳輸"}` : `✅ 已送出補印：單號 #${visibleOrderNumber(order)}；實際出紙仍需確認。`);
-            } catch (error) { await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", errorText(error)); setPrinterStatus(`訂單 #${visibleOrderNumber(order)} 補印失敗：${errorText(error)}`); }
+            } catch (error) { await keepForReprint(order, activePrinter, storeNameRef.current || "橘點門市", errorText(error)); setPrinterStatus(`訂單 #${visibleOrderNumber(order)} 補印失敗：${errorText(error)}`); }
           })();
         });
         orderBaselineReady.current = true;
@@ -290,12 +301,14 @@ export default function HomeScreen() {
               try {
                 const nativeBridge = await loadNativeBridge();
                 if (orderSoundEnabledRef.current) await nativeBridge.previewOrderSound(orderSoundRef.current);
-                const receiptCopies = order.reprintFlag ? Math.max(1, activePrinter.copies) : activePrinter.copies;
-                const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", receiptCopies);
+                const persistedConfig = order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda" ? await nativeBridge.getEngineerConfig() : undefined;
+                const outputPrinter = persistedConfig ? deliveryOutputSettings(activePrinter, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter) : activePrinter;
+                const receiptCopies = order.reprintFlag ? Math.max(1, outputPrinter.copies) : outputPrinter.copies;
+                const results = await printConfiguredOrder(order, outputPrinter, storeNameRef.current || "橘點門市", receiptCopies);
                 const receiptResult = results.receiptResults;
                 const labelResult = results.labelResults;
                 const failed = results.allResults.find((item) => !item.success);
-                if (failed) await keepForReprint(order, activePrinter, storeNameRef.current || "橘點門市", failed.error || "自動列印傳輸失敗");
+                if (failed) await keepForReprint(order, outputPrinter, storeNameRef.current || "橘點門市", failed.error || "自動列印傳輸失敗");
                 if (order.reprintFlag && !failed) await nativeBridge.markReprintPrintSubmitted(order.id);
                 if (!order.reprintFlag && order.serviceMode === "delivery" && !failed && receiptResult.length > 0) {
                   const saved = await nativeBridge.markDeliverySnapshotPrintSubmitted(order.id);
@@ -340,7 +353,7 @@ export default function HomeScreen() {
       setTunnelReportMessage(tunnelConfig.tunnelReportMessage || "尚未取得 Tunnel 公開網址");
       const bluetoothBridge = await native.getBluetoothPrinterBridgeStatus();
       setBluetoothBridgeStatus(bluetoothBridge);
-      setBluetoothIdentity(bluetoothBridge.deviceName || "TM-m10-ORANGE");
+      setBluetoothIdentity(bluetoothBridge.deviceName || "TM-m30-ORANGE");
       setBatteryUnrestricted(await native.isIgnoringBatteryOptimizations());
       const savedQueue = await readPendingPrintQueue();
       setPendingPrintQueue(savedQueue);
@@ -410,7 +423,9 @@ export default function HomeScreen() {
           status: "preparing",
           reprintFlag: true,
         };
-        const results = await printConfiguredOrder(reprintOrder, printer, store, Math.max(1, printer.copies));
+        const persistedConfig = await native.getEngineerConfig();
+        const outputPrinter = deliveryOutputSettings(printer, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter);
+        const results = await printConfiguredOrder(reprintOrder, outputPrinter, store, Math.max(1, outputPrinter.copies));
         const receiptResults = results.receiptResults;
         const labelResults = results.labelResults;
         const failed = results.allResults.find((result) => !result.success);
@@ -446,7 +461,9 @@ export default function HomeScreen() {
           serviceMode: "delivery",
           platformOrderId: "TEST-001",
         };
-        const results = await printConfiguredOrder(testOrder, printer, store, 1);
+        const persistedConfig = await native.getEngineerConfig();
+        const outputPrinter = deliveryOutputSettings(printer, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter);
+        const results = await printConfiguredOrder(testOrder, outputPrinter, store, 1);
         const receiptResults = results.receiptResults;
         const labelResults = results.labelResults;
         const failed = results.allResults.find((result) => !result.success);
@@ -1008,6 +1025,22 @@ export default function HomeScreen() {
     } catch (error) { setPrinterStatus(`${profile.id} 測試列印失敗：${errorText(error)}`); }
   };
 
+  const testDeliveryPrinter = async () => {
+    const delivery = { ...DEFAULT_DELIVERY_PRINTER, ...(config.deliveryPrinter || {}) };
+    if (!delivery.enabled) throw new Error("請先啟用並保存外送平台實體印表機設定。");
+    const target = deliveryOutputSettings(printerSettings, delivery, { ...DEFAULT_INVOICE_PRINTER, ...invoicePrinterSettings });
+    if (target.connection === "network" && !target.host.trim()) throw new Error("請輸入外送印表機 IPv4 位址。");
+    if (target.connection === "bluetooth-spp" && !target.bluetoothAddress.trim()) throw new Error("請選擇已配對的外送藍牙印表機。");
+    if (target.connection === "usb" && !target.usbDeviceId.trim()) throw new Error("請選擇並授權外送 USB 印表機。");
+    const id = `delivery-printer-test-${Date.now()}`;
+    const order: RemoteOrder = { id, phone: "", pickupTime: "", status: "preparing", total: 100,
+      items: [{ id: `${id}-item`, name: "外送印表機測試品項", quantity: 1, unitPrice: 100 }], source: "uber", sourceLabel: "外送印表機測試", serviceMode: "delivery", platformOrderId: "TEST-PRINTER" };
+    const results = await printOrder(order, target, 1, true, storeName || "橘點門市");
+    const failed = results.find((result) => !result.success);
+    if (failed) throw new Error(failed.error || "外送印表機傳輸失敗。");
+    setPrinterStatus("外送測試收據資料已送入所選傳輸通道；傳輸成功不代表實際出紙，請現場確認。");
+  };
+
   const printLatestInvoiceOnDedicatedPrinter = async () => {
     const latest = orders.filter((order) => order.invoiceStatus === "issued" && order.invoice).slice().sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0];
     if (!latest) throw new Error("本機尚無供應商確認已開立的發票；不會製作假發票作測試。先在測試環境開立一張測試發票，再用此按鈕確認專用印表機輸出。");
@@ -1038,9 +1071,11 @@ export default function HomeScreen() {
         await refresh();
         return;
       }
-      const results = await printConfiguredOrder(order, printerSettings, storeName || "橘點門市", printerSettings.copies);
+      const persistedConfig = order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda" ? await native.getEngineerConfig() : undefined;
+      const outputPrinter = persistedConfig ? deliveryOutputSettings(printerSettings, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter) : printerSettings;
+      const results = await printConfiguredOrder(order, outputPrinter, storeName || "橘點門市", outputPrinter.copies);
       const failed = results.allResults.find((item) => !item.success);
-      if (failed) await keepForReprint(order, printerSettings, storeName || "橘點門市", failed.error || "手動接單後列印失敗");
+      if (failed) await keepForReprint(order, outputPrinter, storeName || "橘點門市", failed.error || "手動接單後列印失敗");
       if (!failed && order.serviceMode === "delivery" && results.receiptResults.length > 0) {
         await native.markDeliverySnapshotPrintSubmitted(order.id);
       }
@@ -1089,7 +1124,7 @@ export default function HomeScreen() {
   const saveGeneralPrinterSettings = async () => {
     const native = await loadNativeBridge();
     const current = await native.getEngineerConfig();
-    const result = await native.saveEngineerConfig({ ...current, autoAcceptOrders, printerModuleEnabled, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } }, invoicePrinter: { ...invoicePrinterSettings } });
+    const result = await native.saveEngineerConfig({ ...current, autoAcceptOrders, printerModuleEnabled, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } }, invoicePrinter: { ...invoicePrinterSettings }, deliveryPrinter: config.deliveryPrinter || DEFAULT_DELIVERY_PRINTER });
     if (!result.saved) throw new Error("印表機設定未能保存");
     setPrinterStatus("印表機設定已保存。");
     return true;
@@ -1398,19 +1433,27 @@ export default function HomeScreen() {
     setBluetoothBridgeBusy(true);
     try {
       const native = await loadNativeBridge();
-      const permissions = PermissionsAndroid.PERMISSIONS as Record<string, string>;
-      await requestBluetoothPermissions([
-        permissions.BLUETOOTH_CONNECT || "android.permission.BLUETOOTH_CONNECT",
-        permissions.BLUETOOTH_ADVERTISE || "android.permission.BLUETOOTH_ADVERTISE",
-      ]);
-      const result = await native.startBluetoothPrinterBridge(bluetoothIdentity);
+      const current = await native.getEngineerConfig();
+      const useBluetooth = config.virtualPrinterBluetoothEnabled !== false;
+      const useTcp = config.virtualPrinterTcpEnabled !== false;
+      const selectedIdentity = bluetoothIdentity as NonNullable<EngineerConfig["virtualPrinterIdentity"]>;
+      if (useBluetooth) {
+        const permissions = PermissionsAndroid.PERMISSIONS as Record<string, string>;
+        await requestBluetoothPermissions([
+          permissions.BLUETOOTH_CONNECT || "android.permission.BLUETOOTH_CONNECT",
+          permissions.BLUETOOTH_ADVERTISE || "android.permission.BLUETOOTH_ADVERTISE",
+        ]);
+      }
+      const configSave = await native.saveEngineerConfig({ ...current, virtualPrinterIdentity: selectedIdentity, virtualPrinterBluetoothEnabled: useBluetooth, virtualPrinterTcpEnabled: useTcp });
+      if (!configSave.saved) throw new Error("虛擬印表機設定未能永久保存");
+      const result = await native.startBluetoothPrinterBridge(selectedIdentity, useBluetooth, useTcp);
       if (!result.ok) throw new Error(result.detail || result.error || "藍牙接收服務未啟動");
-      const discoverability = await native.requestBluetoothPrinterDiscoverability();
+      const discoverability = useBluetooth ? await native.requestBluetoothPrinterDiscoverability() : { ok: false, error: "bluetooth_disabled" };
       const status = await native.getBluetoothPrinterBridgeStatus();
       setBluetoothBridgeStatus(status);
-      Alert.alert(discoverability.ok ? "請在 Android 系統視窗確認" : "接收服務已啟動；可搜尋未開啟", discoverability.ok
-        ? `目前藍牙名稱：${result.deviceName || bluetoothIdentity}。已向 Android 送出最長 300 秒的可搜尋請求，請在系統視窗明確同意；外送平板需使用 SPP/RFCOMM。收到資料不代表真實印表機出紙。`
-        : `目前藍牙名稱：${result.deviceName || bluetoothIdentity}。服務已啟動，但可搜尋請求失敗：${discoverability.error || "未知錯誤"}。可再按「請求可搜尋 300 秒」；仍須在 Android 系統視窗確認。`);
+      const actualName = status.actualBluetoothName || result.actualBluetoothName || "無法讀取";
+      const renameWarning = useBluetooth && actualName !== bluetoothIdentity ? `\nAndroid 實際藍牙名稱為「${actualName}」，請到「設定 ＞ 關於平板 ＞ 裝置名稱」手動更改為「${bluetoothIdentity}」。` : "";
+      Alert.alert(discoverability.ok ? "請在 Android 系統視窗確認" : "接收服務啟動狀態", `TCP ${useTcp ? `9100：${status.localIp || "區網 IP 未取得"}` : "已關閉"}；藍牙實際名稱：${actualName}。${useBluetooth && discoverability.ok ? "已送出可搜尋請求，請在系統視窗明確同意。" : ""}${renameWarning}\n服務可能受 Android／廠商省電政策影響，無法保證永不中斷。`);
     } catch (error) { Alert.alert("藍牙接收服務啟動失敗", errorText(error)); }
     finally { setBluetoothBridgeBusy(false); }
   };
@@ -1419,6 +1462,8 @@ export default function HomeScreen() {
     setBluetoothBridgeBusy(true);
     try {
       const native = await loadNativeBridge();
+      const current = await native.getEngineerConfig();
+      await native.saveEngineerConfig({ ...current, virtualPrinterBluetoothEnabled: false, virtualPrinterTcpEnabled: false });
       if (!await native.stopBluetoothPrinterBridge()) throw new Error("原生服務未能停止");
       setBluetoothBridgeStatus(await native.getBluetoothPrinterBridgeStatus());
     } catch (error) { Alert.alert("停止藍牙接收服務失敗", errorText(error)); }
@@ -1484,12 +1529,14 @@ export default function HomeScreen() {
     autoAcceptOrders, setAutoAcceptOrders: changeAutoAcceptMode,
     printerSettings, setPrinterSettings,
     invoicePrinterSettings, setInvoicePrinterSettings,
+    settings: config, onSettingsChange: (patch: Partial<EngineerConfig>) => setConfig((current) => ({ ...current, ...patch })),
     receiptDevices, labelDevices, receiptPrinterStatus, labelPrinterStatus,
     receiptPrinterBusy, labelPrinterBusy, onLoadDevices: loadGeneralPrinterDevices,
     isPrintingLabel,
     onSelectPrinterDevice: selectPrinterDevice, onSavePrinterSettings: saveGeneralPrinterSettings,
     onTestPrinter: printTestReceipt, onTestLabel: printTestLabel, onTestProfile: testPrinterProfile,
     onTestInvoicePrinter: printLatestInvoiceOnDedicatedPrinter,
+    onTestDeliveryPrinter: testDeliveryPrinter,
   };
 
   const handleMenuManagerMessage = async (event: { nativeEvent: { data: string } }) => {
@@ -1955,11 +2002,15 @@ function EngineerModal(props: {
           ]).map((step) => <Pressable key={step.n} accessibilityRole="button" onPress={step.action} style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 9 }}><Text style={{ color: step.ready ? "#16804A" : "#B42318", fontSize: 18, fontWeight: "900" }}>{step.ready ? "🟢" : "🔴"}</Text><View style={{ flex: 1 }}><Text style={styles.operationLabel}>{step.n} {step.title}</Text><Text style={styles.helpText}>{step.info}</Text></View><Text style={styles.outlineButtonText}>{step.ready ? "就緒" : "設定"}</Text></Pressable>)}
         </View>
         <View style={{ backgroundColor: "#F2F6F3", borderRadius: 14, padding: 12, marginBottom: 12 }}>
-          <Text style={styles.operationTitle}>虛擬藍牙印表機（SPP）</Text>
-          <Text style={styles.helpText}>接收相容裝置送來的 ESC/POS 資料並保存解析結果；虛擬狀態回覆不代表真實印表機有紙或無故障，OCR 與訂單欄位辨識需依收據格式驗證。</Text>
+          <Text style={styles.operationTitle}>虛擬印表機接收（工程師專用）</Text>
+          <Text style={styles.helpText}>藍牙 SPP 與 Wi-Fi TCP 9100 可同時監聽；狀態回覆只代表虛擬接收端回覆，不代表實體印表機有紙或相容性通過。Android／廠商省電政策可能中止服務，不能保證永不中斷。</Text>
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.virtualPrinterBluetoothEnabled !== false }} onPress={() => props.onSettingsChange({ virtualPrinterBluetoothEnabled: props.settings.virtualPrinterBluetoothEnabled === false })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用藍牙 SPP 接收</Text><Text style={styles.outlineButtonText}>{props.settings.virtualPrinterBluetoothEnabled === false ? "關閉" : "開啟"}</Text></Pressable>
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.virtualPrinterTcpEnabled !== false }} onPress={() => props.onSettingsChange({ virtualPrinterTcpEnabled: props.settings.virtualPrinterTcpEnabled === false })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用 Wi‑Fi 網口 TCP 9100</Text><Text style={styles.outlineButtonText}>{props.settings.virtualPrinterTcpEnabled === false ? "關閉" : "開啟"}</Text></Pressable>
           <Text style={styles.label}>藍牙名稱（白名單）</Text>
           <View style={extraStyles.modeChoiceRow}>{BLUETOOTH_BRIDGE_IDENTITIES.map((identity) => <Pressable key={identity} accessibilityRole="button" accessibilityState={{ selected: props.bluetoothIdentity === identity }} onPress={() => props.setBluetoothIdentity(identity)} style={[extraStyles.modeChoice, props.bluetoothIdentity === identity && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.bluetoothIdentity === identity && extraStyles.modeChoiceTextActive]}>{identity}</Text></Pressable>)}</View>
-          <Text style={[styles.helpText, { marginTop: 8 }]}>目前狀態：{bluetoothStateText}　已接收工作：{props.bluetoothBridgeStatus.receivedCount}</Text>
+          <Text style={[styles.helpText, { marginTop: 8 }]}>服務狀態：{bluetoothStateText}　已接收工作：{props.bluetoothBridgeStatus.receivedCount}</Text>
+          {props.settings.virtualPrinterBluetoothEnabled !== false ? <Text style={{ color: props.bluetoothBridgeStatus.actualBluetoothName === props.bluetoothIdentity ? "#16804A" : "#B42318", fontSize: 13, marginTop: 5 }}>Android 系統實際藍牙名稱：{props.bluetoothBridgeStatus.actualBluetoothName || "尚未取得"}{props.bluetoothBridgeStatus.actualBluetoothName !== props.bluetoothIdentity ? `。請至「設定 ＞ 關於平板 ＞ 裝置名稱」手動改為 ${props.bluetoothIdentity}` : ""}</Text> : null}
+          {props.settings.virtualPrinterTcpEnabled !== false ? <Text style={styles.helpText}>TCP 9100 位址：{props.bluetoothBridgeStatus.localIp ? `${props.bluetoothBridgeStatus.localIp}:9100` : "尚未取得本機區網 IP"}</Text> : null}
           {props.bluetoothBridgeStatus.error ? <Text style={{ color: "#B42318", fontSize: 13, marginTop: 6 }}>{props.bluetoothBridgeStatus.error}</Text> : null}
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onStartBluetoothBridge}><Text style={styles.outlineButtonText}>{props.bluetoothBridgeBusy ? "處理中…" : "啟動／套用名稱"}</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onRequestBluetoothDiscoverability}><Text style={styles.outlineButtonText}>請求可搜尋 300 秒</Text></Pressable>
@@ -2094,8 +2145,9 @@ function GeneralSettingsModal(props: {
   visible: boolean; onClose: () => void; autoAcceptOrders: boolean; setAutoAcceptOrders: (value: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   invoicePrinterSettings: InvoicePrinterSettings; setInvoicePrinterSettings: (updater: (current: InvoicePrinterSettings) => InvoicePrinterSettings) => void;
+  settings: EngineerConfig; onSettingsChange: (patch: Partial<EngineerConfig>) => void;
   onSavePrinterSettings: () => Promise<boolean>; onTestProfile: (profile: PrinterProfile) => Promise<void>;
-  onTestInvoicePrinter: () => Promise<void>;
+  onTestInvoicePrinter: () => Promise<void>; onTestDeliveryPrinter: () => Promise<void>;
 }) {
   const [expandedId, setExpandedId] = useState<PrinterProfile["id"] | null>(null);
   const [scanningId, setScanningId] = useState<PrinterProfile["id"] | null>(null);
@@ -2108,12 +2160,19 @@ function GeneralSettingsModal(props: {
   const [invoiceDevices, setInvoiceDevices] = useState<PrinterDevice[]>([]);
   const [invoiceStatus, setInvoiceStatus] = useState("");
   const [invoiceTestBusy, setInvoiceTestBusy] = useState(false);
+  const [deliveryExpanded, setDeliveryExpanded] = useState(false);
+  const [deliveryScanning, setDeliveryScanning] = useState(false);
+  const [deliveryDevices, setDeliveryDevices] = useState<PrinterDevice[]>([]);
+  const [deliveryStatus, setDeliveryStatus] = useState("");
+  const [deliveryTestBusy, setDeliveryTestBusy] = useState(false);
   useEffect(() => {
     const profiles = props.printerSettings.profiles || migratePrinterProfiles(props.printerSettings);
     setEnabledProfiles(profiles);
     if (props.visible && !props.printerSettings.profiles) props.setPrinterSettings((current) => ({ ...current, profiles }));
   }, [props.visible, props.printerSettings.profiles]);
   const profiles = props.printerSettings.profiles || enabledProfiles;
+  const deliverySettings: DeliveryPrinterSettings = { ...DEFAULT_DELIVERY_PRINTER, ...(props.settings.deliveryPrinter || {}) };
+  const updateDeliveryPrinter = (patch: Partial<DeliveryPrinterSettings>) => props.onSettingsChange({ deliveryPrinter: { ...deliverySettings, ...patch } });
   const profileOf = (id: PrinterProfile["id"]) => profiles.find((profile) => profile.id === id) || emptyPrinterProfiles().find((profile) => profile.id === id)!;
   const updateProfile = (id: PrinterProfile["id"], patch: Partial<PrinterProfile>) => {
     props.setPrinterSettings((current) => {
@@ -2184,6 +2243,42 @@ function GeneralSettingsModal(props: {
     catch (error) { setInvoiceStatus(`發票測試列印未送出：${errorText(error)}`); }
     finally { setInvoiceTestBusy(false); }
   };
+  const scanDeliveryPrinter = async () => {
+    setDeliveryScanning(true);
+    try {
+      if (deliverySettings.connection === "network") {
+        const result = await scanNetworkPrinters();
+        setDeliveryDevices(result.devices || []);
+        setDeliveryStatus(result.devices?.length ? `區網找到 ${result.devices.length} 個 9100 埠回應裝置。` : "未找到網口設備；可手動輸入 IP 位址。");
+      } else {
+        const result = deliverySettings.connection === "bluetooth-spp" ? await listPairedPrinters() : await scanUsbPrinters();
+        setDeliveryDevices(result.devices || []);
+        setDeliveryStatus(result.devices?.length ? `找到 ${result.devices.length} 台裝置，選取後只保存至外送印表機設定。` : "未找到設備；請配對藍牙或插入 USB 印表機後重試。");
+      }
+    } catch (error) { setDeliveryStatus(`搜尋失敗：${errorText(error)}`); }
+    finally { setDeliveryScanning(false); }
+  };
+  const selectDeliveryPrinter = async (device: PrinterDevice) => {
+    try {
+      if (deliverySettings.connection === "usb" && !(await requestPrinterUsbPermission(device.id))) throw new Error("USB 權限未授予");
+      updateDeliveryPrinter(deliverySettings.connection === "network"
+        ? { host: device.address || device.id, port: 9100, printerName: device.name }
+        : deliverySettings.connection === "usb"
+          ? { usbDeviceId: device.id, printerName: device.name }
+          : { bluetoothAddress: device.address || device.id, printerName: device.name });
+      setDeliveryStatus(`已選取 ${device.name}；請保存設定。`);
+    } catch (error) { setDeliveryStatus(`設備權限失敗：${errorText(error)}`); }
+  };
+  const saveDeliveryPrinter = async () => {
+    try { await props.onSavePrinterSettings(); setDeliveryStatus("外送平台實體印表機設定已保存，與內部出單機設定分開。"); }
+    catch (error) { setDeliveryStatus(`保存失敗：${errorText(error)}`); }
+  };
+  const testDeliveryPrinter = async () => {
+    setDeliveryTestBusy(true);
+    try { await props.onSavePrinterSettings(); await props.onTestDeliveryPrinter(); setDeliveryStatus("外送測試收據已送至設定的實體印表機傳輸通道；請確認實際出紙。"); }
+    catch (error) { setDeliveryStatus(`測試列印未送出：${errorText(error)}`); }
+    finally { setDeliveryTestBusy(false); }
+  };
   const renderCard = (id: PrinterProfile["id"]) => {
     const profile = profileOf(id);
     const name = selectedName(profile);
@@ -2242,6 +2337,32 @@ function GeneralSettingsModal(props: {
           <Text style={styles.helpText}>「測試」會補印最近一張真實已開立發票，不另開新票。需供應商回傳有效雙 QR 與條碼資料；ECPay Issue 若未回傳 POS 授權列印資料，系統會拒印而不造假。</Text>
           <Pressable style={[styles.secondaryWide, invoiceTestBusy && styles.disabledButton]} disabled={invoiceTestBusy} onPress={() => void testInvoicePrinter()}><Text style={styles.secondaryText}>{invoiceTestBusy ? "正在送印…" : "測試專用印表機（補印最近已開立發票）"}</Text></Pressable>
           <Pressable style={styles.primaryButton} onPress={() => void saveInvoicePrinter()}><Text style={styles.primaryButtonText}>保存電子發票印表機</Text></Pressable>
+        </View> : null}
+      </View>
+      <View style={extraStyles.printerSummaryCard}>
+        <View style={extraStyles.printerSummaryHeader}>
+          <View style={{ flex: 1 }}><Text style={styles.operationLabel}>外送平台打印機（實體輸出設定）</Text><Text style={styles.helpText}>{deliverySettings.printerName || (deliverySettings.connection === "network" ? deliverySettings.host : deliverySettings.connection === "usb" ? deliverySettings.usbDeviceId : deliverySettings.bluetoothAddress) || "尚未連接"}・{deliverySettings.enabled ? "已啟用" : "未啟用"}</Text></View>
+          <Pressable style={extraStyles.printerConfigureButton} onPress={() => setDeliveryExpanded((value) => !value)}><Text style={styles.outlineButtonText}>{deliveryExpanded ? "收合" : "設定／變更"}</Text></Pressable>
+        </View>
+        {deliveryExpanded ? <View style={extraStyles.printerExpanded}>
+          <Text style={styles.helpText}>設定獨立儲存在 deliveryPrinter。實際訂單派送只適用於已可信辨識並進入小助手訂單流程的訂單；接收器 OCR 不會自行建立帳務。</Text>
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: deliverySettings.enabled }} onPress={() => updateDeliveryPrinter({ enabled: !deliverySettings.enabled })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用外送平台實體印表機</Text><Text style={styles.outlineButtonText}>{deliverySettings.enabled ? "開啟" : "關閉"}</Text></Pressable>
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: deliverySettings.shareInvoicePrinter }} onPress={() => updateDeliveryPrinter({ shareInvoicePrinter: !deliverySettings.shareInvoicePrinter })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>與電子發票專用打印機共用同一台出單機</Text><Text style={styles.outlineButtonText}>{deliverySettings.shareInvoicePrinter ? "共用" : "不共用"}</Text></Pressable>
+          {deliverySettings.shareInvoicePrinter ? <Text style={styles.helpText}>勾選後使用上方電子發票印表機連線參數；電子發票本身的版模與列印流程不變。</Text> : <>
+            <Text style={styles.helpText}>連線方式</Text>
+            <View style={extraStyles.modeChoiceRow}>{([{ connection: "bluetooth-spp", label: "藍牙 SPP" }, { connection: "usb", label: "USB／OTG" }, { connection: "network", label: "網口 TCP/IP" }] as const).map((option) => <Pressable key={option.connection} onPress={() => updateDeliveryPrinter({ connection: option.connection, printerName: "" })} style={[extraStyles.modeChoice, deliverySettings.connection === option.connection && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, deliverySettings.connection === option.connection && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View>
+            {deliverySettings.connection === "network" ? <>
+              <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>外送印表機 IPv4 位址</Text><TextInput style={styles.input} value={deliverySettings.host} onChangeText={(value) => updateDeliveryPrinter({ host: value, printerName: "" })} autoCapitalize="none" autoCorrect={false} keyboardType="decimal-pad" placeholder="192.168.1.80" /></View><View style={extraStyles.portField}><Text style={styles.helpText}>Port</Text><TextInput style={styles.input} value={String(deliverySettings.port || 9100)} onChangeText={(value) => updateDeliveryPrinter({ port: Math.max(1, Math.min(65535, Number(value.replace(/\D/g, "")) || 9100)) })} keyboardType="number-pad" /></View></View>
+              <Pressable style={styles.outlineButton} disabled={deliveryScanning} onPress={() => void scanDeliveryPrinter()}><Text style={styles.outlineButtonText}>{deliveryScanning ? "掃描區網印表機中…" : "掃描區網 9100 印表機"}</Text></Pressable>
+              {deliveryDevices.map((device) => <Pressable key={device.id} onPress={() => void selectDeliveryPrinter(device)} style={extraStyles.deviceChoice}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}:9100</Text></Pressable>)}
+            </> : <>
+              <Pressable style={styles.outlineButton} disabled={deliveryScanning} onPress={() => void scanDeliveryPrinter()}><Text style={styles.outlineButtonText}>{deliveryScanning ? "搜尋設備中…" : deliverySettings.connection === "usb" ? "偵測 USB 設備並請求權限" : "搜尋已配對藍牙設備"}</Text></Pressable>
+              {deliveryDevices.map((device) => <Pressable key={device.id} onPress={() => void selectDeliveryPrinter(device)} style={extraStyles.deviceChoice}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}{device.hasPermission === false ? "・需授權" : ""}</Text></Pressable>)}
+            </>}
+          </>}
+          {deliveryStatus ? <Text style={styles.testResult}>{deliveryStatus}</Text> : null}
+          <Pressable style={styles.primaryButton} onPress={() => void saveDeliveryPrinter()}><Text style={styles.primaryButtonText}>保存外送印表機設定</Text></Pressable>
+          <Pressable style={[styles.secondaryWide, deliveryTestBusy && styles.disabledButton]} disabled={deliveryTestBusy} onPress={() => void testDeliveryPrinter()}><Text style={styles.secondaryText}>{deliveryTestBusy ? "測試列印中…" : "測試列印外送收據"}</Text></Pressable>
         </View> : null}
       </View>
       <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>完成</Text></Pressable></View>
