@@ -452,7 +452,10 @@ class BluetoothPrinterBridgeService : Service() {
     val observedClass = runCatching {
       val getter = BluetoothAdapter::class.java.getMethod("getBluetoothClass")
       val bluetoothClass = getter.invoke(adapter) ?: return@runCatching null
-      bluetoothClass.javaClass.getMethod("getDeviceClass").invoke(bluetoothClass) as? Int
+      val deviceClass = bluetoothClass.javaClass.getMethod("getDeviceClass").invoke(bluetoothClass) as? Int ?: return@runCatching null
+      val hasRenderingService = bluetoothClass.javaClass.getMethod("hasService", Int::class.javaPrimitiveType!!)
+        .invoke(bluetoothClass, 0x040000) as? Boolean ?: false
+      if (hasRenderingService) deviceClass or 0x040000 else deviceClass
     }.onFailure { error -> errors += "readback:${error.javaClass.simpleName}:${error.message.orEmpty()}" }.getOrNull()
     val spoofed = observedClass == expectedClass
     if (!spoofed) errors += "readback_mismatch:${observedClass?.let { "0x${it.toString(16)}" } ?: "unavailable"}"
