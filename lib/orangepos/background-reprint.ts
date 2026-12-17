@@ -1,7 +1,8 @@
 import { ToastAndroid } from "react-native";
 import type { DeliveryPrinterSettings, InvoicePrinterSettings, LabelPrinterSettings, PrinterSettings, RemoteOrder } from "./native";
 import { OrangePOSNative } from "./native";
-import { printConfiguredOrder } from "./printing";
+import { printConfiguredOrder, printerTarget } from "./printing";
+import { printRawBatch } from "./printer";
 import { invoicePrintFailure, sendInvoiceProof } from "./invoice-proof";
 import { cacheOrderHistory } from "./order-history-cache";
 import { enqueueFailedPrint } from "./print-queue";
@@ -30,6 +31,7 @@ function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinte
 
 const ACTION_TEST_DELIVERY = "com.orangepos.nativehelper.ACTION_TEST_DELIVERY";
 const ACTION_PRINT_CAPTURE = "com.orangepos.nativehelper.ACTION_PRINT_CAPTURE";
+const ACTION_PRINT_VIRTUAL_TEST = "com.orangepos.nativehelper.ACTION_PRINT_VIRTUAL_TEST";
 
 function notify(message: string) {
   try { ToastAndroid.show(message, ToastAndroid.SHORT); } catch { /* Headless UI feedback is best-effort. */ }
@@ -37,6 +39,21 @@ function notify(message: string) {
 
 export async function runBackgroundReprint(taskData?: { action?: string; orderJson?: string }): Promise<void> {
   const native = OrangePOSNative;
+  if (taskData?.action === ACTION_PRINT_VIRTUAL_TEST) {
+    const config = await native.getEngineerConfig();
+    const printer: PrinterSettings = {
+      ...DEFAULT_PRINTER,
+      ...(config.printer || {}),
+      labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
+    };
+    const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter, true);
+    const payload = "\u001b@\u001ba\u0001[連線測試成功]\n橘點外送虛擬印表機已就緒\n\n\n\u001d\u0056\u0000";
+    const results = await printRawBatch([{ id: `virtual-printer-test-${Date.now()}`, payload, profile: printerTarget(outputPrinter, "receipt", outputPrinter.paperWidth) }]);
+    const failed = results.find((result) => !result.success);
+    if (failed) throw new Error(failed.error || "外送平台印表機提示條傳輸失敗。");
+    notify("連線測試提示條已送至外送平台印表機通道；請確認實際出紙。未建立訂單、營業額或 TSPL 標籤。");
+    return;
+  }
   if (taskData?.action === ACTION_PRINT_CAPTURE) {
     let captured: { id?: string; nativePrintPending?: boolean; reprintFlag?: boolean; platform?: string; platformOrderId?: string; captureFingerprint?: string; autoCaptureEligible?: boolean; customerName?: string; cutleryRequired?: boolean; historicalReprint?: boolean; total?: number; totalEstimated?: boolean; amountAvailable?: boolean; capturedText?: string; rawAccessibilityNodes?: RemoteOrder["rawAccessibilityNodes"]; items?: RemoteOrder["items"]; note?: string };
     try { captured = JSON.parse(taskData.orderJson || "") as typeof captured; }

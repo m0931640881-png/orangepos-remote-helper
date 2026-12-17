@@ -142,15 +142,15 @@ class BluetoothPrinterBridgeService : Service() {
   private fun acceptLoop(token: Long, identity: String) {
     val adapter = BluetoothAdapter.getDefaultAdapter()
     if (adapter == null) {
-      updateState(this, "error", identity, "bluetooth_not_supported")
-      stopSelf()
+      updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_not_supported")
+      if (!tcpEnabled) stopSelf()
       return
     }
     try {
       requireConnectPermission()
       if (!adapter.isEnabled) {
-        updateState(this, "error", identity, "bluetooth_disabled")
-        stopSelf()
+        updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_disabled")
+        if (!tcpEnabled) stopSelf()
         return
       }
       if (adapter.name != identity) runCatching { adapter.setName(identity) }
@@ -167,7 +167,7 @@ class BluetoothPrinterBridgeService : Service() {
             dispatchConnection(socket) { receiveConnection(socket, identity) }
           }
         } catch (error: SecurityException) {
-          updateState(this, "error", identity, "bluetooth_permission_revoked")
+          updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_permission_revoked")
           Log.e(TAG, "Bluetooth permission revoked while accepting SPP", error)
           return
         } catch (error: IOException) {
@@ -182,12 +182,12 @@ class BluetoothPrinterBridgeService : Service() {
         if (running && generation.get() == token) Thread.sleep(REOPEN_DELAY_MS)
       }
     } catch (error: SecurityException) {
-      updateState(this, "error", identity, "bluetooth_permission_missing")
+      updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_permission_missing")
       Log.e(TAG, "Missing Bluetooth permissions", error)
     } catch (error: InterruptedException) {
       Thread.currentThread().interrupt()
     } catch (error: Exception) {
-      updateState(this, "error", identity, error.message ?: "listener_failed")
+      updateState(this, if (tcpEnabled) "listening" else "error", identity, error.message ?: "listener_failed")
       Log.e(TAG, "Unable to start SPP listener", error)
     }
   }
@@ -366,11 +366,13 @@ class BluetoothPrinterBridgeService : Service() {
               jobBuffer.reset(); flushFuture?.cancel(false); updateState(this, "error", identity, "receipt_exceeded_2mb")
             } else {
               jobBuffer.write(filtered.printData)
-              flushFuture?.cancel(false)
-              flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
-              if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
+              if (BluetoothReceiptDecoder.hasReceiptContent(jobBuffer.toByteArray())) {
                 flushFuture?.cancel(false)
-                flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
+                flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
+                if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
+                  flushFuture?.cancel(false)
+                  flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
+                }
               }
             }
           }
@@ -428,11 +430,13 @@ class BluetoothPrinterBridgeService : Service() {
                 updateState(this, "error", identity, "receipt_exceeded_2mb")
               } else {
                 jobBuffer.write(filtered.printData)
-                flushFuture?.cancel(false)
-                flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
-                if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
+                if (BluetoothReceiptDecoder.hasReceiptContent(jobBuffer.toByteArray())) {
                   flushFuture?.cancel(false)
-                  flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
+                  flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
+                  if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
+                    flushFuture?.cancel(false)
+                    flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
+                  }
                 }
               }
             }
@@ -457,6 +461,7 @@ class BluetoothPrinterBridgeService : Service() {
       if (buffer.size() == 0) return
       buffer.toByteArray().also { buffer.reset() }
     }
+    if (!BluetoothReceiptDecoder.hasReceiptContent(raw)) return
     try {
       val decoded = BluetoothReceiptDecoder.decode(raw, recognizer)
       val json = decoded.toJson(identity)
@@ -468,6 +473,12 @@ class BluetoothPrinterBridgeService : Service() {
         .putString(KEY_ERROR, "")
         .apply()
       updateState(this, "listening", identity, "")
+      if (decoded.items.isEmpty() && decoded.amount == null &&
+        Regex("\\bTEST(?:\\s+PRINT)?\\b|測試", RegexOption.IGNORE_CASE).containsMatchIn(decoded.rawText)) {
+        val dispatched = NotificationReprintReceiver.dispatchVirtualPrinterTest(this)
+        Log.i(TAG, "Virtual printer connection-test strip dispatch accepted=$dispatched; no order, sales, invoice, or labels created")
+        return
+      }
       if (decoded.autoCaptureEligible && decoded.platform != null) {
         val amountAvailable = decoded.amount?.let { it.isFinite() && it >= 0.0 } == true
         val itemTotal = decoded.items.sumOf { item ->
@@ -650,11 +661,11 @@ class BluetoothPrinterBridgeService : Service() {
       if (identity !in ALLOWED_IDENTITIES) return mapOf("ok" to false, "error" to "unsupported_identity")
       if (!useBluetooth && !useTcp) return mapOf("ok" to false, "error" to "no_transport_enabled")
       val adapter = if (useBluetooth) BluetoothAdapter.getDefaultAdapter() else null
-      if (useBluetooth && adapter == null) return mapOf("ok" to false, "error" to "bluetooth_not_supported")
-      if (useBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+      if (useBluetooth && adapter == null && !useTcp) return mapOf("ok" to false, "error" to "bluetooth_not_supported")
+      if (useBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED && !useTcp) {
         return mapOf("ok" to false, "error" to "bluetooth_connect_permission_missing")
       }
-      if (useBluetooth && adapter?.isEnabled != true) return mapOf("ok" to false, "error" to "bluetooth_disabled")
+      if (useBluetooth && adapter?.isEnabled != true && !useTcp) return mapOf("ok" to false, "error" to "bluetooth_disabled")
       return try {
         if (useBluetooth && adapter?.name != identity) runCatching { adapter?.setName(identity) }
         updateState(context, "starting", identity, "")

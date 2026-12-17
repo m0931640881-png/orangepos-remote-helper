@@ -1517,6 +1517,27 @@ export default function HomeScreen() {
     finally { setBluetoothBridgeBusy(false); }
   };
 
+  const selectBluetoothIdentity = async (identity: NonNullable<EngineerConfig["virtualPrinterIdentity"]>) => {
+    if (bluetoothBridgeBusy) return;
+    setBluetoothIdentity(identity);
+    setBluetoothBridgeBusy(true);
+    try {
+      const native = await loadNativeBridge();
+      const current = await native.getEngineerConfig();
+      const useBluetooth = current.virtualPrinterBluetoothEnabled !== false;
+      const useTcp = current.virtualPrinterTcpEnabled !== false;
+      const saved = await native.saveEngineerConfig({ ...current, virtualPrinterIdentity: identity });
+      if (!saved.saved) throw new Error("白名單名稱未能永久保存");
+      setConfig((config) => ({ ...config, virtualPrinterIdentity: identity }));
+      if (bluetoothBridgeStatus.state === "stopped" || (!useBluetooth && !useTcp)) return;
+      const started = await native.startBluetoothPrinterBridge(identity, useBluetooth, useTcp);
+      if (!started.ok) throw new Error(started.detail || started.error || "虛擬印表機 listener 重啟失敗");
+      setBluetoothBridgeStatus(await native.getBluetoothPrinterBridgeStatus());
+    } catch (error) {
+      Alert.alert("白名單切換失敗", errorText(error));
+    } finally { setBluetoothBridgeBusy(false); }
+  };
+
   const requestBluetoothDiscoverability = async () => {
     setBluetoothBridgeBusy(true);
     try {
@@ -1544,7 +1565,7 @@ export default function HomeScreen() {
     operationMode, setOperationMode,
     onOpenBatterySettings: () => void openBatterySettings(),
     batteryReady: batteryUnrestricted,
-    bluetoothIdentity, setBluetoothIdentity, bluetoothBridgeStatus, setBluetoothBridgeStatus, bluetoothBridgeBusy,
+    bluetoothIdentity, setBluetoothIdentity, onSelectBluetoothIdentity: selectBluetoothIdentity, bluetoothBridgeStatus, setBluetoothBridgeStatus, bluetoothBridgeBusy,
     onStartBluetoothBridge: () => void startBluetoothBridge(), onStopBluetoothBridge: () => void stopBluetoothBridge(), onRequestBluetoothDiscoverability: () => void requestBluetoothDiscoverability(),
     panelModules: engineerModuleSelection, onTogglePanelModule: toggleEngineerPanelModule,
     printerReady: (printerSettings.profiles || []).some((profile) => profile.enabled),
@@ -1988,7 +2009,7 @@ function EngineerModal(props: {
   panelModules: EngineerModuleSelection; onTogglePanelModule: (key: EngineerModuleKey) => void;
   onOpenBatterySettings: () => void;
   batteryReady: boolean; printerReady: boolean; onOpenPrinterSettings: () => void;
-  bluetoothIdentity: string; setBluetoothIdentity: (identity: string) => void; bluetoothBridgeStatus: BluetoothPrinterBridgeStatus; setBluetoothBridgeStatus: (status: BluetoothPrinterBridgeStatus) => void; bluetoothBridgeBusy: boolean;
+  bluetoothIdentity: string; setBluetoothIdentity: (identity: string) => void; onSelectBluetoothIdentity: (identity: NonNullable<EngineerConfig["virtualPrinterIdentity"]>) => void; bluetoothBridgeStatus: BluetoothPrinterBridgeStatus; setBluetoothBridgeStatus: (status: BluetoothPrinterBridgeStatus) => void; bluetoothBridgeBusy: boolean;
   onStartBluetoothBridge: () => void; onStopBluetoothBridge: () => void; onRequestBluetoothDiscoverability: () => void;
   deliveryBigOrderThreshold: string; setDeliveryBigOrderThreshold: (value: string) => void;
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
@@ -2089,7 +2110,7 @@ function EngineerModal(props: {
           <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.virtualPrinterBluetoothEnabled !== false }} onPress={() => props.onSettingsChange({ virtualPrinterBluetoothEnabled: props.settings.virtualPrinterBluetoothEnabled === false })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用藍牙 SPP 接收</Text><Text style={styles.outlineButtonText}>{props.settings.virtualPrinterBluetoothEnabled === false ? "關閉" : "開啟"}</Text></Pressable>
           <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.virtualPrinterTcpEnabled !== false }} onPress={() => props.onSettingsChange({ virtualPrinterTcpEnabled: props.settings.virtualPrinterTcpEnabled === false })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用 Wi‑Fi 網口 TCP 9100</Text><Text style={styles.outlineButtonText}>{props.settings.virtualPrinterTcpEnabled === false ? "關閉" : "開啟"}</Text></Pressable>
           <Text style={styles.label}>藍牙名稱（白名單）</Text>
-          <View style={extraStyles.modeChoiceRow}>{BLUETOOTH_BRIDGE_IDENTITIES.map((identity) => <Pressable key={identity} accessibilityRole="button" accessibilityState={{ selected: props.bluetoothIdentity === identity }} onPress={() => props.setBluetoothIdentity(identity)} style={[extraStyles.modeChoice, props.bluetoothIdentity === identity && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.bluetoothIdentity === identity && extraStyles.modeChoiceTextActive]}>{identity}</Text></Pressable>)}</View>
+          <View style={extraStyles.modeChoiceRow}>{BLUETOOTH_BRIDGE_IDENTITIES.map((identity) => <Pressable key={identity} accessibilityRole="button" accessibilityState={{ selected: props.bluetoothIdentity === identity }} onPress={() => props.onSelectBluetoothIdentity(identity)} style={[extraStyles.modeChoice, props.bluetoothIdentity === identity && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.bluetoothIdentity === identity && extraStyles.modeChoiceTextActive]}>{identity}</Text></Pressable>)}</View>
           <Text style={[styles.helpText, { marginTop: 8 }]}>服務狀態：{bluetoothStateText}　已接收工作：{props.bluetoothBridgeStatus.receivedCount}</Text>
           {props.settings.virtualPrinterBluetoothEnabled !== false ? <Text style={{ color: props.bluetoothBridgeStatus.actualBluetoothName === props.bluetoothIdentity ? "#16804A" : "#B42318", fontSize: 13, marginTop: 5 }}>Android 系統實際藍牙名稱：{props.bluetoothBridgeStatus.actualBluetoothName || "尚未取得"}{props.bluetoothBridgeStatus.actualBluetoothName !== props.bluetoothIdentity ? `。請至「設定 ＞ 關於平板 ＞ 裝置名稱」手動改為 ${props.bluetoothIdentity}` : ""}</Text> : null}
           {props.settings.virtualPrinterTcpEnabled !== false ? <>

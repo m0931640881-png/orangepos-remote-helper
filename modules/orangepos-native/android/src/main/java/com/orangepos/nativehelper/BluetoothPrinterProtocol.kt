@@ -1,6 +1,9 @@
 package com.orangepos.nativehelper
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognizer
@@ -33,7 +36,7 @@ internal class EscPosStatusFilter {
           if (remaining < 2) true else if ((data[i + 1].toInt() and 0xff) == 0x04 && remaining < 3) true else false
         }
         b0 == 0x1d -> remaining < 2 || ((data[i + 1].toInt() and 0xff) == 0x61 && remaining < 3)
-        b0 == 0x1b -> remaining < 2 || ((data[i + 1].toInt() and 0xff) == 0x06 && remaining < 3)
+        b0 == 0x1b -> remaining < 2 || ((data[i + 1].toInt() and 0xff) in setOf(0x06, 0x1e) && remaining < 3)
         else -> false
       }
       if (possiblePrefix) break
@@ -46,18 +49,27 @@ internal class EscPosStatusFilter {
             i += 3
             continue
           }
+          b0 == 0x1b && b1 == 0x1e && b2 == 0x61 -> {
+            replies += STAR_READY_STATUS
+            i += 3
+            continue
+          }
           b0 == 0x1d && b1 == 0x61 -> {
             replies += byteArrayOf(0x14, 0x00, 0x00, 0x0f)
             i += 3
             continue
           }
           b0 == 0x1b && b1 == 0x06 && b2 == 0x01 -> {
-            // Star general-use status v1: 7 bytes (0F header, 02 version, 5 clear status bytes).
-            replies += byteArrayOf(0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00)
+            replies += STAR_READY_STATUS
             i += 3
             continue
           }
         }
+      }
+      if (remaining >= 2 && b0 == 0x1b && (data[i + 1].toInt() and 0xff) == 0x76) {
+        replies += byteArrayOf(0x00)
+        i += 2
+        continue
       }
       print.write(data[i].toInt())
       i++
@@ -67,7 +79,14 @@ internal class EscPosStatusFilter {
   }
 
   @Synchronized
-  fun drainPending(): ByteArray = pending.also { pending = ByteArray(0) }
+  fun drainPending(): ByteArray {
+    pending = ByteArray(0)
+    return ByteArray(0)
+  }
+
+  private companion object {
+    val STAR_READY_STATUS = byteArrayOf(0x23, 0x86.toByte(), 0, 0, 0, 0, 0, 0, 0)
+  }
 }
 
 internal data class DecodedBluetoothReceipt(
@@ -109,21 +128,24 @@ internal data class DecodedBluetoothReceipt(
 internal object BluetoothReceiptDecoder {
   private const val MAX_RASTER_SIDE = 4096
   private const val MAX_RASTER_PIXELS = 8_000_000L
+  private const val OCR_BORDER_PX = 24
   private const val MAX_RECEIPT_TEXT_CHARS = 24_000
 
   fun decode(raw: ByteArray, recognizer: TextRecognizer?): DecodedBluetoothReceipt {
     val decoded = decodeEscPos(raw)
     val candidates = decodeTextCandidates(decoded.textBytes)
     val ocrAvailable = recognizer != null
-    val ocrText = if (recognizer == null) "" else decoded.bitmaps.mapNotNull { bitmap ->
-      try {
-        Tasks.await(recognizer.process(InputImage.fromBitmap(bitmap, 0)), 8, TimeUnit.SECONDS).text
-      } catch (_: Exception) {
-        null
-      } finally {
-        runCatching { bitmap.recycle() }
-      }
-    }.joinToString("\n")
+    val combinedBitmap = if (recognizer == null) {
+      decoded.bitmaps.forEach { runCatching { it.recycle() } }
+      null
+    } else composeRasterImages(decoded.bitmaps)
+    val ocrText = if (recognizer == null || combinedBitmap == null) "" else try {
+      Tasks.await(recognizer.process(InputImage.fromBitmap(combinedBitmap, 0)), 8, TimeUnit.SECONDS).text
+    } catch (_: Exception) {
+      ""
+    } finally {
+      runCatching { combinedBitmap.recycle() }
+    }
     val text = sequenceOf(candidates.firstOrNull().orEmpty(), ocrText)
       .filter { it.isNotBlank() }.joinToString("\n").take(MAX_RECEIPT_TEXT_CHARS)
     // Prefer native text when present; otherwise parse offline OCR text. Never merge both
@@ -179,11 +201,94 @@ internal object BluetoothReceiptDecoder {
     return false
   }
 
+  /** Visible text or a complete raster payload; printer setup/status controls are not jobs. */
+  fun hasReceiptContent(data: ByteArray): Boolean {
+    var i = 0
+    while (i < data.size) {
+      val b = u8(data[i])
+      if (b == 0x1d && i + 7 < data.size && u8(data[i + 1]) == 0x76 && u8(data[i + 2]) == 0x30) {
+        val widthBytes = u8(data[i + 4]) + (u8(data[i + 5]) shl 8)
+        val height = u8(data[i + 6]) + (u8(data[i + 7]) shl 8)
+        if (widthBytes > 0 && height > 0 && i.toLong() + 8L + widthBytes.toLong() * height <= data.size) return true
+        i++
+        continue
+      }
+      if (b == 0x1b && i + 4 < data.size && u8(data[i + 1]) == 0x2a) {
+        val mode = u8(data[i + 2])
+        val width = u8(data[i + 3]) + (u8(data[i + 4]) shl 8)
+        val bandHeight = if (mode == 0 || mode == 1) 8 else if (mode == 32 || mode == 33) 24 else 0
+        if (bandHeight > 0 && width > 0 && i.toLong() + 5L + width.toLong() * (bandHeight / 8) <= data.size) return true
+        i++
+        continue
+      }
+      if (b == 0x1b) {
+        if (i + 1 >= data.size) break
+        val skip = when (u8(data[i + 1])) {
+          0x21, 0x45, 0x47, 0x4d, 0x2d, 0x33, 0x74, 0x20, 0x64, 0x4a -> 3
+          0x70 -> 5
+          0x24, 0x5c -> 4
+          else -> 2
+        }
+        i = (i + skip).coerceAtMost(data.size)
+        continue
+      }
+      if (b == 0x1d) {
+        if (i + 1 >= data.size) break
+        val skip = when (u8(data[i + 1])) {
+          0x21, 0x42, 0x48, 0x68, 0x77, 0x61, 0x6b -> 3
+          0x56 -> if (i + 2 < data.size && u8(data[i + 2]) in setOf(0x65, 0x66)) 4 else 3
+          else -> 2
+        }
+        i = (i + skip).coerceAtMost(data.size)
+        continue
+      }
+      if (b >= 0x20 && b != 0x7f) return true
+      i++
+    }
+    return false
+  }
+
   private data class EscPosDecoded(val textBytes: ByteArray, val bitmaps: List<Bitmap>, val imageCount: Int)
+
+  /** Stack raster strips into one bounded, white-backed image for a single Chinese OCR pass. */
+  private fun composeRasterImages(images: List<Bitmap>): Bitmap? {
+    if (images.isEmpty()) return null
+    try {
+      val maxWidth = images.maxOf { it.width }.coerceAtLeast(1)
+      val totalHeight = images.sumOf { it.height.toLong() }.coerceAtLeast(1L)
+      val contentLimit = (MAX_RASTER_SIDE - OCR_BORDER_PX * 2).coerceAtLeast(1)
+      val bySide = minOf(contentLimit.toDouble() / maxWidth, contentLimit.toDouble() / totalHeight.toDouble(), 1.0)
+      val byPixels = kotlin.math.sqrt((MAX_RASTER_PIXELS * 0.95) / (maxWidth.toDouble() * totalHeight.toDouble()))
+      val scale = minOf(bySide, byPixels, 1.0).coerceAtLeast(0.0001)
+      val widths = images.map { (it.width * scale).toInt().coerceAtLeast(1) }
+      val heights = images.map { (it.height * scale).toInt().coerceAtLeast(1) }
+      val contentWidth = widths.maxOrNull() ?: return null
+      val contentHeight = heights.sum()
+      val width = contentWidth + OCR_BORDER_PX * 2
+      val height = contentHeight + OCR_BORDER_PX * 2
+      if (width > MAX_RASTER_SIDE || height > MAX_RASTER_SIDE || width.toLong() * height > MAX_RASTER_PIXELS) return null
+      val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      val canvas = Canvas(result)
+      canvas.drawColor(0xffffffff.toInt())
+      val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+      var top = OCR_BORDER_PX
+      images.forEachIndexed { index, image ->
+        val targetWidth = widths[index]
+        val targetHeight = heights[index]
+        canvas.drawBitmap(image, null, Rect(OCR_BORDER_PX, top, OCR_BORDER_PX + targetWidth, top + targetHeight), paint)
+        top += targetHeight
+      }
+      return result
+    } finally {
+      images.forEach { runCatching { it.recycle() } }
+    }
+  }
 
   private fun decodeEscPos(raw: ByteArray): EscPosDecoded {
     val text = ByteArrayOutputStream(raw.size)
     val images = mutableListOf<Bitmap>()
+    var imageCount = 0
+    var rasterPixels = 0L
     var i = 0
     while (i < raw.size) {
       val b = raw[i].toInt() and 0xff
@@ -193,7 +298,11 @@ internal object BluetoothReceiptDecoder {
         val size = widthBytes.toLong() * height
         val end = i.toLong() + 8L + size
         if (widthBytes in 1..(MAX_RASTER_SIDE / 8) && height in 1..MAX_RASTER_SIDE && size <= MAX_RASTER_PIXELS / 8 && end <= raw.size) {
-          decodeGsV0(raw, i + 8, widthBytes, height)?.let(images::add)
+          val pixels = widthBytes.toLong() * 8L * height
+          imageCount++
+          if (rasterPixels + pixels <= MAX_RASTER_PIXELS) {
+            decodeGsV0(raw, i + 8, widthBytes, height)?.let { bitmap -> images += bitmap; rasterPixels += pixels }
+          }
           i = end.toInt()
           continue
         }
@@ -206,7 +315,11 @@ internal object BluetoothReceiptDecoder {
         val size = width.toLong() * bytesPerColumn
         val end = i.toLong() + 5L + size
         if (bandHeight > 0 && width in 1..MAX_RASTER_SIDE && size <= MAX_RASTER_PIXELS / 8 && end <= raw.size) {
-          decodeEscStar(raw, i + 5, width, bandHeight)?.let(images::add)
+          val pixels = width.toLong() * bandHeight
+          imageCount++
+          if (rasterPixels + pixels <= MAX_RASTER_PIXELS) {
+            decodeEscStar(raw, i + 5, width, bandHeight)?.let { bitmap -> images += bitmap; rasterPixels += pixels }
+          }
           i = end.toInt()
           continue
         }
@@ -235,7 +348,7 @@ internal object BluetoothReceiptDecoder {
       else if (b == 0x0c) text.write(0x0a)
       i++
     }
-    return EscPosDecoded(text.toByteArray(), images, images.size)
+    return EscPosDecoded(text.toByteArray(), images, imageCount)
   }
 
   private fun decodeGsV0(raw: ByteArray, offset: Int, widthBytes: Int, height: Int): Bitmap? {
