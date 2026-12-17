@@ -76,6 +76,10 @@ class OrangePOSModule : Module() {
       LocalStore(context).markDeliverySnapshotPrintFailed(id)
     }
 
+    Function("markInvoicePrintResult") { id: String, status: String, error: String ->
+      LocalStore(context).markInvoicePrintResult(id, status, error)
+    }
+
     Function("notifyManualCapturePrintResult") { platform: String, platformOrderId: String, success: Boolean ->
       DeliveryOrderAccessibilityService.notifyManualCapturePrintResult(context, platform, platformOrderId, success)
     }

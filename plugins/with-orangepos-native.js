@@ -31,6 +31,20 @@ function withOrangePOSNative(config) {
         alias = { $: { 'android:name': aliasName } };
         aliases.push(alias);
       }
+      for (const component of [...(application.activity || []), ...aliases]) {
+        if (component === alias) continue;
+        const filters = component['intent-filter'] || [];
+        component['intent-filter'] = filters.filter((filter) => {
+          const actions = filter.action || [];
+          const categories = filter.category || [];
+          const hasLauncherCategory = categories.some((item) => item.$?.['android:name'] === 'android.intent.category.LAUNCHER');
+          if (!hasLauncherCategory) return true;
+          filter.category = categories.filter((item) => item.$?.['android:name'] !== 'android.intent.category.LAUNCHER');
+          filter.action = actions.filter((item) => item.$?.['android:name'] !== 'android.intent.action.MAIN');
+          return filter.action.length > 0 || filter.category.length > 0 || (filter.data || []).length > 0;
+        });
+        if (component['intent-filter'].length === 0) delete component['intent-filter'];
+      }
       Object.assign(alias.$, {
         'android:name': aliasName,
         'android:targetActivity': '.MainActivity',

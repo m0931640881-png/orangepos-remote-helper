@@ -20,6 +20,11 @@ internal object EInvoiceService {
   private const val TAG = "OrangePOSInvoice"
   private const val PREFS = "orangepos_remote_helper"
   private const val LEDGER = "invoice_issue_ledger"
+  private const val AMEGO_TEST_TAX_ID = "12345678"
+  private const val AMEGO_TEST_APP_KEY = "sUn49EvwtHcGjBLd2Grb"
+  private const val ECPAY_TEST_MERCHANT_ID = "2000132"
+  private const val ECPAY_TEST_HASH_KEY = "ejCk326UnaZWKisg"
+  private const val ECPAY_TEST_HASH_IV = "q9jcZX8Ib9LM8wYk"
 
   fun issueIfEnabled(context: Context, order: JSONObject): JSONObject {
     if (order.optBoolean("reprintFlag") || order.optBoolean("historicalReprint") || order.optBoolean("isHistoricalOrder")) {
@@ -40,7 +45,8 @@ internal object EInvoiceService {
         .put("invoiceError", previous.optString("message", ""))
         .put("invoice", previous.optJSONObject("invoice") ?: JSONObject.NULL)
     }
-    val credsOk = if (provider == "ecpay") listOf("ecpayMerchantId", "ecpayHashKey", "ecpayHashIV").all { config.optString(it).isNotBlank() }
+    val credsOk = if (env == "test") provider in setOf("amego", "ecpay")
+      else if (provider == "ecpay") listOf("ecpayMerchantId", "ecpayHashKey", "ecpayHashIV", "ecpaySellerTaxId").all { config.optString(it).isNotBlank() }
       else listOf("amegoSellerTaxId", "amegoAppKey").all { config.optString(it).isNotBlank() }
     if (!credsOk) return JSONObject(order.toString()).put("invoiceStatus", "disabled").put("invoiceError", "電子發票憑證未完整設定；未呼叫供應商。")
     val deliveryOrder = order.optString("serviceMode") == "delivery"
@@ -52,8 +58,21 @@ internal object EInvoiceService {
     ledger.put(id, JSONObject().put("status", "processing").put("startedAt", Instant.now().toString()).put("provider", provider))
     prefs.edit().putString(LEDGER, ledger.toString()).commit()
     return try {
-      val response = if (provider == "ecpay") issueEcpay(order, config, env) else issueAmego(order, config)
+      val providerConfig = credentialsFor(config, provider, env)
+      val response = if (provider == "ecpay") issueEcpay(order, providerConfig, env) else issueAmego(order, providerConfig, env)
       val invoice = JSONObject(response.toString()).put("provider", provider).put("issuedAt", response.optString("issuedAt", Instant.now().toString()))
+      val sellerTaxId = response.optString("sellerTaxId").ifBlank { providerConfig.optString(if (provider == "ecpay") "ecpaySellerTaxId" else "amegoSellerTaxId") }
+      invoice.put("sellerTaxId", sellerTaxId)
+        .put("storeName", config.optString("storeName", "橘點門市"))
+        .put("sellerAddress", config.optString("invoiceSellerAddress"))
+        .put("totalAmount", order.optDouble("total", 0.0))
+        .put("taxAmount", Math.round(order.optDouble("total", 0.0) * 5.0 / 105.0))
+        .put("salesAmount", order.optDouble("total", 0.0) - Math.round(order.optDouble("total", 0.0) * 5.0 / 105.0))
+        .put("items", JSONArray(order.optJSONArray("items")?.toString() ?: "[]"))
+      val hasOfficialQr = invoice.optString("leftQrString").isNotBlank() && invoice.optString("rightQrString").isNotBlank()
+      val printDataComplete = hasOfficialQr && sellerTaxId.matches(Regex("\\d{8}")) && config.optString("invoiceSellerAddress").isNotBlank() && invoice.optString("invoiceNumber").isNotBlank() && invoice.optString("randomCode").isNotBlank()
+      invoice.put("invoicePrintStatus", if (printDataComplete) "pending" else "blocked_missing_qr")
+      if (!printDataComplete) invoice.put("invoicePrintError", if (provider == "ecpay") "ECPay Issue 未回傳正式雙 QR 列印資料；未送印。需使用供應商核准的 POS 列印資料/API。" else "AMEGO 未回傳完整證明聯 QR／賣方統編；未送印。")
       val remaining = response.optInt("remainingInvoiceCount", config.optInt("invoiceRemaining", -1))
       if (remaining >= 0) { invoice.put("remainingInvoiceCount", remaining); config.put("invoiceRemaining", remaining) }
       val invoiceNumber = invoice.optString("invoiceNumber")
@@ -66,6 +85,8 @@ internal object EInvoiceService {
       ledger.put(id, JSONObject().put("status", "issued").put("provider", provider).put("invoice", invoice).put("issuedAt", Instant.now().toString()))
       prefs.edit().putString(LEDGER, ledger.toString()).commit()
       JSONObject(order.toString()).put("invoiceStatus", "issued").put("invoice", invoice)
+        .put("invoicePrintStatus", invoice.optString("invoicePrintStatus"))
+        .put("invoicePrintError", invoice.optString("invoicePrintError"))
     } catch (e: ProviderRejected) {
       ledger.put(id, JSONObject().put("status", "rejected").put("provider", provider).put("message", e.message ?: "服務商拒絕").put("updatedAt", Instant.now().toString()))
       prefs.edit().putString(LEDGER, ledger.toString()).commit()
@@ -87,8 +108,10 @@ internal object EInvoiceService {
     record.put("status", "voiding"); prefs.edit().putString(LEDGER, ledger.toString()).commit()
     return try {
       val provider = record.optString("provider", config.optString("invoiceProvider", "amego"))
-      if (provider == "ecpay") voidEcpay(invoice, config, config.optString("invoiceEnvironment", "test"), reason)
-      else voidAmego(invoice, config, reason)
+      val env = config.optString("invoiceEnvironment", "test")
+      val providerConfig = credentialsFor(config, provider, env)
+      if (provider == "ecpay") voidEcpay(invoice, providerConfig, env, reason)
+      else voidAmego(invoice, providerConfig, reason)
       record.put("status", "voided").put("voidedAt", Instant.now().toString()); prefs.edit().putString(LEDGER, ledger.toString()).commit()
       JSONObject().put("ok", true).put("invoiceStatus", "voided")
     } catch (e: Exception) {
@@ -109,6 +132,13 @@ internal object EInvoiceService {
   }
 
   private fun readLedger(prefs: android.content.SharedPreferences) = try { JSONObject(prefs.getString(LEDGER, "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+  private fun credentialsFor(config: JSONObject, provider: String, env: String): JSONObject {
+    val result = JSONObject(config.toString())
+    if (env != "test") return result
+    if (provider == "ecpay") return result.put("ecpayMerchantId", ECPAY_TEST_MERCHANT_ID)
+      .put("ecpayHashKey", ECPAY_TEST_HASH_KEY).put("ecpayHashIV", ECPAY_TEST_HASH_IV)
+    return result.put("amegoSellerTaxId", AMEGO_TEST_TAX_ID).put("amegoAppKey", AMEGO_TEST_APP_KEY)
+  }
   private fun ledgerResult(order: JSONObject, ledger: JSONObject, id: String, status: String, message: String, invoice: JSONObject?, prefs: android.content.SharedPreferences): JSONObject {
     ledger.put(id, JSONObject().put("status", status).put("message", message).put("updatedAt", Instant.now().toString()))
     prefs.edit().putString(LEDGER, ledger.toString()).commit()
@@ -163,7 +193,12 @@ internal object EInvoiceService {
     val outer = JSONObject().put("MerchantID", c.optString("ecpayMerchantId")).put("RqHeader", JSONObject().put("Timestamp", System.currentTimeMillis() / 1000)).put("Data", encEcpay(data, c))
     val response = post(url, outer.toString(), "application/json"); if (response.optInt("TransCode") != 1) throw ProviderRejected(response.optString("TransMsg", "ECPay transport rejected"))
     val result = decodeEcpay(response.optString("Data"), c); if (result.optInt("RtnCode") != 1) throw ProviderRejected(result.optString("RtnMsg", "ECPay rejected"))
-    return JSONObject().put("invoiceNumber", result.optString("InvoiceNo")).put("issuedAt", result.optString("InvoiceDate")).put("randomCode", result.optString("RandomNumber")).put("remainingInvoiceCount", result.optInt("RemainingAllowance", -1))
+    return JSONObject().put("invoiceNumber", result.optString("InvoiceNo")).put("issuedAt", result.optString("InvoiceDate")).put("randomCode", result.optString("RandomNumber"))
+      .put("barcodeString", result.optString("Barcode", result.optString("PosBarCode")))
+      .put("leftQrString", result.optString("QRCode_Left", result.optString("QRCodeLeft")))
+      .put("rightQrString", result.optString("QRCode_Right", result.optString("QRCodeRight")))
+      .put("sellerTaxId", result.optString("SellerIdentifier"))
+      .put("remainingInvoiceCount", result.optInt("RemainingAllowance", -1))
   }
   private fun issueAmego(order: JSONObject, c: JSONObject): JSONObject {
     val seller = c.optString("amegoSellerTaxId"); require(seller.matches(Regex("\\d{8}"))) { "AMEGO 統一編號須為 8 位數" }

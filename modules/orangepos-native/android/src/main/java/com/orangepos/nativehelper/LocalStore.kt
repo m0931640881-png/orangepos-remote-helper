@@ -1146,9 +1146,18 @@ internal class LocalStore(private val context: Context) {
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
     val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword")
     secretFields.forEach { name -> if (encrypted.has(name)) config.put(name, runCatching { SecretVault.decrypt(encrypted.optString(name)) }.getOrDefault("")) else if (!config.has(name)) config.put(name, "") }
-    for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "amegoSellerTaxId", "invoicePrefix", "invoiceNextNumber", "invoiceRemaining", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
+    for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "ecpaySellerTaxId", "amegoSellerTaxId", "invoiceSellerAddress", "invoicePrefix", "invoiceNextNumber", "invoiceRemaining", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
       if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpPort" -> 465; "smtpUseTls" -> true; "invoiceRemaining" -> -1; else -> "" })
     }
+    val invoicePrinter = config.optJSONObject("invoicePrinter") ?: JSONObject()
+    if (!invoicePrinter.has("enabled")) invoicePrinter.put("enabled", false)
+    if (!invoicePrinter.has("connection")) invoicePrinter.put("connection", "network")
+    if (!invoicePrinter.has("host")) invoicePrinter.put("host", "")
+    if (!invoicePrinter.has("port")) invoicePrinter.put("port", 9100)
+    if (!invoicePrinter.has("bluetoothAddress")) invoicePrinter.put("bluetoothAddress", "")
+    if (!invoicePrinter.has("usbDeviceId")) invoicePrinter.put("usbDeviceId", "")
+    if (!invoicePrinter.has("paperWidth")) invoicePrinter.put("paperWidth", 80)
+    config.put("invoicePrinter", invoicePrinter)
     if (!config.has("printerModuleEnabled")) config.put("printerModuleEnabled", true)
     if (!config.has("invoiceModuleEnabled")) config.put("invoiceModuleEnabled", true)
     if (!config.has("reconciliationModuleEnabled")) config.put("reconciliationModuleEnabled", true)
@@ -1229,11 +1238,20 @@ internal class LocalStore(private val context: Context) {
     for (i in 0 until all.length()) {
       val current = all.optJSONObject(i) ?: continue
       if (current.optString("id") == id) {
-        for (key in listOf("invoiceStatus", "invoiceError", "invoice")) if (order.has(key)) current.put(key, order.get(key))
+        for (key in listOf("invoiceStatus", "invoiceError", "invoice", "invoicePrintStatus", "invoicePrintError")) if (order.has(key)) current.put(key, order.get(key))
         putArr("orders", all); return@synchronized true
       }
     }
     false
+  }
+  fun markInvoicePrintResult(id: String, status: String, error: String): Boolean = synchronized(lock) {
+    if (status !in setOf("submitted", "failed", "blocked_missing_qr")) return@synchronized false
+    val all = arr("orders")
+    val order = (0 until all.length()).mapNotNull { all.optJSONObject(it) }.firstOrNull { it.optString("id") == id }
+      ?: return@synchronized false
+    if (order.optString("invoiceStatus") != "issued") return@synchronized false
+    order.put("invoicePrintStatus", status).put("invoicePrintError", error.take(500))
+    prefs.edit().putString("orders", all.toString()).commit()
   }
   fun licenseStatus(): JSONObject = synchronized(lock) {
     val now = System.currentTimeMillis()

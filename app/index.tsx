@@ -16,7 +16,7 @@ import {
   View,
   type ScrollViewInstance,
 } from "react-native";
-import type { DeliveryReport, EngineerConfig, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
+import type { DeliveryReport, EngineerConfig, InvoicePrinterSettings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
 import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printerTarget } from "@/lib/orangepos/printing";
@@ -24,6 +24,7 @@ import { summarizeTodayOrders, type DailyOperationsSummary } from "@/lib/orangep
 import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
 import { emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
+import { invoicePrintFailure, sendInvoiceProof } from "@/lib/orangepos/invoice-proof";
 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
@@ -45,6 +46,7 @@ const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: st
 ];
 const DEFAULT_LABEL_PRINTER: LabelPrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", widthMm: 40, heightMm: 30, enabled: false };
 const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelPrinter: DEFAULT_LABEL_PRINTER };
+const DEFAULT_INVOICE_PRINTER: InvoicePrinterSettings = { enabled: false, connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80 };
 
 type QrCodeProps = { value: string; size: number; color: string; backgroundColor: string };
 
@@ -112,6 +114,7 @@ export default function HomeScreen() {
   const [moduleModes, setModuleModes] = useState<ModuleModes>({ single: false, dual: true, uber: false, foodpanda: false });
   const [deliveryBigOrderThreshold, setDeliveryBigOrderThreshold] = useState("1000");
   const [printerSettings, setPrinterSettings] = useState<PrinterSettings>(DEFAULT_PRINTER);
+  const [invoicePrinterSettings, setInvoicePrinterSettings] = useState<InvoicePrinterSettings>(DEFAULT_INVOICE_PRINTER);
   const [printerModuleEnabled, setPrinterModuleEnabled] = useState(true);
   const [notificationActionRequest, setNotificationActionRequest] = useState<{ action: string; nonce: string } | null>(null);
   const [ticketStartNumber, setTicketStartNumber] = useState("1");
@@ -173,6 +176,7 @@ export default function HomeScreen() {
   const autoAcceptOrdersRef = useRef(autoAcceptOrders);
   const labelPrintInProgress = useRef(false);
   const printerSettingsRef = useRef<PrinterSettings>(printerSettings);
+  const invoicePrintBusyIds = useRef(new Set<string>());
   const queueAlertCountRef = useRef(0);
   const orderSoundEnabledRef = useRef(orderSoundEnabled);
   const orderSoundRef = useRef(orderSound);
@@ -300,6 +304,23 @@ export default function HomeScreen() {
         pendingReminderAt.current.forEach((_time, id) => { if (!livePending.has(id)) pendingReminderAt.current.delete(id); });
       }
       setOrders(nextOrders);
+      nextOrders.filter((order) => order.invoiceStatus === "issued" && order.invoicePrintStatus === "pending" && !invoicePrintBusyIds.current.has(order.id)).forEach((order) => {
+        invoicePrintBusyIds.current.add(order.id);
+        void (async () => {
+          let status: "submitted" | "failed" = "failed";
+          let message = "";
+          try {
+            const target = { ...DEFAULT_INVOICE_PRINTER, ...(tunnelConfig.invoicePrinter || {}) };
+            const results = await sendInvoiceProof(order, target);
+            message = invoicePrintFailure(results) || "";
+            if (!message) status = "submitted";
+          } catch (error) { message = errorText(error); }
+          try { await native.markInvoicePrintResult(order.id, status, message); }
+          catch (error) { message = `${message}${message ? "；" : ""}列印狀態未保存：${errorText(error)}`; }
+          setPrinterStatus(status === "submitted" ? `發票 ${String((order.invoice as { invoiceNumber?: string } | undefined)?.invoiceNumber || "")} 已送至電子發票專用印表機；請核對實際出紙。` : `發票已開立但未能送至專用印表機：${message}。一般出單機不會接收發票。`);
+          invoicePrintBusyIds.current.delete(order.id);
+        })();
+      });
       setServerOnline(online);
       if (businessHoursFocusCount.current === 0) setLocalOperations(operations);
       setTunnelReportStatus(tunnelConfig.tunnelReportStatus || "waiting_url");
@@ -568,6 +589,7 @@ export default function HomeScreen() {
           setDeliveryBigOrderThreshold(String(saved.deliveryBigOrderThreshold ?? 1000));
           const loadedPrinter = { ...DEFAULT_PRINTER, ...(saved.printer || {}), labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(saved.printer?.labelPrinter || {}) } };
           setPrinterSettings({ ...loadedPrinter, profiles: saved.printer?.profiles || migratePrinterProfiles(loadedPrinter) });
+          setInvoicePrinterSettings({ ...DEFAULT_INVOICE_PRINTER, ...(saved.invoicePrinter || {}) });
           setTicketStartNumber(String(saved.ticketStartNumber || 1));
           setOrderSoundEnabled(saved.orderSoundEnabled !== false);
           setOrderSound(saved.orderSound || "voice1");
@@ -983,6 +1005,15 @@ export default function HomeScreen() {
     } catch (error) { setPrinterStatus(`${profile.id} 測試列印失敗：${errorText(error)}`); }
   };
 
+  const printLatestInvoiceOnDedicatedPrinter = async () => {
+    const latest = orders.filter((order) => order.invoiceStatus === "issued" && order.invoice).slice().sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0];
+    if (!latest) throw new Error("本機尚無供應商確認已開立的發票；不會製作假發票作測試。先在測試環境開立一張測試發票，再用此按鈕確認專用印表機輸出。");
+    const results = await sendInvoiceProof(latest, invoicePrinterSettings);
+    const failed = invoicePrintFailure(results);
+    if (failed) throw new Error(failed);
+    setPrinterStatus(`已將訂單 ${latest.id} 的真實已開立發票送至「電子發票專用印表機」；請核對實際紙張與切刀，傳輸成功不代表已出紙。`);
+  };
+
   const changeOrderStatus = async (id: string, status: "preparing" | "ready" | "cancelled") => {
     try {
       const native = await loadNativeBridge();
@@ -1055,7 +1086,7 @@ export default function HomeScreen() {
   const saveGeneralPrinterSettings = async () => {
     const native = await loadNativeBridge();
     const current = await native.getEngineerConfig();
-    const result = await native.saveEngineerConfig({ ...current, autoAcceptOrders, printerModuleEnabled, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } } });
+    const result = await native.saveEngineerConfig({ ...current, autoAcceptOrders, printerModuleEnabled, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } }, invoicePrinter: { ...invoicePrinterSettings } });
     if (!result.saved) throw new Error("印表機設定未能保存");
     setPrinterStatus("印表機設定已保存。");
     return true;
@@ -1399,11 +1430,13 @@ export default function HomeScreen() {
     visible: showGeneralSettings, onClose: () => setShowGeneralSettings(false),
     autoAcceptOrders, setAutoAcceptOrders: changeAutoAcceptMode,
     printerSettings, setPrinterSettings,
+    invoicePrinterSettings, setInvoicePrinterSettings,
     receiptDevices, labelDevices, receiptPrinterStatus, labelPrinterStatus,
     receiptPrinterBusy, labelPrinterBusy, onLoadDevices: loadGeneralPrinterDevices,
     isPrintingLabel,
     onSelectPrinterDevice: selectPrinterDevice, onSavePrinterSettings: saveGeneralPrinterSettings,
     onTestPrinter: printTestReceipt, onTestLabel: printTestLabel, onTestProfile: testPrinterProfile,
+    onTestInvoicePrinter: printLatestInvoiceOnDedicatedPrinter,
   };
 
   const StatusMessage = () => (
@@ -1852,15 +1885,17 @@ function EngineerModal(props: {
         <Text style={styles.label}>電子發票設定（憑證留空即不開票）</Text>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "amego", label: "光貿 AMEGO" }, { id: "ecpay", label: "綠界 ECPay" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceProvider: choice.id })} style={[extraStyles.modeChoice, (props.settings.invoiceProvider || "amego") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceProvider || "amego") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "test", label: "測試環境" }, { id: "production", label: "正式環境" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceEnvironment: choice.id })} style={[extraStyles.modeChoice, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
-        <Text style={styles.helpText}>供應商與環境設定會保存；尚未提供／驗證的憑證保持空白，生產開票不可視為已驗證。環境 URL 切換目前依 ECPay 測試／正式端點；AMEGO 實際測試環境需由供應商帳號確認，現在使用其文件 API 主機。</Text>
-        {props.settings.invoiceProvider === "ecpay" ? <>
-          <Text style={styles.helpText}>綠界特店編號</Text><TextInput style={styles.input} value={props.settings.ecpayMerchantId || ""} onChangeText={(value) => props.onSettingsChange({ ecpayMerchantId: value.trim() })} autoCapitalize="none" placeholder="留空表示未設定" />
-          <Text style={styles.helpText}>HashKey（安全輸入）</Text><TextInput style={styles.input} value={props.settings.ecpayHashKey || ""} onChangeText={(value) => props.onSettingsChange({ ecpayHashKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
-          <Text style={styles.helpText}>HashIV（安全輸入）</Text><TextInput style={styles.input} value={props.settings.ecpayHashIV || ""} onChangeText={(value) => props.onSettingsChange({ ecpayHashIV: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
-        </> : <>
-          <Text style={styles.helpText}>AMEGO 商家統一編號</Text><TextInput style={styles.input} value={props.settings.amegoSellerTaxId || ""} onChangeText={(value) => props.onSettingsChange({ amegoSellerTaxId: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" placeholder="留空表示未設定" />
-          <Text style={styles.helpText}>AMEGO App Key（安全輸入）</Text><TextInput style={styles.input} value={props.settings.amegoAppKey || ""} onChangeText={(value) => props.onSettingsChange({ amegoAppKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
+        {props.settings.invoiceEnvironment === "test" ? <Text style={styles.helpText}>{props.settings.invoiceProvider === "ecpay" ? "測試憑證已固定帶入：特店 2000132／官方測試 HashKey、HashIV。" : "測試憑證已固定帶入：統編 12345678／官方 AMEGO App Key。"}此設定不會覆蓋正式環境帳密；AMEGO 測試 API 使用官方文件 API 主機。</Text> : <Text style={styles.helpText}>正式環境使用下方保存的店家正式憑證；測試環境不會讀取或覆蓋這些欄位。</Text>}
+        {props.settings.invoiceProvider === "ecpay" ? props.settings.invoiceEnvironment === "test" ? null : <>
+          <Text style={styles.helpText}>綠界正式特店編號</Text><TextInput style={styles.input} value={props.settings.ecpayMerchantId || ""} onChangeText={(value) => props.onSettingsChange({ ecpayMerchantId: value.trim() })} autoCapitalize="none" placeholder="留空表示未設定" />
+          <Text style={styles.helpText}>正式 HashKey（安全輸入）</Text><TextInput style={styles.input} value={props.settings.ecpayHashKey || ""} onChangeText={(value) => props.onSettingsChange({ ecpayHashKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
+          <Text style={styles.helpText}>正式 HashIV（安全輸入）</Text><TextInput style={styles.input} value={props.settings.ecpayHashIV || ""} onChangeText={(value) => props.onSettingsChange({ ecpayHashIV: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
+          <Text style={styles.helpText}>綠界正式賣方統一編號（8 位）</Text><TextInput style={styles.input} value={props.settings.ecpaySellerTaxId || ""} onChangeText={(value) => props.onSettingsChange({ ecpaySellerTaxId: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" placeholder="8 位統一編號" />
+        </> : props.settings.invoiceEnvironment === "test" ? null : <>
+          <Text style={styles.helpText}>AMEGO 正式商家統一編號</Text><TextInput style={styles.input} value={props.settings.amegoSellerTaxId || ""} onChangeText={(value) => props.onSettingsChange({ amegoSellerTaxId: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" placeholder="8 位統一編號" />
+          <Text style={styles.helpText}>AMEGO 正式 App Key（安全輸入）</Text><TextInput style={styles.input} value={props.settings.amegoAppKey || ""} onChangeText={(value) => props.onSettingsChange({ amegoAppKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
         </>}
+        <Text style={styles.helpText}>發票賣方營業地址（證明聯列印必填）</Text><TextInput style={styles.input} value={props.settings.invoiceSellerAddress || ""} onChangeText={(value) => props.onSettingsChange({ invoiceSellerAddress: value.slice(0, 120) })} placeholder="請輸入營業人登記地址" />
         <Text style={styles.helpText}>MOF QR 加密金鑰（安全輸入；未設定不產生電子發票雙 QR）</Text><TextInput style={styles.input} value={props.settings.mofQrAesKey || ""} onChangeText={(value) => props.onSettingsChange({ mofQrAesKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
         <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>字軌（兩碼）</Text><TextInput style={styles.input} value={props.settings.invoicePrefix || ""} onChangeText={(value) => props.onSettingsChange({ invoicePrefix: value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) })} autoCapitalize="characters" maxLength={2} /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>下張號碼</Text><TextInput style={styles.input} value={props.settings.invoiceNextNumber || ""} onChangeText={(value) => props.onSettingsChange({ invoiceNextNumber: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>剩餘張數</Text><TextInput style={styles.input} value={String(props.settings.invoiceRemaining ?? "")} onChangeText={(value) => props.onSettingsChange({ invoiceRemaining: value === "" ? -1 : Math.max(0, Number(value.replace(/\D/g, "")) || 0) })} keyboardType="number-pad" /></View></View>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.invoiceAutoIssue === true }} onPress={() => props.onSettingsChange({ invoiceAutoIssue: !(props.settings.invoiceAutoIssue === true) })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>新訂單自動開立電子發票</Text><Text style={styles.outlineButtonText}>{props.settings.invoiceAutoIssue === true ? "開啟" : "關閉（預設）"}</Text></Pressable>
@@ -1942,7 +1977,9 @@ function EngineerModal(props: {
 function GeneralSettingsModal(props: {
   visible: boolean; onClose: () => void; autoAcceptOrders: boolean; setAutoAcceptOrders: (value: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
+  invoicePrinterSettings: InvoicePrinterSettings; setInvoicePrinterSettings: (updater: (current: InvoicePrinterSettings) => InvoicePrinterSettings) => void;
   onSavePrinterSettings: () => Promise<boolean>; onTestProfile: (profile: PrinterProfile) => Promise<void>;
+  onTestInvoicePrinter: () => Promise<void>;
 }) {
   const [expandedId, setExpandedId] = useState<PrinterProfile["id"] | null>(null);
   const [scanningId, setScanningId] = useState<PrinterProfile["id"] | null>(null);
@@ -1950,6 +1987,11 @@ function GeneralSettingsModal(props: {
   const [status, setStatus] = useState<Record<string, string>>({});
   const [testBusy, setTestBusy] = useState<string | null>(null);
   const [enabledProfiles, setEnabledProfiles] = useState<PrinterProfile[]>(props.printerSettings.profiles || emptyPrinterProfiles());
+  const [invoiceExpanded, setInvoiceExpanded] = useState(false);
+  const [invoiceScanning, setInvoiceScanning] = useState(false);
+  const [invoiceDevices, setInvoiceDevices] = useState<PrinterDevice[]>([]);
+  const [invoiceStatus, setInvoiceStatus] = useState("");
+  const [invoiceTestBusy, setInvoiceTestBusy] = useState(false);
   useEffect(() => {
     const profiles = props.printerSettings.profiles || migratePrinterProfiles(props.printerSettings);
     setEnabledProfiles(profiles);
@@ -1991,6 +2033,41 @@ function GeneralSettingsModal(props: {
     try { await props.onSavePrinterSettings(); setExpandedId(null); setStatus((old) => ({ ...old, [id]: "設定已保存。" })); }
     catch (error) { setStatus((old) => ({ ...old, [id]: `設定保存失敗：${errorText(error)}` })); }
   };
+  const updateInvoicePrinter = (patch: Partial<InvoicePrinterSettings>) => props.setInvoicePrinterSettings((current) => ({ ...current, ...patch }));
+  const scanInvoicePrinter = async () => {
+    setInvoiceScanning(true);
+    try {
+      const connection = props.invoicePrinterSettings.connection;
+      if (connection === "network") {
+        const result = await scanNetworkPrinters();
+        setInvoiceDevices(result.devices || []);
+        setInvoiceStatus(result.devices?.length ? `區網找到 ${result.devices.length} 個 9100 埠回應裝置。` : "未找到網口設備；可手動輸入 IP 位址。");
+      } else {
+        const result = connection === "bluetooth-spp" ? await listPairedPrinters() : await scanUsbPrinters();
+        setInvoiceDevices(result.devices || []);
+        setInvoiceStatus(result.devices?.length ? `找到 ${result.devices.length} 台裝置，點選後只保存至電子發票印表機。` : "未找到設備；確認已配對藍牙或插入 USB 印表機。");
+      }
+    } catch (error) { setInvoiceStatus(`搜尋失敗：${errorText(error)}`); }
+    finally { setInvoiceScanning(false); }
+  };
+  const selectInvoicePrinter = async (device: PrinterDevice) => {
+    try {
+      const connection = props.invoicePrinterSettings.connection;
+      if (connection === "usb" && !(await requestPrinterUsbPermission(device.id))) throw new Error("USB 權限未授予");
+      updateInvoicePrinter(connection === "network" ? { host: device.address || device.id, port: 9100, printerName: device.name } : connection === "usb" ? { usbDeviceId: device.id, printerName: device.name } : { bluetoothAddress: device.address || device.id, printerName: device.name });
+      setInvoiceStatus(`已選取 ${device.name}；只保存至電子發票專用設定。`);
+    } catch (error) { setInvoiceStatus(`設備權限失敗：${errorText(error)}`); }
+  };
+  const saveInvoicePrinter = async () => {
+    try { await props.onSavePrinterSettings(); setInvoiceStatus("電子發票專用印表機設定已保存；一般出單機與標籤機未變更。"); }
+    catch (error) { setInvoiceStatus(`保存失敗：${errorText(error)}`); }
+  };
+  const testInvoicePrinter = async () => {
+    setInvoiceTestBusy(true);
+    try { await props.onTestInvoicePrinter(); setInvoiceStatus("最近一張已開立發票已送至電子發票專用印表機；請核對實際出紙。 "); }
+    catch (error) { setInvoiceStatus(`發票測試列印未送出：${errorText(error)}`); }
+    finally { setInvoiceTestBusy(false); }
+  };
   const renderCard = (id: PrinterProfile["id"]) => {
     const profile = profileOf(id);
     const name = selectedName(profile);
@@ -2026,6 +2103,31 @@ function GeneralSettingsModal(props: {
       </View></View>
       {renderCard("bluetooth")}{renderCard("network")}{renderCard("usb")}
       <Text style={styles.helpText}>可同時啟用藍牙、網口與 USB 等多台裝置。傳輸成功不保證印表機實際出紙；請現場確認紙張、字碼及切刀。</Text>
+      <View style={extraStyles.printerSummaryCard}>
+        <View style={extraStyles.printerSummaryHeader}>
+          <View style={{ flex: 1 }}><Text style={styles.operationLabel}>電子發票專用印表機</Text><Text style={styles.helpText}>{props.invoicePrinterSettings.printerName || (props.invoicePrinterSettings.connection === "network" ? props.invoicePrinterSettings.host : props.invoicePrinterSettings.connection === "usb" ? props.invoicePrinterSettings.usbDeviceId : props.invoicePrinterSettings.bluetoothAddress) || "尚未連接"}・{props.invoicePrinterSettings.enabled ? "已啟用" : "未啟用"}</Text></View>
+          <Pressable style={extraStyles.printerConfigureButton} onPress={() => setInvoiceExpanded((value) => !value)}><Text style={styles.outlineButtonText}>{invoiceExpanded ? "收合" : "設定／變更"}</Text></Pressable>
+        </View>
+        {invoiceExpanded ? <View style={extraStyles.printerExpanded}>
+          <Text style={styles.helpText}>本設定另存於 invoicePrinter，所有發票列印只使用此端點，不會路由至廚房或標籤印表機。</Text>
+          <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.invoicePrinterSettings.enabled }} onPress={() => updateInvoicePrinter({ enabled: !props.invoicePrinterSettings.enabled })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用電子發票專用印表機</Text><Text style={styles.outlineButtonText}>{props.invoicePrinterSettings.enabled ? "開啟" : "關閉"}</Text></Pressable>
+          <Text style={styles.helpText}>連線方式</Text>
+          <View style={extraStyles.modeChoiceRow}>{([{ connection: "bluetooth-spp", label: "藍牙 SPP" }, { connection: "usb", label: "USB／OTG" }, { connection: "network", label: "網口 TCP/IP" }] as const).map((option) => <Pressable key={option.connection} onPress={() => updateInvoicePrinter({ connection: option.connection, printerName: "" })} style={[extraStyles.modeChoice, props.invoicePrinterSettings.connection === option.connection && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.invoicePrinterSettings.connection === option.connection && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View>
+          {props.invoicePrinterSettings.connection === "network" ? <>
+            <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>專用印表機 IPv4 位址</Text><TextInput style={styles.input} value={props.invoicePrinterSettings.host} onChangeText={(value) => updateInvoicePrinter({ host: value, printerName: "" })} autoCapitalize="none" autoCorrect={false} keyboardType="decimal-pad" placeholder="192.168.1.80" /></View><View style={extraStyles.portField}><Text style={styles.helpText}>Port</Text><TextInput style={styles.input} value={String(props.invoicePrinterSettings.port || 9100)} onChangeText={(value) => updateInvoicePrinter({ port: Math.max(1, Math.min(65535, Number(value.replace(/\D/g, "")) || 9100)) })} keyboardType="number-pad" /></View></View>
+            <Pressable style={styles.outlineButton} disabled={invoiceScanning} onPress={() => void scanInvoicePrinter()}><Text style={styles.outlineButtonText}>{invoiceScanning ? "掃描區網印表機中…" : "掃描區網 9100 印表機"}</Text></Pressable>
+            {invoiceDevices.map((device) => <Pressable key={device.id} onPress={() => void selectInvoicePrinter(device)} style={extraStyles.deviceChoice}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}:9100</Text></Pressable>)}
+          </> : <>
+            <Pressable style={styles.outlineButton} disabled={invoiceScanning} onPress={() => void scanInvoicePrinter()}><Text style={styles.outlineButtonText}>{invoiceScanning ? "搜尋設備中…" : props.invoicePrinterSettings.connection === "usb" ? "偵測 USB 設備並請求權限" : "搜尋已配對藍牙設備"}</Text></Pressable>
+            {invoiceDevices.map((device) => <Pressable key={device.id} onPress={() => void selectInvoicePrinter(device)} style={extraStyles.deviceChoice}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}{device.hasPermission === false ? "・需授權" : ""}</Text></Pressable>)}
+          </>}
+          <Text style={styles.helpText}>證明聯紙寬</Text><View style={extraStyles.modeChoiceRow}>{([58, 80] as const).map((width) => <Pressable key={width} onPress={() => updateInvoicePrinter({ paperWidth: width })} style={[extraStyles.modeChoice, props.invoicePrinterSettings.paperWidth === width && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.invoicePrinterSettings.paperWidth === width && extraStyles.modeChoiceTextActive]}>{width} mm</Text></Pressable>)}</View>
+          {invoiceStatus ? <Text style={styles.testResult}>{invoiceStatus}</Text> : null}
+          <Text style={styles.helpText}>「測試」會補印最近一張真實已開立發票，不另開新票。需供應商回傳有效雙 QR 與條碼資料；ECPay Issue 若未回傳 POS 授權列印資料，系統會拒印而不造假。</Text>
+          <Pressable style={[styles.secondaryWide, invoiceTestBusy && styles.disabledButton]} disabled={invoiceTestBusy} onPress={() => void testInvoicePrinter()}><Text style={styles.secondaryText}>{invoiceTestBusy ? "正在送印…" : "測試專用印表機（補印最近已開立發票）"}</Text></Pressable>
+          <Pressable style={styles.primaryButton} onPress={() => void saveInvoicePrinter()}><Text style={styles.primaryButtonText}>保存電子發票印表機</Text></Pressable>
+        </View> : null}
+      </View>
       <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>完成</Text></Pressable></View>
     </ScrollView></View>
   </Modal>;

@@ -23,7 +23,7 @@ export type PrinterDevice = {
   hasPermission?: boolean;
 };
 
-type PrinterJob = { id: string; payload: string; profile: PrinterTarget };
+type PrinterJob = { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget };
 export type PrinterResult = { id: string; success: boolean; bytesWritten?: number; error?: string };
 type PrinterModule = {
   getPairedBluetoothDevices(): Promise<{ devices: PrinterDevice[]; bluetoothEnabled?: boolean }>;

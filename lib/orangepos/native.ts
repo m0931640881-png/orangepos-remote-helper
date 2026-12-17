@@ -49,6 +49,10 @@ export type RemoteOrder = {
   amountAvailable?: boolean;
   capturedText?: string;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[];
+  invoiceStatus?: string;
+  invoicePrintStatus?: string;
+  invoicePrintError?: string;
+  invoice?: Record<string, unknown>;
 };
 export type DeliveryImportResult = { ok: boolean; order?: RemoteOrder; error?: string };
 export type OperationMode = "dual" | "single";
@@ -98,6 +102,16 @@ export type LabelPrinterSettings = {
   enabled: boolean;
   printerName?: string;
 };
+export type InvoicePrinterSettings = {
+  enabled: boolean;
+  connection: "network" | "bluetooth-spp" | "usb";
+  host: string;
+  port: number;
+  bluetoothAddress: string;
+  usbDeviceId: string;
+  printerName?: string;
+  paperWidth: 58 | 80;
+};
 export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
@@ -107,11 +121,11 @@ export type EngineerConfig = {
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;
-  ecpayMerchantId?: string; ecpayHashKey?: string; ecpayHashIV?: string; amegoSellerTaxId?: string; amegoAppKey?: string;
+  ecpayMerchantId?: string; ecpayHashKey?: string; ecpayHashIV?: string; ecpaySellerTaxId?: string; amegoSellerTaxId?: string; amegoAppKey?: string; invoiceSellerAddress?: string;
   mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
   bossEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
   businessLicenseCode?: string;
-  operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; activated?: boolean;
+  operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; invoicePrinter?: InvoicePrinterSettings; activated?: boolean;
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
   lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosStatus?: { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
 };
@@ -194,6 +208,7 @@ type NativeOrangePOS = {
   getDeliverySnapshot(orderId: string): DeliveryOrderSnapshot | null;
   markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
   markDeliverySnapshotPrintFailed(orderId: string): boolean;
+  markInvoicePrintResult(orderId: string, status: string, error: string): boolean;
   notifyManualCapturePrintResult(platform: "uber" | "foodpanda", platformOrderId: string, success: boolean): boolean;
   claimLatestPrintedDeliverySnapshot(): DeliveryOrderSnapshot | null;
   releaseLatestPrintedDeliverySnapshotClaim(claimId: string): boolean;
@@ -255,6 +270,7 @@ export const OrangePOSNative = {
   async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
   async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
   async notifyManualCapturePrintResult(platform: "uber" | "foodpanda", platformOrderId: string, success: boolean): Promise<boolean> { return getNative()?.notifyManualCapturePrintResult(platform, platformOrderId, success) ?? false; },
+  async markInvoicePrintResult(orderId: string, status: "submitted" | "failed" | "blocked_missing_qr", error = ""): Promise<boolean> { return getNative()?.markInvoicePrintResult(orderId, status, error) ?? false; },
   async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },
   async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
   async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },

@@ -29,6 +29,9 @@ importers:
       orangepos-printer:
         specifier: file:modules/orangepos-printer
         version: file:modules/orangepos-printer(expo@58.1.2)
+      qrcode:
+        specifier: 1.5.4
+        version: 1.5.4
       react:
         specifier: 19.3.0
         version: 19.3.0
