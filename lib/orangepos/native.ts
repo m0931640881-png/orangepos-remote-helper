@@ -173,6 +173,8 @@ export type BluetoothPrinterBridgeStatus = {
   state: string; deviceName: string; error: string; receivedCount: number;
   lastConnectionAt: number; lastJobAt: number; latestJob?: Record<string, unknown> | null;
   actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; localIp?: string;
+  epsonEnpcListening?: boolean; starSdpListening?: boolean; mdnsRegistered?: boolean; mdnsInstanceName?: string;
+  networkDiscoveryStarted?: boolean; discoveryError?: string;
 };
 export type LocalOperations = {
   temporaryClosed: boolean;

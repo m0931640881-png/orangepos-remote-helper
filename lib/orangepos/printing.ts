@@ -152,10 +152,10 @@ function compactDeliveryReceiptText(order: RemoteOrder, printer: PrinterSettings
   const platform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : clean(order.sourceLabel).replace(/\s*外送$/, "") || "外送平台";
   const number = clean(order.platformOrderId || visibleOrderNumber(order)) || visibleOrderNumber(order);
   const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Math.floor(Number(item.quantity) || 0)), 0);
-  const lines = ["\u001b@", "\u001ba\u0001", "\u001b!\x10", ...wrapReceiptLine(platform, width), "\u001b!\x30", ...wrapReceiptLine(`單號：${number}`, width), "\u001b!\x00", "\u001ba\u0000", ...wrapReceiptLine(`共 ${units} 件商品`, width)];
+  const lines = ["\u001b@", "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(platform, width / 2), ...wrapReceiptLine(`單號：${number}`, width / 2), "\u001b!\x00", "\u001ba\u0000", ...wrapReceiptLine(`共 ${units} 件商品`, width)];
   for (const item of order.items || []) {
     const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0));
-    lines.push(...wrapReceiptLine(`${clean(item.name)} x${quantity}`, width));
+    lines.push("\u001b!\x10", ...wrapReceiptLine(`${clean(item.name)} x${quantity}`, width), "\u001b!\x00");
     for (const choice of customizationEntries(item)) {
       const option = clean(choice.group ? `${choice.group}：${choice.name}` : choice.name);
       if (option) lines.push(...wrapReceiptLine(`  ${option}`, width));
@@ -165,7 +165,7 @@ function compactDeliveryReceiptText(order: RemoteOrder, printer: PrinterSettings
   }
   const orderNote = clean(order.note).replace(/取得協助|get\s+help|help\s+center/gi, "").trim();
   if (orderNote) lines.push(...wrapReceiptLine(`整單備註：${orderNote}`, width));
-  lines.push("\u001b!\x10", ...wrapReceiptLine(`總金額：${order.amountAvailable === false ? "未取得" : money(order.total)}`, width), "\u001b!\x00", "\n\n\n");
+  lines.push("\u001bE\x01", ...wrapReceiptLine(`總金額：${order.amountAvailable === false ? "未取得" : money(order.total)}`, width), "\u001bE\x00", "\n\n\n");
   return lines.join("\n") + "\n";
 }
 

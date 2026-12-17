@@ -11,6 +11,9 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -22,9 +25,14 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.ServerSocket
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -32,11 +40,15 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+private data class VirtualNetworkIdentity(val ip: ByteArray, val subnetMask: ByteArray, val gateway: ByteArray, val mac: ByteArray)
+
 /** Bluetooth Classic SPP receiver for order data sent by compatible printer clients. */
 class BluetoothPrinterBridgeService : Service() {
   @Volatile private var running = false
   @Volatile private var serverSocket: BluetoothServerSocket? = null
   @Volatile private var tcpServerSocket: ServerSocket? = null
+  @Volatile private var epsonEnpcSocket: DatagramSocket? = null
+  @Volatile private var starSdpSocket: DatagramSocket? = null
   @Volatile private var selectedIdentity = DEFAULT_IDENTITY
   @Volatile private var bluetoothEnabled = true
   @Volatile private var tcpEnabled = true
@@ -44,6 +56,7 @@ class BluetoothPrinterBridgeService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private val activeConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
+  private val mdnsListeners = Collections.synchronizedSet(mutableSetOf<NsdManager.RegistrationListener>())
   private val generation = AtomicLong(0L)
   private val workers = Executors.newCachedThreadPool()
   private val scheduler = Executors.newSingleThreadScheduledExecutor()
@@ -111,6 +124,7 @@ class BluetoothPrinterBridgeService : Service() {
     serverSocket = null
     runCatching { tcpServerSocket?.close() }
     tcpServerSocket = null
+    closeNetworkDiscovery()
     closeActiveConnections()
     prefs(this).edit().putString(KEY_IDENTITY, identity).putBoolean(KEY_BLUETOOTH_ENABLED, useBluetooth)
       .putBoolean(KEY_TCP_ENABLED, useTcp).apply()
@@ -118,6 +132,11 @@ class BluetoothPrinterBridgeService : Service() {
     startForegroundCompat(buildNotification(if (useBluetooth && useTcp) "等待藍牙 SPP 與 Wi-Fi TCP 9100 連線" else if (useTcp) "等待 Wi-Fi TCP 9100 連線" else "等待藍牙 SPP 連線"))
     if (useBluetooth) Thread({ acceptLoop(token, identity) }, "OrangePOS-Bluetooth-SPP-Accept").start()
     if (useTcp) Thread({ tcpAcceptLoop(token, identity) }, "OrangePOS-TCP-9100-Accept").start()
+    if (useTcp) {
+      Thread({ epsonEnpcLoop(token) }, "OrangePOS-Epson-ENPC-3289").start()
+      Thread({ starSdpLoop(token) }, "OrangePOS-Star-SDP-22222").start()
+      registerMdnsService(token, identity)
+    }
   }
 
   private fun acceptLoop(token: Long, identity: String) {
@@ -200,6 +219,130 @@ class BluetoothPrinterBridgeService : Service() {
       if (running && generation.get() == token) try { Thread.sleep(REOPEN_DELAY_MS) }
       catch (_: InterruptedException) { Thread.currentThread().interrupt(); return }
     }
+  }
+
+  private fun epsonEnpcLoop(token: Long) {
+    var socket: DatagramSocket? = null
+    try {
+      val listener = DatagramSocket(null).apply {
+        reuseAddress = true
+        broadcast = true
+        bind(InetSocketAddress(EPSON_ENPC_PORT))
+      }
+      socket = listener
+      epsonEnpcSocket = listener
+      updateDiscoveryStatus(epsonListening = true, discoveryError = "")
+      val buffer = ByteArray(MAX_DISCOVERY_DATAGRAM_BYTES)
+      while (running && generation.get() == token && !listener.isClosed) {
+        val request = DatagramPacket(buffer, buffer.size)
+        listener.receive(request)
+        val query = request.data.copyOfRange(request.offset, request.offset + request.length)
+        val response = epsonEnpcResponse(query, networkIdentity(this)) ?: continue
+        listener.send(DatagramPacket(response, response.size, request.address, request.port))
+      }
+    } catch (error: Exception) {
+      if (running && generation.get() == token) {
+        updateDiscoveryStatus(epsonListening = false, discoveryError = "epson_enpc:${error.message ?: error.javaClass.simpleName}")
+        Log.e(TAG, "Epson ENPC listener failed on UDP $EPSON_ENPC_PORT", error)
+      }
+    } finally {
+      if (epsonEnpcSocket === socket) epsonEnpcSocket = null
+      runCatching { socket?.close() }
+      if (generation.get() == token) updateDiscoveryStatus(epsonListening = false)
+    }
+  }
+
+  private fun starSdpLoop(token: Long) {
+    var socket: DatagramSocket? = null
+    try {
+      val listener = DatagramSocket(null).apply {
+        reuseAddress = true
+        broadcast = true
+        bind(InetSocketAddress(STAR_SDP_PORT))
+      }
+      socket = listener
+      starSdpSocket = listener
+      updateDiscoveryStatus(starListening = true, discoveryError = "")
+      val buffer = ByteArray(MAX_DISCOVERY_DATAGRAM_BYTES)
+      while (running && generation.get() == token && !listener.isClosed) {
+        val request = DatagramPacket(buffer, buffer.size)
+        listener.receive(request)
+        val query = request.data.copyOfRange(request.offset, request.offset + request.length)
+        if (!isStarSdpQuery(query)) continue
+        val response = starSdpResponse(networkIdentity(this), STAR_SHORT_MODEL)
+        listener.send(DatagramPacket(response, response.size, request.address, request.port))
+      }
+    } catch (error: Exception) {
+      if (running && generation.get() == token) {
+        updateDiscoveryStatus(starListening = false, discoveryError = "star_sdp:${error.message ?: error.javaClass.simpleName}")
+        Log.e(TAG, "Star SDP listener failed on UDP $STAR_SDP_PORT", error)
+      }
+    } finally {
+      if (starSdpSocket === socket) starSdpSocket = null
+      runCatching { socket?.close() }
+      if (generation.get() == token) updateDiscoveryStatus(starListening = false)
+    }
+  }
+
+  private fun registerMdnsService(token: Long, identity: String) {
+    updateDiscoveryStatus(mdnsRegistered = false, mdnsInstanceName = "", discoveryError = "")
+    try {
+      val manager = getSystemService(Context.NSD_SERVICE) as NsdManager
+      val serviceInfo = NsdServiceInfo().apply {
+        serviceName = identity
+        serviceType = MDNS_RAW_PRINT_TYPE
+        port = TCP_PORT
+      }
+      val listener = object : NsdManager.RegistrationListener {
+        override fun onServiceRegistered(registered: NsdServiceInfo) {
+          if (running && generation.get() == token) {
+            updateDiscoveryStatus(mdnsRegistered = true, mdnsInstanceName = registered.serviceName, discoveryError = "")
+          }
+        }
+        override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+          mdnsListeners.remove(this)
+          if (generation.get() == token) updateDiscoveryStatus(mdnsRegistered = false, discoveryError = "mdns_registration_failed:$errorCode")
+          Log.e(TAG, "mDNS registration failed with code $errorCode")
+        }
+        override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) { mdnsListeners.remove(this) }
+        override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+          mdnsListeners.remove(this)
+          Log.w(TAG, "mDNS unregistration failed with code $errorCode")
+        }
+      }
+      mdnsListeners.add(listener)
+      manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+    } catch (error: Exception) {
+      updateDiscoveryStatus(mdnsRegistered = false, discoveryError = "mdns:${error.message ?: error.javaClass.simpleName}")
+      Log.e(TAG, "Unable to register raw-print mDNS service", error)
+    }
+  }
+
+  private fun closeNetworkDiscovery() {
+    runCatching { epsonEnpcSocket?.close() }
+    runCatching { starSdpSocket?.close() }
+    epsonEnpcSocket = null
+    starSdpSocket = null
+    val listeners = synchronized(mdnsListeners) { mdnsListeners.toList().also { mdnsListeners.clear() } }
+    val manager = runCatching { getSystemService(Context.NSD_SERVICE) as NsdManager }.getOrNull()
+    if (manager != null) listeners.forEach { listener -> runCatching { manager.unregisterService(listener) } }
+    updateDiscoveryStatus(epsonListening = false, starListening = false, mdnsRegistered = false, mdnsInstanceName = "")
+  }
+
+  private fun updateDiscoveryStatus(
+    epsonListening: Boolean? = null,
+    starListening: Boolean? = null,
+    mdnsRegistered: Boolean? = null,
+    mdnsInstanceName: String? = null,
+    discoveryError: String? = null,
+  ) {
+    val editor = prefs(this).edit()
+    epsonListening?.let { editor.putBoolean(KEY_EPSON_ENPC_LISTENING, it) }
+    starListening?.let { editor.putBoolean(KEY_STAR_SDP_LISTENING, it) }
+    mdnsRegistered?.let { editor.putBoolean(KEY_MDNS_REGISTERED, it) }
+    mdnsInstanceName?.let { editor.putString(KEY_MDNS_INSTANCE_NAME, it) }
+    discoveryError?.let { editor.putString(KEY_DISCOVERY_ERROR, it) }
+    editor.apply()
   }
 
   private fun receiveTcpConnection(socket: java.net.Socket, identity: String) {
@@ -387,6 +530,7 @@ class BluetoothPrinterBridgeService : Service() {
     serverSocket = null
     runCatching { tcpServerSocket?.close() }
     tcpServerSocket = null
+    closeNetworkDiscovery()
     closeActiveConnections()
     updateState(this, "stopped", selectedIdentity, "")
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
@@ -475,6 +619,16 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_LATEST_JOB = "latest_job"
     private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
     private const val KEY_TCP_ENABLED = "tcp_enabled"
+    private const val KEY_EPSON_ENPC_LISTENING = "discovery_epson_enpc_listening"
+    private const val KEY_STAR_SDP_LISTENING = "discovery_star_sdp_listening"
+    private const val KEY_MDNS_REGISTERED = "discovery_mdns_registered"
+    private const val KEY_MDNS_INSTANCE_NAME = "discovery_mdns_instance_name"
+    private const val KEY_DISCOVERY_ERROR = "discovery_error"
+    private const val EPSON_ENPC_PORT = 3289
+    private const val STAR_SDP_PORT = 22222
+    private const val MAX_DISCOVERY_DATAGRAM_BYTES = 2048
+    private const val MDNS_RAW_PRINT_TYPE = "_pdl-datastream._tcp."
+    private const val STAR_SHORT_MODEL = "TSP100LAN"
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -535,6 +689,12 @@ class BluetoothPrinterBridgeService : Service() {
         "bluetoothEnabled" to store.getBoolean(KEY_BLUETOOTH_ENABLED, true),
         "tcpEnabled" to store.getBoolean(KEY_TCP_ENABLED, false),
         "tcpPort" to if (store.getBoolean(KEY_TCP_ENABLED, false)) TCP_PORT else 0,
+        "epsonEnpcListening" to store.getBoolean(KEY_EPSON_ENPC_LISTENING, false),
+        "starSdpListening" to store.getBoolean(KEY_STAR_SDP_LISTENING, false),
+        "mdnsRegistered" to store.getBoolean(KEY_MDNS_REGISTERED, false),
+        "mdnsInstanceName" to (store.getString(KEY_MDNS_INSTANCE_NAME, "") ?: ""),
+        "networkDiscoveryStarted" to (store.getBoolean(KEY_EPSON_ENPC_LISTENING, false) && store.getBoolean(KEY_STAR_SDP_LISTENING, false) && store.getBoolean(KEY_MDNS_REGISTERED, false)),
+        "discoveryError" to (store.getString(KEY_DISCOVERY_ERROR, "") ?: ""),
         "localIp" to localIpv4(),
         "error" to (store.getString(KEY_ERROR, "") ?: ""),
         "receivedCount" to store.getLong(KEY_RECEIVED_COUNT, 0L).toDouble(),
@@ -542,6 +702,113 @@ class BluetoothPrinterBridgeService : Service() {
         "lastJobAt" to store.getLong(KEY_LAST_JOB_AT, 0L).toDouble(),
         "latestJob" to lastJob,
       )
+    }
+
+    private fun epsonEnpcResponse(query: ByteArray, network: VirtualNetworkIdentity): ByteArray? {
+      if (query.size < 14 || !query.copyOfRange(0, 6).contentEquals("EPSONQ".toByteArray(Charsets.US_ASCII))) return null
+      val function = query.copyOfRange(6, 10)
+      val functionHex = function.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+      val responseFunction: ByteArray
+      val body: ByteArray
+      when (functionHex) {
+        "00000000" -> {
+          responseFunction = function
+          val prefix = hexBytes("55422d45454145303833454e534e0000000000000000000000000000000000000001ffff15000200")
+          body = prefix + network.mac + hexBytes("0000000100000001")
+        }
+        "03000000" -> {
+          responseFunction = function
+          body = ByteArray(133).also { bytes -> hexBytes("0005010201544d2d6d3330").copyInto(bytes) }
+        }
+        "00000010" -> {
+          responseFunction = hexBytes("00000017")
+          body = byteArrayOf(0x01) + network.mac + hexBytes("0004") + network.ip + network.subnetMask + network.gateway + hexBytes("807c")
+        }
+        "03000010" -> {
+          responseFunction = function
+          body = hexBytes("0e1400000fffffffff39414000")
+        }
+        "03000017" -> {
+          responseFunction = function
+          body = ByteArray(4)
+        }
+        else -> return null
+      }
+      val size = body.size
+      return "EPSONq".toByteArray(Charsets.US_ASCII) + responseFunction + byteArrayOf(
+        (size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte()
+      ) + body
+    }
+
+    private fun isStarSdpQuery(data: ByteArray): Boolean {
+      if (data.size != 28) return false
+      val magic = "STR_BCAST".toByteArray(Charsets.US_ASCII)
+      if (!data.copyOfRange(0, magic.size).contentEquals(magic)) return false
+      if (data.copyOfRange(9, 16).any { it.toInt() != 0 }) return false
+      if (!data.copyOfRange(16, 24).contentEquals("RQ1.0.0\u0000".toByteArray(Charsets.US_ASCII))) return false
+      return data[24] == 0.toByte() && data[25] == 28.toByte()
+    }
+
+    private fun starSdpResponse(network: VirtualNetworkIdentity, shortModel: String): ByteArray {
+      val response = hexBytes(
+        "5354525f424341535400000000000000" +
+        "5253312e302e3100012e00220074008a" +
+        "012c00525453503130304c414e000000" +
+        "0000000056322e320000000056322e32" +
+        "00000000200000000000000031000011" +
+        "6213deef00000000c0a8008444484350" +
+        "000000000000000000000000ffffff00" +
+        "c0a80001001631000000000000000000" +
+        "0000000030003100310000a253746172" +
+        "00000000000000000000000000000000" +
+        "00000000000000000000000053544152" +
+        "00000000000000000000000000000000" +
+        "00000000000000000000000054535031" +
+        "34334949494c414e20285354525f542d" +
+        "30303129000000000000000000000000" +
+        "00000000000000000000000000000000" +
+        "0000000000000000000000005052494e" +
+        "54455200000000000000000000000000" +
+        "0000000000000000000000000002"
+      )
+      response.fill(0, 0x24, 0x34)
+      val shortBytes = shortModel.toByteArray(Charsets.US_ASCII).copyOf(minOf(shortModel.length, 16))
+      shortBytes.copyInto(response, 0x24)
+      network.mac.copyInto(response, 0x4e)
+      network.ip.copyInto(response, 0x58)
+      network.subnetMask.copyInto(response, 0x6c)
+      network.gateway.copyInto(response, 0x70)
+      val fullModel = "TSP143IIILAN (STR_T-001)".toByteArray(Charsets.US_ASCII).copyOf(64)
+      response.fill(0, 0xcc, 0x10c)
+      fullModel.copyInto(response, 0xcc)
+      return response
+    }
+
+    private fun hexBytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun networkIdentity(context: Context): VirtualNetworkIdentity {
+      val ipText = localIpv4()
+      val ip = runCatching { InetAddress.getByName(ipText) as Inet4Address }.getOrElse { InetAddress.getByName("0.0.0.0") as Inet4Address }
+      val interfaceAddress = runCatching {
+        Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence()
+          .flatMap { it.interfaceAddresses.asSequence() }
+          .firstOrNull { it.address is Inet4Address && it.address.hostAddress == ip.hostAddress }
+      }.getOrNull()
+      val prefix = (interfaceAddress?.networkPrefixLength?.toInt() ?: 24).coerceIn(0, 32)
+      val mask = ByteArray(4) { index ->
+        val bits = (prefix - index * 8).coerceIn(0, 8)
+        if (bits == 0) 0 else (0xff shl (8 - bits)).toByte()
+      }
+      val gateway = runCatching {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val linkProperties = manager.activeNetwork?.let { manager.getLinkProperties(it) }
+        (linkProperties?.routes?.firstOrNull { it.isDefaultRoute }?.gateway as? Inet4Address)?.address ?: ByteArray(4)
+      }.getOrDefault(ByteArray(4))
+      val hardwareMac = runCatching { NetworkInterface.getByInetAddress(ip)?.hardwareAddress?.takeIf { it.size == 6 } }.getOrNull()
+      val mac = hardwareMac?.copyOf() ?: MessageDigest.getInstance("SHA-256").digest("${context.packageName}|${ip.hostAddress}".toByteArray(Charsets.UTF_8)).copyOf(6).also {
+        it[0] = ((it[0].toInt() and 0xfe) or 0x02).toByte()
+      }
+      return VirtualNetworkIdentity(ip.address, mask, gateway, mac)
     }
 
     private fun localIpv4(): String = runCatching {
