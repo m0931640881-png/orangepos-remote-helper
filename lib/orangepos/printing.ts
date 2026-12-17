@@ -65,108 +65,162 @@ function padColumns(value: string, width: number, align: "left" | "center" | "ri
   return " ".repeat(left) + fitted.text + " ".repeat(rest - left);
 }
 
-function receiptRow(name: string, quantity: string, amount: string, width: number) {
-  const nameWidth = width === 32 ? 15 : 25; const qtyWidth = 6; const amountWidth = width - nameWidth - qtyWidth;
-  const names = wrapReceiptLine(name, nameWidth);
-  return names.map((line, index) => `${padColumns(line, nameWidth)}${padColumns(index === 0 ? quantity : "", qtyWidth, "center")}${index === 0 ? padColumns(amount, amountWidth, "right") : " ".repeat(amountWidth)}`);
+function receiptColumns(width: number) {
+  return width === 32
+    ? { name: 16, quantity: 6, amount: 10 }
+    : { name: 28, quantity: 8, amount: 12 };
 }
 
-function deliveryReceiptRow(name: string, quantity: string, width: number) {
-  const rowWidth = Math.floor(width / 2);
-  const quantityWidth = charColumns(quantity);
-  const targetColumn = Math.round((width * 0.68) / 2);
-  const quantityColumn = Math.min(targetColumn, Math.max(1, rowWidth - quantityWidth));
-  return wrapReceiptLine(name, quantityColumn).map((line, index) =>
-    index === 0 ? `${padColumns(line, quantityColumn)}${quantity}` : line,
-  );
+function cleanReceiptText(value: unknown) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function receiptHeaderRow(width: number) {
+  const columns = receiptColumns(width);
+  return `${padColumns("商品名稱", columns.name)}${padColumns("數量", columns.quantity, "center")}${padColumns("金額", columns.amount, "right")}`;
+}
+
+function receiptRow(name: string, quantity: string, amount: string, width: number) {
+  const columns = receiptColumns(width);
+  return wrapReceiptLine(name, columns.name).map((line, index) => index === 0
+    ? `${padColumns(line, columns.name)}${padColumns(quantity, columns.quantity, "center")}${padColumns(amount, columns.amount, "right")}`
+    : line);
+}
+
+function receiptDollar(value: number, maxColumns: number) {
+  const amount = Math.round(Number.isFinite(value) ? value : 0);
+  const grouped = `$${amount.toLocaleString("en-US")}`;
+  if (charColumns(grouped) <= maxColumns) return grouped;
+  const plain = `$${amount}`;
+  return charColumns(plain) <= maxColumns ? plain : maxColumns >= 4 ? "超額" : "+".repeat(Math.max(0, maxColumns));
+}
+
+function receiptTableAmount(value: number, maxColumns: number) {
+  const standard = money(value);
+  if (charColumns(standard) <= maxColumns) return standard;
+  return receiptDollar(value, maxColumns);
+}
+
+function readOrderAmount(order: RemoteOrder, keys: string[]) {
+  const fields = order as unknown as Record<string, unknown>;
+  for (const key of keys) {
+    const raw = fields[key];
+    if (typeof raw === "string" && !raw.trim()) continue;
+    const value = typeof raw === "string" ? Number(raw.replace(/[,$]/g, "")) : Number(raw);
+    if (raw !== undefined && raw !== null && Number.isFinite(value) && value >= 0) return value;
+  }
+  return undefined;
+}
+
+function settlementRows(order: RemoteOrder, width: number, units: number) {
+  const axis = width === 32 ? 18 : 32;
+  const leftWidth = axis - 2;
+  const rightWidth = width - axis;
+  const due = Math.max(0, Number(order.total) || 0);
+  const explicitChange = readOrderAmount(order, ["changeAmount", "changeDue", "change"]);
+  const entered = readOrderAmount(order, ["cashReceived", "cashTendered", "tenderedAmount", "amountTendered", "receivedAmount", "amountReceived"]);
+  const received = entered ?? (explicitChange === undefined ? due : due + explicitChange);
+  const change = explicitChange ?? Math.max(0, received - due);
+  const line = (leftLabel: string, leftAmount: number, rightText: string) => {
+    const leftPrefixWidth = charColumns(leftLabel);
+    const left = `${leftLabel}${receiptDollar(leftAmount, Math.max(0, leftWidth - leftPrefixWidth))}`;
+    return `  ${padColumns(left, leftWidth)}${padColumns(rightText, rightWidth)}`;
+  };
+  return [
+    line("應收：", due, `總數：${units}`),
+    line("實收：", received, `找零：${receiptDollar(change, Math.max(0, rightWidth - charColumns("找零：")))}`),
+  ];
+}
+
+function receiptCustomizationBlock(text: string, width: number) {
+  const font = width === 32 ? "\u001d!\x00" : "\u001d!\x01";
+  const wrapped = wrapReceiptLine(text, width);
+  return wrapped.map((line, index) => `${index === 0 ? font : ""}${line}${index === wrapped.length - 1 ? "\u001d!\x00" : ""}`);
+}
+
+function receiptOrderNoteBlock(text: string, width: number, label = "客人備註：") {
+  const note = `${label}${text}`;
+  const doubleWidth = width === 48 || charColumns(note) <= width / 2;
+  const font = doubleWidth ? "\u001d!\x11" : "\u001d!\x01";
+  const wrapped = wrapReceiptLine(note, doubleWidth ? width / 2 : width);
+  return wrapped.map((line, index) => `${index === 0 ? font : ""}${line}${index === wrapped.length - 1 ? "\u001d!\x00" : ""}`);
 }
 
 export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeName: string, test = false) {
   const width = printer.paperWidth === 58 ? 32 : 48;
+  const divider = "-".repeat(width);
   const deliveryPlatform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : "";
   const mode = order.serviceMode === "delivery" ? deliveryPlatform : order.serviceMode === "instore_dinein" ? `內用 ${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "外帶" : "遠端";
-  const isDelivery = order.serviceMode === "delivery";
-  const note = isDelivery
-    ? (order.note || "").replace(/取得協助|get\s+help|help\s+center/gi, "").replace(/[\s；;，,]+$/g, "").trim()
-    : order.note || "";
-  const printWidth = isDelivery ? Math.max(1, width - 2) : width;
-  const divider = "-".repeat(printWidth);
+  const title = cleanReceiptText(storeName || printer.receiptHeader.trim() || "橘點門市");
   const number = test ? "001" : visibleOrderNumber(order);
+  const headerWidth = width === 32 ? width : width / 2;
+  const headerFont = width === 32 ? "\u001d!\x01" : "\u001d!\x11";
+  const headerRows = [
+    ...wrapReceiptLine(title, headerWidth),
+    ...wrapReceiptLine(`${mode} ${number}`, headerWidth),
+  ];
   const time = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-  const lines = ["\u001b@", ...(isDelivery ? ["\u001dL\x18\x00"] : []), "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(order.serviceMode === "delivery" ? deliveryPlatform : storeName || printer.receiptHeader.trim() || "橘點門市", printWidth / 2),
-    ...wrapReceiptLine(order.serviceMode === "delivery" ? `單號：${order.platformOrderId || number}` : `${mode} ${number}`, printWidth / 2),
-    "\u001b!\x00", "\u001ba\u0000", `時間：${time}`,
-    ...(order.reprintFlag ? [isDelivery ? "【補印／歷史補單】" : "【補印】"] : []), ...(order.pickupTime ? [`取餐：${order.pickupTime}`] : []), ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
-    ...(order.phone ? [`電話：${order.phone}`] : []), divider,
-    isDelivery
-      ? `${padColumns("商品名稱", Math.round((printWidth * 0.68) / 2) * 2)}數量`
-      : `${padColumns("商品名稱", width === 32 ? 15 : 25)}${padColumns("數量", 6, "center")}${padColumns("金額", width - (width === 32 ? 21 : 31), "right")}`,
-    divider];
+  const metaRows = [
+    `時間：${time}`,
+    ...(order.reprintFlag ? ["【補印】"] : []),
+    ...(order.pickupTime ? [`取餐：${cleanReceiptText(order.pickupTime)}`] : []),
+    ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
+    ...(order.phone ? [`電話：${cleanReceiptText(order.phone)}`] : []),
+  ].flatMap((line) => wrapReceiptLine(cleanReceiptText(line), width));
+  const lines = [`\u001b@\u001ba\u0001${headerFont}${headerRows[0]}`];
+  for (let index = 1; index < headerRows.length; index += 1) lines.push(`${headerRows[index]}${index === headerRows.length - 1 ? "\u001d!\x00" : ""}`);
+  lines.push(`\u001ba\u0000${metaRows[0]}`, ...metaRows.slice(1), divider, `\u001d!\x01${receiptHeaderRow(width)}\u001d!\x00`, divider);
   for (const item of order.items || []) {
-    const qty = Math.max(0, Number(item.quantity) || 0); const lineTotal = (Number(item.unitPrice) || 0) * qty;
-    const itemRows = isDelivery ? deliveryReceiptRow(item.name, `x${qty}`, printWidth) : receiptRow(item.name, String(qty), money(lineTotal), width);
-    if (isDelivery) lines.push(`\u001d!\x11\u001bE\x01${itemRows.join("\n")}\u001bE\x00\u001d!\x00`);
-    else lines.push("\u001b!\x10", ...itemRows, "\u001b!\x00");
+    const quantity = Math.max(0, Number(item.quantity) || 0);
+    const amount = receiptTableAmount((Number(item.unitPrice) || 0) * quantity, receiptColumns(width).amount);
+    const itemRows = receiptRow(cleanReceiptText(item.name), String(quantity), amount, width);
+    itemRows.forEach((line, index) => lines.push(`${index === 0 ? "\u001d!\x01" : ""}${line}${index === itemRows.length - 1 ? "\u001d!\x00" : ""}`));
     for (const choice of customizationEntries(item)) {
-      const rawOptionName = choice.name.trim();
-      const optionName = isDelivery ? rawOptionName.replace(/^\s*(?:客製化|客製選項)\s*[:：]\s*/, "").trim() : rawOptionName;
-      if (!optionName) continue;
-      const optionText = `  ${isDelivery ? optionName : `${choice.group ? `${choice.group}：` : ""}${optionName}${choice.price ? ` (+${money(choice.price)})` : ""}`}`;
-      if (isDelivery) lines.push(`\u001d!\x01${wrapReceiptLine(optionText, printWidth).join("\n")}\u001d!\x00`);
-      else lines.push("\u001b!\x00", ...wrapReceiptLine(optionText, width));
+      const option = cleanReceiptText(`${choice.group ? `${choice.group}：` : ""}${choice.name}${choice.price ? ` (+${money(choice.price)})` : ""}`);
+      if (option) lines.push(...receiptCustomizationBlock(`  ${option}`, width));
     }
+    const itemNote = cleanReceiptText(item.note);
+    if (itemNote) lines.push(...receiptCustomizationBlock(`  單品備註：${itemNote}`, width));
   }
   const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
-  const statLeft = `應收金額：${isDelivery && order.amountAvailable === false ? "未顯示" : money(order.total)}`; const statRight = `商品總數：${units}`;
-  const statColumns = charColumns(statLeft) + charColumns(statRight);
-  const statRows = isDelivery
-    ? statColumns <= printWidth
-      ? [statLeft + " ".repeat(printWidth - statColumns) + statRight]
-      : [...wrapReceiptLine(statLeft, printWidth), ...wrapReceiptLine(statRight, printWidth)]
-    : [statLeft + " ".repeat(Math.max(1, width - statColumns)) + statRight];
-  lines.push(divider, "\u001bE\x01", ...statRows, "\u001bE\x00", divider);
-  if (note) {
-    if (isDelivery) {
-      const noteText = `備註：${note}`;
-      lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(noteText, Math.floor(printWidth / 2)), "\u001bE\x00\u001d!\x00");
-    } else {
-      const noteText = `★★★ 客人備註：${note.trim()} ★★★`;
-      const innerWidth = width - 4;
-      const border = `+${"-".repeat(width - 2)}+`;
-      lines.push("\u001b!\x30", border, ...wrapReceiptLine(noteText, innerWidth).map((line) => `| ${padColumns(line, innerWidth)} |`), border, "\u001b!\x00");
-    }
-  }
-  if (isDelivery) {
-    const cutleryText = order.cutleryRequired ? "【要附餐具】" : "不用餐具";
-    lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(cutleryText, Math.floor(printWidth / 2)), "\u001bE\x00\u001d!\x00");
-  }
-  if (printer.receiptFooter.trim()) lines.push(...wrapReceiptLine(printer.receiptFooter.trim(), printWidth));
-  lines.push("\n\n\n");
-  const output = lines.join("\n") + "\n";
-  return output;
+  const note = cleanReceiptText(order.note);
+  const totals = settlementRows(order, width, units);
+  lines.push(divider, `\u001d!\x01${totals[0]}`, `${totals[1]}\u001d!\x00`, divider);
+  if (note) lines.push(...receiptOrderNoteBlock(note, width));
+  const footer = cleanReceiptText(printer.receiptFooter);
+  if (footer) lines.push(...wrapReceiptLine(footer, width));
+  return lines.join("\n") + "\n\n\n";
 }
 
 function compactDeliveryReceiptText(order: RemoteOrder, printer: PrinterSettings) {
   const width = printer.paperWidth === 58 ? 32 : 48;
-  const clean = (value: unknown) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  const platform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : clean(order.sourceLabel).replace(/\s*外送$/, "") || "外送平台";
-  const number = clean(order.platformOrderId || visibleOrderNumber(order)) || visibleOrderNumber(order);
+  const divider = "-".repeat(width);
+  const platform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : cleanReceiptText(order.sourceLabel).replace(/\s*外送$/, "") || "外送平台";
+  const number = cleanReceiptText(order.platformOrderId || visibleOrderNumber(order)) || visibleOrderNumber(order);
   const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Math.floor(Number(item.quantity) || 0)), 0);
-  const lines = ["\u001b@", "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(platform, width / 2), ...wrapReceiptLine(`單號：${number}`, width / 2), "\u001b!\x00", "\u001ba\u0000", ...wrapReceiptLine(`共 ${units} 件商品`, width)];
+  const headerWidth = width === 32 ? width : width / 2;
+  const headerFont = width === 32 ? "\u001d!\x01" : "\u001d!\x11";
+  const headerRows = [...wrapReceiptLine(platform, headerWidth), ...wrapReceiptLine(`單號：${number}`, headerWidth)];
+  const lines = [`\u001b@\u001ba\u0001${headerFont}${headerRows[0]}`];
+  for (let index = 1; index < headerRows.length; index += 1) lines.push(`${headerRows[index]}${index === headerRows.length - 1 ? "\u001d!\x00" : ""}`);
+  lines.push(`\u001ba\u0000${divider}`, `\u001d!\x01共 ${units} 件商品\u001d!\x00`, divider);
   for (const item of order.items || []) {
     const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0));
-    lines.push("\u001b!\x10", ...wrapReceiptLine(`${clean(item.name)} x${quantity}`, width), "\u001b!\x00");
+    const itemRows = receiptRow(cleanReceiptText(item.name), String(quantity), "", width);
+    itemRows.forEach((line, index) => lines.push(`${index === 0 ? "\u001d!\x01" : ""}${line}${index === itemRows.length - 1 ? "\u001d!\x00" : ""}`));
     for (const choice of customizationEntries(item)) {
-      const option = clean(choice.group ? `${choice.group}：${choice.name}` : choice.name);
-      if (option) lines.push(...wrapReceiptLine(`  ${option}`, width));
+      const option = cleanReceiptText(choice.group ? `${choice.group}：${choice.name}` : choice.name);
+      if (option) lines.push(...receiptCustomizationBlock(`  ${option}`, width));
     }
-    const itemNote = clean(item.note);
-    if (itemNote) lines.push(...wrapReceiptLine(`  單品備註：${itemNote}`, width));
+    const itemNote = cleanReceiptText(item.note);
+    if (itemNote) lines.push(...receiptCustomizationBlock(`  單品備註：${itemNote}`, width));
   }
-  const orderNote = clean(order.note).replace(/取得協助|get\s+help|help\s+center/gi, "").trim();
-  if (orderNote) lines.push(...wrapReceiptLine(`整單備註：${orderNote}`, width));
-  lines.push("\u001bE\x01", ...wrapReceiptLine(`總金額：${order.amountAvailable === false ? "未取得" : money(order.total)}`, width), "\u001bE\x00", "\n\n\n");
-  return lines.join("\n") + "\n";
+  const note = cleanReceiptText(order.note).replace(/取得協助|get\s+help|help\s+center/gi, "").trim();
+  if (note) lines.push(...receiptOrderNoteBlock(note, width, "整單備註："));
+  const totalLabel = "總金額：";
+  const total = order.amountAvailable === false ? `${totalLabel}未取得` : `${totalLabel}${receiptTableAmount(order.total, width - charColumns(totalLabel))}`;
+  lines.push(divider, `\u001d!\x01${padColumns(total, width, "right")}\u001d!\x00`);
+  return lines.join("\n") + "\n\n\n";
 }
 
 export function labelText(order: RemoteOrder, item: RemoteOrder["items"][number], sequence: number, total: number, label: LabelPrinterSettings, storeName: string) {
@@ -216,7 +270,7 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
   const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
   for (let copy = 1; copy <= count; copy++) {
     jobs.push({ id: `${order.id}-receipt-${copy}`, payload: body, profile });
-    if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+    if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\u001d\u0056\u0000", profile });
   }
   return printRawBatch(jobs);
 }
