@@ -2132,8 +2132,14 @@ function EngineerModal(props: {
     : `Secure（加密）SPP：${bluetoothDiagnostics.secureSppListenerReady === true ? "已監聽" : "尚未監聽"}；Insecure（免加密）SPP：${bluetoothDiagnostics.insecureSppListenerReady === true ? "已監聽" : "尚未監聽"}`;
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
   const recentRawHexPackets = (props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
-    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; truncated?: boolean; receivedAt?: number }>;
+    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; truncated?: boolean; receivedAt?: number; isPrintContent?: boolean; previewByteCount?: number }>;
   }).recentRawHexPackets || [];
+  const sortedRawHexPackets = [...recentRawHexPackets].sort((left, right) => {
+    const leftLarge = left.isPrintContent ?? (left.byteCount ?? 0) > 20;
+    const rightLarge = right.isPrintContent ?? (right.byteCount ?? 0) > 20;
+    if (leftLarge !== rightLarge) return leftLarge ? -1 : 1;
+    return (right.receivedAt ?? 0) - (left.receivedAt ?? 0);
+  });
   const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（Epson ENPC 與 mDNS 已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或探索服務尚未就緒";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
   const updateLabelSettings = (patch: Partial<LabelPrinterSettings>) => props.setPrinterSettings((current) => ({ ...current, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(current.labelPrinter || {}), ...patch } }));
@@ -2181,8 +2187,8 @@ function EngineerModal(props: {
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy || props.bluetoothBridgeStatus.state === "stopped"} style={styles.outlineButton} onPress={props.onStopBluetoothBridge}><Text style={styles.outlineButtonText}>停止接收服務</Text></Pressable>
           {bluetoothLatestText ? <><Text style={styles.label}>最近收到的收據文字（供檢查，不等同已列印）</Text><Text selectable style={styles.helpText}>{bluetoothLatestText}</Text></> : null}
           <Text style={styles.label}>最近收到的原始 Hex 封包（工程師抓包除錯）</Text>
-          {recentRawHexPackets.length > 0 ? recentRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 8 }}>
-            <Text style={styles.helpText}>{packet.transport || "未知通道"}・{packet.byteCount ?? 0} bytes{packet.truncated ? "（僅顯示前 80 bytes）" : ""}</Text>
+          {sortedRawHexPackets.length > 0 ? sortedRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 8 }}>
+            <Text style={styles.helpText}>{packet.transport || "未知通道"}・總計 {packet.byteCount ?? 0} bytes{(packet.isPrintContent ?? (packet.byteCount ?? 0) > 20) ? "（大封包置頂；Hex 顯示前 32 bytes）" : packet.truncated ? `（Hex 顯示前 ${packet.previewByteCount ?? 80} bytes）` : ""}</Text>
             <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
             <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}</Text>
           </View>) : <Text style={styles.helpText}>尚未收到 SPP 或 TCP 9100 封包。</Text>}

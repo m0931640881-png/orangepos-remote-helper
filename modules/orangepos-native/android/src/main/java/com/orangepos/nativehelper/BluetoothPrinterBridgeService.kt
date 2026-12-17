@@ -44,7 +44,7 @@ private data class VirtualNetworkIdentity(val ip: ByteArray, val subnetMask: Byt
 
 /** Scans a continuous printer command stream, retaining partial control sequences across reads. */
 private class PrinterCommandStreamScanner {
-  data class Result(val printData: ByteArray, val replies: List<ByteArray>)
+  data class Result(val printData: ByteArray, val replies: List<ByteArray>, val awaitingRaster: Boolean)
 
   private var pending = ByteArray(0)
   private var opaquePayloadRemaining = 0L
@@ -60,23 +60,41 @@ private class PrinterCommandStreamScanner {
       val first = u8(data[index])
       val second = if (remaining >= 2) u8(data[index + 1]) else -1
 
-      // DLE EOT is an out-of-band query. Prioritize it even during opaque raster data
-      // so the peer receives a ready byte while a large bitmap is still streaming.
-      if (first == 0x10 && second == 0x04) {
-        if (remaining < 3) break
-        val selector = u8(data[index + 2])
-        val commandLength = if (selector == 0x12) 4 else 3
-        if (remaining < commandLength) break
-        replies += byteArrayOf(0x12)
-        index += commandLength
-        continue
-      }
-
+      // Raster bytes are opaque; escape sequences inside the image must not be parsed as controls.
       if (opaquePayloadRemaining > 0) {
         printData.write(data[index].toInt())
         index++
         opaquePayloadRemaining--
         continue
+      }
+
+      // DLE EOT is out-of-band while parsing command bytes, outside opaque raster payloads.
+      if (first == 0x10 && second == 0x04) {
+        if (remaining < 3) break
+        val selector = u8(data[index + 2])
+        val commandLength = if (selector == 0x12) 4 else 3
+        if (remaining < commandLength) break
+        replies += when (selector) {
+          0x01 -> byteArrayOf(0x16)
+          0x12 -> byteArrayOf(0x12, 0x12)
+          else -> byteArrayOf(0x12)
+        }
+        index += commandLength
+        continue
+      }
+
+      if (first == 0x1d && second == 0x28) {
+        if (remaining < 3) break
+        if (u8(data[index + 2]) == 0x4c) {
+          if (remaining < 5) break
+          val parameterLength = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
+          val commandLength = 5L + parameterLength
+          if (remaining.toLong() < commandLength) break
+          normalizeGsLRaster(data, index, parameterLength)?.let { printData.write(it) }
+          // Non-inline graphics functions are printer controls, not receipt text.
+          index += commandLength.toInt()
+          continue
+        }
       }
 
       if (first == 0x1d && second == 0x76) {
@@ -188,7 +206,7 @@ private class PrinterCommandStreamScanner {
       index++
     }
     pending = data.copyOfRange(index, data.size)
-    return Result(printData.toByteArray(), replies)
+    return Result(printData.toByteArray(), replies, opaquePayloadRemaining > 0 || isIncompleteGsL(pending))
   }
 
   @Synchronized
@@ -205,9 +223,44 @@ private class PrinterCommandStreamScanner {
     return true
   }
 
+  private fun isIncompleteGsL(data: ByteArray): Boolean {
+    if (data.size < 3 || u8(data[0]) != 0x1d || u8(data[1]) != 0x28 || u8(data[2]) != 0x4c) return false
+    if (data.size < 5) return true
+    val parameterLength = u8(data[3]) + (u8(data[4]) shl 8)
+    return data.size.toLong() < 5L + parameterLength
+  }
+
+  /** Converts Epson GS ( L Fn 112 row-packed raster payloads to the existing GS v 0 OCR input. */
+  private fun normalizeGsLRaster(data: ByteArray, offset: Int, parameterLength: Int): ByteArray? {
+    // Format: m=48, fn=112, format=48, bx, by, 49, xL, xH, yL, yH, then row data.
+    if (parameterLength < GS_L_RASTER_HEADER_BYTES) return null
+    if (u8(data[offset + 5]) != 0x30 || u8(data[offset + 6]) != 0x70 ||
+      u8(data[offset + 7]) != 0x30 || u8(data[offset + 10]) != 0x31) return null
+    val scaleX = u8(data[offset + 8])
+    val scaleY = u8(data[offset + 9])
+    if (scaleX !in 1..2 || scaleY !in 1..2) return null
+    val width = u8(data[offset + 11]) + (u8(data[offset + 12]) shl 8)
+    val height = u8(data[offset + 13]) + (u8(data[offset + 14]) shl 8)
+    if (width !in 1..MAX_GS_L_RASTER_SIDE || height !in 1..MAX_GS_L_RASTER_SIDE ||
+      width.toLong() * height > MAX_GS_L_RASTER_PIXELS) return null
+    val widthBytes = (width + 7) / 8
+    val payloadBytes = widthBytes.toLong() * height
+    if (payloadBytes != (parameterLength - GS_L_RASTER_HEADER_BYTES).toLong()) return null
+    val header = byteArrayOf(
+      0x1d, 0x76, 0x30, 0x00,
+      (widthBytes and 0xff).toByte(), (widthBytes ushr 8).toByte(),
+      (height and 0xff).toByte(), (height ushr 8).toByte(),
+    )
+    val payloadStart = offset + 5 + GS_L_RASTER_HEADER_BYTES
+    return header + data.copyOfRange(payloadStart, payloadStart + payloadBytes.toInt())
+  }
+
   private fun u8(value: Byte) = value.toInt() and 0xff
 
   private companion object {
+    const val GS_L_RASTER_HEADER_BYTES = 10
+    const val MAX_GS_L_RASTER_SIDE = 4096
+    const val MAX_GS_L_RASTER_PIXELS = 8_000_000L
     val GS_E_PREFIX = byteArrayOf(0x1d, 0x28, 0x45, 0x02, 0x00, 0x06)
     val PRINTER_MODEL_REPLY = byteArrayOf(0x5f) + "TM-m30".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
     val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
@@ -322,6 +375,8 @@ class BluetoothPrinterBridgeService : Service() {
       .putBoolean(KEY_BLUETOOTH_CLASS_SPOOFED, false).putString(KEY_BLUETOOTH_CLASS_ERROR, "").apply()
     prefs(this).edit().putString(KEY_IDENTITY, identity).putBoolean(KEY_BLUETOOTH_ENABLED, useBluetooth)
       .putBoolean(KEY_TCP_ENABLED, useTcp).apply()
+    // A new listener session must not expose the previous session's receipt preview.
+    prefs(this).edit().remove(KEY_LATEST_JOB).apply()
     updateState(this, "starting", identity, "")
     startForegroundCompat(buildNotification(if (useBluetooth && useTcp) "等待藍牙 SPP 與 Wi-Fi TCP 9100 連線" else if (useTcp) "等待 Wi-Fi TCP 9100 連線" else "等待藍牙 SPP 連線"))
     if (useBluetooth) {
@@ -650,7 +705,7 @@ class BluetoothPrinterBridgeService : Service() {
     prefs(this).edit().putInt(KEY_ACTIVE_SPP_CLIENTS, sppCount).putInt(KEY_ACTIVE_TCP_CLIENTS, tcpCount).apply()
   }
 
-  private fun bufferPrintBytes(data: ByteArray, buffer: ByteArrayOutputStream, lock: Any, identity: String): ScheduledFuture<*>? {
+  private fun bufferPrintBytes(data: ByteArray, buffer: ByteArrayOutputStream, lock: Any, identity: String, allowIdleFlush: Boolean = true): ScheduledFuture<*>? {
     if (data.isEmpty()) return null
     val completeJobs = mutableListOf<ByteArray>()
     var idleFlush: ScheduledFuture<*>? = null
@@ -667,7 +722,7 @@ class BluetoothPrinterBridgeService : Service() {
         buffer.reset()
         buffer.write(incomplete)
       }
-      if (BluetoothReceiptDecoder.hasReceiptContent(buffer.toByteArray())) {
+      if (allowIdleFlush && BluetoothReceiptDecoder.hasReceiptContent(buffer.toByteArray())) {
         idleFlush = scheduler.schedule({ flushJob(buffer, lock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
       }
     }
@@ -694,28 +749,34 @@ class BluetoothPrinterBridgeService : Service() {
   /** Stores a bounded diagnostic snapshot of each transport read without changing print data. */
   private fun recordRawPacket(transport: String, data: ByteArray, repliesSent: List<ByteArray>) {
     if (data.isEmpty()) return
-    val capturedBytes = minOf(data.size, MAX_CAPTURED_HEX_BYTES)
+    val isPrintContent = data.size > LARGE_PACKET_THRESHOLD_BYTES
+    val capturedBytes = minOf(data.size, if (isPrintContent) MAX_LARGE_PACKET_PREVIEW_BYTES else MAX_CAPTURED_HEX_BYTES)
     val hex = formatHex(data, capturedBytes)
     val txReplyHex = repliesSent.joinToString(" | ") { reply -> formatHex(reply, reply.size) }
     val packet = JSONObject()
       .put("transport", transport)
       .put("byteCount", data.size)
       .put("hex", hex)
+      .put("isPrintContent", isPrintContent)
+      .put("previewByteCount", capturedBytes)
       .put("txReplyHex", txReplyHex)
-      .put("truncated", data.size > MAX_CAPTURED_HEX_BYTES)
+      .put("truncated", data.size > capturedBytes)
       .put("receivedAt", System.currentTimeMillis().toDouble())
     synchronized(packetCaptureLock) {
       val store = prefs(this)
       val previous = runCatching { JSONArray(store.getString(KEY_RECENT_RAW_HEX_PACKETS, "[]") ?: "[]") }
         .getOrDefault(JSONArray())
-      val recent = JSONArray().put(packet)
-      var copied = 0
+      val pinned = mutableListOf<JSONObject>()
+      val ordinary = mutableListOf<JSONObject>()
       for (index in 0 until previous.length()) {
-        if (copied >= MAX_RECENT_HEX_PACKETS - 1) break
         val entry = previous.optJSONObject(index) ?: continue
-        recent.put(entry)
-        copied++
+        val isLarge = entry.optBoolean("isPrintContent", entry.optInt("byteCount", 0) > LARGE_PACKET_THRESHOLD_BYTES)
+        if (isLarge) pinned += JSONObject(entry.toString()) else ordinary += JSONObject(entry.toString())
       }
+      if (isPrintContent) pinned.add(0, packet) else ordinary.add(0, packet)
+      val recent = JSONArray()
+      pinned.take(MAX_RECENT_PINNED_HEX_PACKETS).forEach { recent.put(it) }
+      ordinary.take(MAX_RECENT_ORDINARY_HEX_PACKETS).forEach { recent.put(it) }
       store.edit().putString(KEY_RECENT_RAW_HEX_PACKETS, recent.toString()).apply()
     }
   }
@@ -758,9 +819,13 @@ class BluetoothPrinterBridgeService : Service() {
             runCatching { recordRawPacket("TCP 9100", receivedBytes, repliesSent) }
               .onFailure { Log.w(TAG, "Could not save TCP printer hex diagnostics", it) }
           }
+          if (filtered.awaitingRaster) {
+            flushFuture?.cancel(false)
+            flushFuture = null
+          }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
-            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, allowIdleFlush = !filtered.awaitingRaster)
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -829,9 +894,13 @@ class BluetoothPrinterBridgeService : Service() {
             runCatching { recordRawPacket("Bluetooth SPP", receivedBytes, repliesSent) }
               .onFailure { Log.w(TAG, "Could not save Bluetooth printer hex diagnostics", it) }
           }
+          if (filtered.awaitingRaster) {
+            flushFuture?.cancel(false)
+            flushFuture = null
+          }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
-            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, allowIdleFlush = !filtered.awaitingRaster)
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -862,6 +931,7 @@ class BluetoothPrinterBridgeService : Service() {
     try {
       val decoded = BluetoothReceiptDecoder.decode(raw, recognizer)
       val json = decoded.toJson(identity)
+      json.put("rawText", sanitizeReceiptPreview(decoded.rawText))
       val store = prefs(this)
       store.edit()
         .putString(KEY_LATEST_JOB, json.toString())
@@ -911,6 +981,11 @@ class BluetoothPrinterBridgeService : Service() {
     }
   }
 
+  private fun sanitizeReceiptPreview(text: String): String =
+    text.replace("\u00ee", "").replace("\u00ef", "")
+      .replace(Regex("(?i)(?<![A-Za-z0-9])EE(?![A-Za-z0-9])"), "")
+      .replace(Regex("[\\t ]{2,}"), " ").trim()
+
   private fun startCaptureRecovery() {
     if (recoveryStarted) return
     recoveryStarted = true
@@ -944,6 +1019,7 @@ class BluetoothPrinterBridgeService : Service() {
     resetSppListenerReadiness()
     setListenerReady(tcp = false)
     closeActiveConnections()
+    prefs(this).edit().remove(KEY_LATEST_JOB).apply()
     updateState(this, "stopped", selectedIdentity, "")
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
   }
@@ -1026,7 +1102,10 @@ class BluetoothPrinterBridgeService : Service() {
     private const val HEARTBEAT_INTERVAL_SECONDS = 10L
     private val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
     private const val MAX_CAPTURED_HEX_BYTES = 80
-    private const val MAX_RECENT_HEX_PACKETS = 3
+    private const val LARGE_PACKET_THRESHOLD_BYTES = 20
+    private const val MAX_LARGE_PACKET_PREVIEW_BYTES = 32
+    private const val MAX_RECENT_PINNED_HEX_PACKETS = 3
+    private const val MAX_RECENT_ORDINARY_HEX_PACKETS = 3
     private const val HEX_DIGITS = "0123456789ABCDEF"
     private const val MAX_JOB_BYTES = 2 * 1024 * 1024
     private const val TCP_PORT = 9100
