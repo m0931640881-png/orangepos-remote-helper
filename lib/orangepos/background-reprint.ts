@@ -48,13 +48,12 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
       const items = captured.items || [];
       const total = Number(captured.total);
       const fingerprintFallback = /^[a-f0-9]{64}$/i.test(captured.captureFingerprint || "");
-      if (!(platform === "uber" || platform === "foodpanda") || (!captured.platformOrderId && !fingerprintFallback) || items.length === 0 || !Number.isFinite(total) || total <= 0) {
+      if (!(platform === "uber" || platform === "foodpanda") || (!captured.platformOrderId && !fingerprintFallback) || items.length === 0 || !Number.isFinite(total) || total < 0) {
         throw new Error("目前外送訂單資料不完整，未送出列印。");
       }
-      if (automatic && (captured.autoCaptureEligible !== true || captured.amountAvailable !== true || captured.totalEstimated === true ||
-        items.some((item) => !Number.isInteger(item.quantity) || item.quantity < 1 || !Number.isFinite(item.unitPrice) || item.unitPrice < 0) ||
-        Math.abs(items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0) - total) > 0.01)) {
-        throw new Error("外送單的解析完整性或品項合計未通過檢核；保留本機記錄但不自動列印或開票。");
+      if (automatic && (captured.autoCaptureEligible !== true ||
+        items.some((item) => !item.name?.trim() || !Number.isInteger(item.quantity) || item.quantity < 1))) {
+        throw new Error("外送單缺少可用商品名稱或數量；保留本機記錄但不自動列印。");
       }
       const config = await native.getEngineerConfig();
       const printer: PrinterSettings = {
@@ -103,7 +102,11 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         const latestOrders = await native.getOrders();
         const savedOrder = latestOrders.find((item) => item.id === order.id) || { ...order, printSubmitted: true, nativePrintPending: false };
         await cacheOrderHistory(latestOrders, savedOrder);
-        if (config.invoiceAutoIssue === true && config.invoiceModuleEnabled !== false) {
+        if (config.invoiceAutoIssue === true && config.invoiceModuleEnabled !== false && order.amountAvailable !== true) {
+          notify("外送收據與標籤已送出；因沒有解析到實付總計，未自動開立電子發票。");
+        } else if (config.invoiceAutoIssue === true && config.invoiceModuleEnabled !== false && total <= 0) {
+          notify("外送收據與標籤已送出；金額為零，未自動開立電子發票。");
+        } else if (config.invoiceAutoIssue === true && config.invoiceModuleEnabled !== false) {
           try {
             const invoiced = await native.issueDeliveryInvoice(order.id);
             if (invoiced?.invoiceStatus === "issued" && invoiced.invoicePrintStatus === "pending") {

@@ -3,6 +3,7 @@ import type { ErrorBoundaryProps } from "expo-router";
 import {
   AppState,
   Alert,
+  BackHandler,
   Linking,
   Modal,
   Platform,
@@ -119,6 +120,8 @@ export default function HomeScreen() {
   const [config, setConfig] = useState<EngineerConfig>({ cloudflareToken: "", folderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: DEFAULT_REDIRECT_SERVER_URL, storeId: DEFAULT_STORE_ID });
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatus>({ machineCode: "", trialStartedAt: "", trialEndsAt: "", trialDaysRemaining: 0, licensed: false, valid: false });
   const [licenseFeedback, setLicenseFeedback] = useState("");
+  const [licenseCode, setLicenseCode] = useState("");
+  const [licenseBusy, setLicenseBusy] = useState(false);
   const [serverOnline, setServerOnline] = useState(false);
   const [orders, setOrders] = useState<RemoteOrder[]>([]);
   const [todayCount, setTodayCount] = useState(0);
@@ -722,6 +725,7 @@ export default function HomeScreen() {
           const saved = await native.getEngineerConfig();
           setFolderUri(saved.folderUri || "");
           setBackupFolderUri(saved.backupFolderUri || "");
+          setLicenseStatus(await native.getLicenseStatus());
         } catch (error) {
           reportFailure("恢復前景時讀取設定", error);
         }
@@ -729,6 +733,22 @@ export default function HomeScreen() {
     });
     return () => subscription.remove();
   }, [ready, reportFailure]);
+
+  useEffect(() => {
+    const locked = !ready || !licenseStatus.valid;
+    if (!locked) return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => true);
+    return () => subscription.remove();
+  }, [ready, licenseStatus.valid]);
+
+  useEffect(() => {
+    if (!ready || !licenseStatus.valid || licenseStatus.permanent) return;
+    const timer = setInterval(() => {
+      void loadNativeBridge().then((native) => native.getLicenseStatus()).then(setLicenseStatus)
+        .catch((error) => reportFailure("本機授權狀態檢查", error));
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [ready, licenseStatus.valid, licenseStatus.permanent, reportFailure]);
 
   useEffect(() => {
     if (!ready || !configured) return;
@@ -1184,14 +1204,37 @@ export default function HomeScreen() {
     ]);
   };
 
-  const validateOfflineLicense = async () => {
-    const native = await loadNativeBridge();
-    const current = await native.getEngineerConfig();
-    const result = await native.saveEngineerConfig({ ...current, businessLicenseCode: config.businessLicenseCode || "" });
-    if (!result.saved) throw new Error("授權設定保存失敗");
-    const next = await native.getLicenseStatus();
-    setLicenseStatus(next);
-    setLicenseFeedback(next.licensed ? "永久授權已啟用。" : next.valid ? "授權碼不符合，仍可使用目前試用期限。" : "授權碼不符合，請聯絡客服人員。");
+  const activateOfflineTrial = async () => {
+    if (licenseBusy) return;
+    setLicenseBusy(true);
+    try {
+      const result = await (await loadNativeBridge()).activateOfflineTrial(licenseCode.trim());
+      if (result.status) setLicenseStatus(result.status);
+      if (!result.ok) {
+        const message = result.error === "trial_expired_contact_vendor" ? "本機試用已到期，請由工程師登入後開通永久正式版。" : result.error === "activation_rate_limited" ? `授權碼連續輸入錯誤，請 ${Math.ceil(Number(result.retryAfterSeconds || 900) / 60)} 分鐘後再試。` : "授權碼不正確或本機授權紀錄異常，請檢查後重試。";
+        setLicenseFeedback(message);
+        return;
+      }
+      setLicenseCode("");
+      setLicenseFeedback("本機授權驗證成功，7 天保護期已啟動。");
+    } catch (error) {
+      setLicenseFeedback(`本機授權失敗：${errorText(error)}`);
+    } finally { setLicenseBusy(false); }
+  };
+
+  const activatePermanentLicense = async () => {
+    if (licenseBusy) return;
+    setLicenseBusy(true);
+    try {
+      const result = await (await loadNativeBridge()).activatePermanentLicense(ENGINEER_PASSWORD);
+      if (result.status) setLicenseStatus(result.status);
+      if (!result.ok) throw new Error(result.error === "license_storage_failed" ? "永久授權無法安全保存。" : "原生工程師密碼核對失敗。");
+      setLicenseFeedback("永久正式版已在本機安全保存，可離線使用。");
+      Alert.alert("開通完成", "永久正式版已在本機保存。此授權僅限此裝置，離線仍可使用。");
+    } catch (error) {
+      setLicenseFeedback(`永久版開通失敗：${errorText(error)}`);
+      Alert.alert("開通失敗", errorText(error));
+    } finally { setLicenseBusy(false); }
   };
 
   const performReprint = async (order: RemoteOrder, kind: "receipt" | "label") => {
@@ -1518,7 +1561,7 @@ export default function HomeScreen() {
     onChooseFolder: chooseFolder, onTestFolder: testFolder, onChooseBackupFolder: chooseUsbFolder,
     onExportBackup: exportBackup, onRestoreBackup: restoreBackup, onSave: activate,
     hqQrUrl, qrCodeComponent: qrCodeComponent, showHqQr, onToggleHqQr: () => setShowHqQr((value) => !value),
-    settings: config, onSettingsChange: (patch: Partial<EngineerConfig>) => setConfig((current) => ({ ...current, ...patch })), licenseStatus, licenseFeedback, onValidateLicense: validateOfflineLicense,
+    settings: config, onSettingsChange: (patch: Partial<EngineerConfig>) => setConfig((current) => ({ ...current, ...patch })), licenseStatus, licenseFeedback, onActivatePermanentLicense: activatePermanentLicense, licenseBusy,
   };
   const deliveryReportModalProps = {
     visible: showDeliveryReport,
@@ -1575,6 +1618,7 @@ export default function HomeScreen() {
   const StatusMessage = () => (
     <View style={[styles.startupBanner, startupError && styles.startupBannerError]}>
       <Text style={[styles.startupBannerText, startupError && styles.startupBannerErrorText]}>{startupError ? "系統需要檢查，請確認一般設定與服務權限。" : configured ? "系統已就緒，可正常接單。" : "正在準備接單服務…"}</Text>
+      {licenseStatus.valid ? <Text style={[styles.startupBannerText, { fontSize: 12, marginTop: 3 }]}>{licenseStatus.permanent ? "授權狀態：永久正式版" : `授權保護期：剩餘 ${licenseStatus.trialDaysRemaining} 天`}</Text> : null}
     </View>
   );
   const QRCodeView = qrCodeComponent;
@@ -1587,6 +1631,32 @@ export default function HomeScreen() {
         <Text style={styles.previewTitle}>已轉發至主機</Text>
         <View style={styles.emptyCard}><Text style={styles.emptyTitle}>正在檢查背景接單服務</Text><Text style={styles.emptyText}>畫面已先就緒，完成資料夾授權檢查後會自動啟動服務。</Text></View>
       </View>
+    </View>
+  );
+
+  if (!licenseStatus.valid) return (
+    <View style={[styles.safe, { justifyContent: "center", paddingHorizontal: 22, backgroundColor: "#FFF8F2" }]}>
+      <StatusBar barStyle="dark-content" />
+      <View style={{ backgroundColor: "#FFFFFF", borderRadius: 22, padding: 24, borderWidth: 1, borderColor: "#F1D2BE", gap: 12 }}>
+        <Text style={{ color: "#A53A16", fontSize: 13, fontWeight: "900", letterSpacing: 1 }}>ORANGEPOS 本機授權</Text>
+        <Text style={{ color: "#17211D", fontSize: 24, fontWeight: "900" }}>{licenseStatus.state === "expired" ? "授權保護期已到期" : "系統授權開通"}</Text>
+        <Text style={styles.bodyText}>{licenseStatus.state === "expired" ? "請聯絡工程師開通永久正式版。此裝置的資料仍保留在本機。" : "此裝置首次使用須先以機器碼對應的授權碼啟動 7 天保護期。"}</Text>
+        <Text style={styles.label}>本機機器碼</Text>
+        <Text selectable style={{ color: "#17211D", fontSize: 30, fontWeight: "900", letterSpacing: 5, textAlign: "center", paddingVertical: 8 }}>{licenseStatus.machineCode || "----"}</Text>
+        {licenseStatus.state !== "expired" ? <>
+          <Text style={styles.label}>請輸入 4–5 碼授權碼</Text>
+          <TextInput value={licenseCode} onChangeText={(value) => setLicenseCode(value.replace(/\D/g, "").slice(0, 5))} keyboardType="number-pad" maxLength={5} placeholder="依原授權公式輸入" style={styles.input} accessibilityLabel="本機授權碼" onSubmitEditing={() => void activateOfflineTrial()} />
+          <Pressable style={[styles.primaryButton, (licenseBusy || licenseCode.length < 4) && styles.disabledButton]} disabled={licenseBusy || licenseCode.length < 4} onPress={() => void activateOfflineTrial()}><Text style={styles.primaryButtonText}>{licenseBusy ? "正在驗證…" : "驗證並啟動 7 天保護期"}</Text></Pressable>
+        </> : null}
+        {licenseFeedback ? <Text style={[styles.testResult, { color: licenseStatus.state === "expired" ? "#A53A16" : "#B42318" }]}>{licenseFeedback}</Text> : null}
+        <Pressable style={styles.outlineButton} onPress={() => setShowEngineerAuth(true)}><Text style={styles.outlineButtonText}>工程師登入／開通永久正式版</Text></Pressable>
+        <Text style={styles.helpText}>離線授權儲存於本機 Android Keystore 與 App 私有資料；清除 App 資料、卸載重裝、root 或遭反編譯不在此純本機保護的抵抗範圍。</Text>
+      </View>
+      {showEngineerAuth ? <View style={styles.modalShade}><View style={styles.modalCard}><Text style={styles.modalTitle}>工程師驗證</Text><Text style={styles.modalText}>請輸入工程師密碼以開啟後台。</Text><TextInput value={engineerPassword} onChangeText={setEngineerPassword} secureTextEntry keyboardType="number-pad" style={styles.input} placeholder="工程師密碼" accessibilityLabel="工程師密碼" /><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => { setShowEngineerAuth(false); setEngineerPassword(""); }}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={() => {
+        if (engineerPassword !== ENGINEER_PASSWORD) { Alert.alert("驗證失敗", "工程師密碼錯誤。"); return; }
+        setEngineerPassword(""); setShowEngineerAuth(false); setShowEngineerPanel(true);
+      }}><Text style={styles.primaryButtonText}>驗證並進入後台</Text></Pressable></View></View></View> : null}
+      <EngineerModal {...engineerModalProps} />
     </View>
   );
 
@@ -1933,7 +2003,7 @@ function EngineerModal(props: {
   onChooseFolder: () => void; onTestFolder: () => void; onChooseBackupFolder: () => void; onExportBackup: () => void; onRestoreBackup: () => void; onSave: () => void;
   hqQrUrl: string; qrCodeComponent: ComponentType<QrCodeProps> | null; showHqQr: boolean; onToggleHqQr: () => void;
   settings: EngineerConfig; onSettingsChange: (patch: Partial<EngineerConfig>) => void; licenseStatus: LicenseStatus;
-  licenseFeedback: string; onValidateLicense: () => Promise<void>;
+  licenseFeedback: string; onActivatePermanentLicense: () => Promise<void>; licenseBusy: boolean;
 }) {
   const QRCode = props.qrCodeComponent;
   const [invoiceQuota, setInvoiceQuota] = useState({ remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/" });
@@ -2084,11 +2154,10 @@ function EngineerModal(props: {
         <Text style={styles.helpText}>排程於設定時間附近每分鐘檢查；寄送成功後當日不重寄。需網路及有效 SMTP 帳密，尚未用店家郵件伺服器驗證。</Text>
         <Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("reconciliation")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable>
         </> : null}
-        <Text style={styles.label}>離線永久授權</Text>
+        <Text style={styles.label}>離線授權管理</Text>
         <Text selectable style={styles.testResult}>本機機器碼：{props.licenseStatus.machineCode || "載入中"}</Text>
-        <Text style={styles.helpText}>請將上方本機機器碼提供給客服人員，以取得專屬永久授權碼。</Text>
-        <TextInput style={styles.input} value={props.settings.businessLicenseCode || ""} onChangeText={(value) => props.onSettingsChange({ businessLicenseCode: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" maxLength={8} placeholder="輸入永久授權碼" />
-        <Pressable style={styles.secondaryWide} onPress={() => void props.onValidateLicense()}><Text style={styles.secondaryText}>驗證並啟用</Text></Pressable>
+        <Text style={styles.helpText}>{props.licenseStatus.permanent ? "永久正式版已開通並保存在本機。" : props.licenseStatus.valid ? `授權保護期：剩餘 ${props.licenseStatus.trialDaysRemaining} 天。` : "目前未授權或保護期已到期。"}僅可透過工程師密碼從此後台開通永久版。</Text>
+        <Pressable style={[styles.secondaryWide, (props.licenseBusy || props.licenseStatus.permanent) && styles.disabledButton]} disabled={props.licenseBusy || props.licenseStatus.permanent} onPress={() => void props.onActivatePermanentLicense()}><Text style={styles.secondaryText}>{props.licenseStatus.permanent ? "永久正式版已開通" : props.licenseBusy ? "正在安全保存…" : "開通永久正式版"}</Text></Pressable>
         {props.licenseFeedback ? <Text style={styles.testResult}>{props.licenseFeedback}</Text> : null}
         {props.panelModules.single ? <>
           <Text style={styles.label}>每日流水牌號起始值（僅單機模式）</Text>

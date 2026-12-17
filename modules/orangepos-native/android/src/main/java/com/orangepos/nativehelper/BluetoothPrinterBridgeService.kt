@@ -325,16 +325,22 @@ class BluetoothPrinterBridgeService : Service() {
         .putString(KEY_ERROR, "")
         .apply()
       updateState(this, "listening", identity, "")
-      if (decoded.autoCaptureEligible && decoded.platform != null && decoded.amount != null) {
+      if (decoded.autoCaptureEligible && decoded.platform != null) {
+        val amountAvailable = decoded.amount?.let { it.isFinite() && it >= 0.0 } == true
+        val itemTotal = decoded.items.sumOf { item ->
+          item.optDouble("displayedAmount", Double.NaN).takeIf { it.isFinite() }
+            ?: (item.optDouble("unitPrice", 0.0).coerceAtLeast(0.0) * item.optInt("quantity", 0).coerceAtLeast(0))
+        }
+        val bookkeepingTotal = decoded.amount ?: itemTotal
         val capture = JSONObject()
           .put("autoCaptureEligible", true)
           .put("platform", decoded.platform)
           .put("platformOrderId", decoded.orderNumber ?: "")
           .put("customerName", decoded.customerName ?: "")
           .put("captureFingerprint", decoded.captureFingerprint)
-          .put("total", decoded.amount)
-          .put("amountAvailable", true)
-          .put("totalEstimated", false)
+          .put("total", bookkeepingTotal)
+          .put("amountAvailable", amountAvailable)
+          .put("totalEstimated", !amountAvailable)
           .put("items", JSONArray(decoded.items))
           .put("note", decoded.notes.joinToString("；").take(20_000))
         val savedOrder = LocalStore(this).recordDeliveryCapture(

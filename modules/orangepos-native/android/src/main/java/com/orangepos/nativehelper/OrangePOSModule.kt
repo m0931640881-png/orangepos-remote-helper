@@ -363,6 +363,14 @@ class OrangePOSModule : Module() {
       jsonObjectToMap(LocalStore(context).licenseStatus())
     }
 
+    Function("activateOfflineTrial") { code: String ->
+      jsonObjectToMap(LocalStore(context).activateOfflineTrial(code.trim()))
+    }
+
+    Function("activatePermanentLicense") { engineerPassword: String ->
+      jsonObjectToMap(LocalStore(context).activatePermanentLicense(engineerPassword))
+    }
+
     Function("getInvoiceQuotaWarnings") {
       jsonObjectToMap(EInvoiceService.quotaWarnings(context))
     }

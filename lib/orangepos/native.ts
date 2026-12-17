@@ -9,6 +9,7 @@ export type OrderLine = {
   name: string;
   quantity: number;
   unitPrice: number;
+  note?: string;
   printLabel?: boolean;
   isOrderExtra?: boolean;
   orderExtraId?: string;
@@ -144,7 +145,8 @@ export type EngineerConfig = {
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
   lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosStatus?: { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
 };
-export type LicenseStatus = { machineCode: string; trialStartedAt: string; trialEndsAt: string; trialDaysRemaining: number; licensed: boolean; valid: boolean };
+export type LicenseStatus = { machineCode: string; trialStartedAt: string; trialEndsAt: string; trialDaysRemaining: number; licensed: boolean; valid: boolean; permanent?: boolean; state?: "unlicensed" | "trial" | "expired" | "permanent" | "integrity_error" | "storage_error" };
+export type LicenseActivationResult = { ok: boolean; error?: string; retryAfterSeconds?: number; status?: LicenseStatus };
 export type DeliveryReportRow = {
   snapshotId: string; orderId: string; platformOrderId: string; platform: "uber" | "foodpanda";
   capturedAt: string; date: string; status: string; voided: boolean; originalAmount: number;
@@ -242,6 +244,8 @@ type NativeOrangePOS = {
   saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number): { ok: boolean; error?: string; uberCommissionRate?: number; foodpandaCommissionRate?: number };
   exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search: string): DeliveryReportExport;
   getLicenseStatus(): LicenseStatus;
+  activateOfflineTrial(code: string): LicenseActivationResult;
+  activatePermanentLicense(engineerPassword: string): LicenseActivationResult;
   getInvoiceQuotaWarnings(): { remaining: number; lowStock: boolean; periodChangeReminder: boolean; amegoUrl: string; ecpayUrl: string };
   openBatteryOptimizationSettings(): boolean;
   isIgnoringBatteryOptimizations(): boolean;
@@ -306,7 +310,9 @@ export const OrangePOSNative = {
   async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
   async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },
   async exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search = ""): Promise<DeliveryReportExport> { return getNative()?.exportDeliveryReportCsv(platform, fromDate, toDate, search) ?? { ok: false, error: "native_module_unavailable" }; },
-  async getLicenseStatus(): Promise<LicenseStatus> { return getNative()?.getLicenseStatus() ?? { machineCode: "", trialStartedAt: "", trialEndsAt: "", trialDaysRemaining: 0, licensed: false, valid: false }; },
+  async getLicenseStatus(): Promise<LicenseStatus> { return getNative()?.getLicenseStatus() ?? { machineCode: "", trialStartedAt: "", trialEndsAt: "", trialDaysRemaining: 0, licensed: false, valid: false, state: "unlicensed" }; },
+  async activateOfflineTrial(code: string): Promise<LicenseActivationResult> { return getNative()?.activateOfflineTrial(code) ?? { ok: false, error: "native_module_unavailable" }; },
+  async activatePermanentLicense(engineerPassword: string): Promise<LicenseActivationResult> { return getNative()?.activatePermanentLicense(engineerPassword) ?? { ok: false, error: "native_module_unavailable" }; },
   async getInvoiceQuotaWarnings() { return getNative()?.getInvoiceQuotaWarnings() ?? { remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/" }; },
   async openBatteryOptimizationSettings(): Promise<boolean> { return getNative()?.openBatteryOptimizationSettings() ?? false; },
   async isIgnoringBatteryOptimizations(): Promise<boolean> { return getNative()?.isIgnoringBatteryOptimizations() ?? false; },

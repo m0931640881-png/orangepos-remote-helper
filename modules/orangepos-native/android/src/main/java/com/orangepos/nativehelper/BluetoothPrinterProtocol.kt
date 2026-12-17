@@ -126,10 +126,11 @@ internal object BluetoothReceiptDecoder {
     }.joinToString("\n")
     val text = sequenceOf(candidates.firstOrNull().orEmpty(), ocrText)
       .filter { it.isNotBlank() }.joinToString("\n").take(MAX_RECEIPT_TEXT_CHARS)
-    // Parse decoded ESC/POS text once; OCR is kept for review and never duplicated into
-    // line items. OCR-only receipts remain visible but are not automatically booked.
+    // Prefer native text when present; otherwise parse offline OCR text. Never merge both
+    // streams into one item list because raster text can duplicate the decoded text.
     val structuredText = candidates.firstOrNull().orEmpty()
-    val lines = (if (structuredText.isNotBlank()) structuredText else ocrText)
+    val parsedText = if (structuredText.isNotBlank()) structuredText else ocrText
+    val lines = parsedText
       .lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
     val platform = extractPlatform(lines)
     val orderNumber = extractOrderNumber(lines)
@@ -137,16 +138,11 @@ internal object BluetoothReceiptDecoder {
     val items = extractItems(lines)
     val notes = extractNotes(lines)
     val customerName = extractCustomerName(lines)
-    val completeLineAmounts = items.isNotEmpty() && items.all { it.has("displayedAmount") }
-    val lineTotal = items.sumOf { it.optDouble("displayedAmount", Double.NaN) }
-    val amountMatchesItems = amount != null && completeLineAmounts && kotlin.math.abs(lineTotal - amount) <= 0.01
     val reason = when {
-      structuredText.isBlank() -> "ocr_only_review_required"
+      parsedText.isBlank() -> "no_text_or_ocr_content"
       platform == null -> "platform_marker_missing_or_ambiguous"
-      amount == null || amount <= 0.0 -> "explicit_total_missing"
-      items.isEmpty() || !completeLineAmounts -> "complete_item_prices_missing"
-      !amountMatchesItems -> "item_amounts_do_not_match_total"
-      else -> "verified_text_fields"
+      items.isEmpty() -> "valid_items_missing"
+      else -> if (structuredText.isBlank()) "ocr_items_ready" else "text_items_ready"
     }
     val fingerprintInput = JSONObject().put("platform", platform ?: "unknown")
       .put("amount", amount ?: JSONObject.NULL).put("items", JSONArray(items)).put("notes", JSONArray(notes)).toString()
@@ -161,7 +157,9 @@ internal object BluetoothReceiptDecoder {
       notes = notes,
       customerName = customerName,
       captureFingerprint = fingerprint,
-      autoCaptureEligible = structuredText.isNotBlank() && platform != null && amountMatchesItems && amount?.let { it > 0.0 } == true && items.isNotEmpty(),
+      autoCaptureEligible = parsedText.isNotBlank() && platform != null && items.isNotEmpty() && items.all {
+        it.optString("name").isNotBlank() && it.optInt("quantity", 0) in 1..99
+      },
       captureEligibilityReason = reason,
       encodingCandidates = candidates.drop(1).distinct().take(2),
       imageCount = decoded.imageCount,
@@ -309,6 +307,7 @@ internal object BluetoothReceiptDecoder {
     )
     val result = mutableListOf<JSONObject>()
     val modifier = Regex("^(甜度|糖度|冰塊|冰量|加料|客製化|客製選項)\\s*[:：]?\\s*(.+?)(?:\\s*[+＋]\\s*([0-9]+(?:\\.[0-9]{1,2})?))?$")
+    val itemNote = Regex("^(?:單品|商品)備註\\s*[:：]?\\s*(.+)$")
     for (line in lines) {
       val match = patterns[0].matchEntire(line)
       if (match != null) {
@@ -321,8 +320,13 @@ internal object BluetoothReceiptDecoder {
       }
       val reverse = patterns[1].matchEntire(line)
       if (reverse == null) {
-        val option = modifier.matchEntire(line)
+        val noteMatch = itemNote.matchEntire(line)
         val current = result.lastOrNull()
+        if (noteMatch != null && current != null) {
+          current.put("note", noteMatch.groupValues[1].trim().take(300))
+          continue
+        }
+        val option = modifier.matchEntire(line)
         if (option != null && current != null) {
           val choices = current.optJSONArray("customizations") ?: JSONArray()
           val rawName = option.groupValues[2].trim()
@@ -343,7 +347,8 @@ internal object BluetoothReceiptDecoder {
 
   private fun extractNotes(lines: List<String>): List<String> {
     val markers = Regex("備註|客製化|甜度|冰塊|加料|餐具|不要|少冰|微冰|無糖|半糖|note|modifier|custom", RegexOption.IGNORE_CASE)
-    return lines.filter { markers.containsMatchIn(it) }.distinct().take(40)
+    val itemNote = Regex("^(?:單品|商品)備註\\s*[:：]?", RegexOption.IGNORE_CASE)
+    return lines.filter { markers.containsMatchIn(it) && !itemNote.containsMatchIn(it) }.distinct().take(40)
   }
 
   private fun u8(value: Byte) = value.toInt() and 0xff

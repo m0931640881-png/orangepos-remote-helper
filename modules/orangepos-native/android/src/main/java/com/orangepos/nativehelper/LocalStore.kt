@@ -1,6 +1,8 @@
 package com.orangepos.nativehelper
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -9,6 +11,10 @@ import java.time.ZoneId
 import java.util.UUID
 import java.security.SecureRandom
 import java.security.MessageDigest
+import java.security.KeyStore
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
 import java.util.Locale
 
 /** All operational state is kept in app-private SharedPreferences; there is no remote database. */
@@ -18,6 +24,10 @@ internal class LocalStore(private val context: Context) {
     private const val MAX_DELIVERY_NOTE_CHARS = 20_000
     private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
     private const val LEGACY_DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev"
+    private const val LICENSE_RECORD_KEY = "offline_license_record"
+    private const val LICENSE_HMAC_KEY_ALIAS = "orangepos.offline.license.hmac.v1"
+    private const val LICENSE_PERIOD_MS = 7L * 24 * 60 * 60 * 1000
+    private const val ENGINEER_PASSWORD_SHA256 = "965dea16e1258d066988aa6306715b3c370a3dfb7f1e172c7741c65c779629e6"
   }
   private val weekKeys = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
   private val prefs = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
@@ -219,6 +229,7 @@ internal class LocalStore(private val context: Context) {
     staleIds.size
   }
   fun recordPrintedDeliveryOrder(captured: JSONObject): JSONObject? = synchronized(lock) {
+    if (!licenseStatusLocked().optBoolean("valid")) return@synchronized null
     val platform = captured.optString("source")
     val externalId = captured.optString("platformOrderId").trim().take(80)
     val items = captured.optJSONArray("items") ?: return@synchronized null
@@ -612,15 +623,12 @@ internal class LocalStore(private val context: Context) {
     if (!total.isFinite() || total < 0.0) return@synchronized null
     val amountAvailable = captured.optBoolean("amountAvailable", total > 0.0 && !captured.optBoolean("totalEstimated", false))
     if (verifiedVirtualCapture) {
-      if (!amountAvailable || captured.optBoolean("totalEstimated", true) || total <= 0.0) return@synchronized null
-      val itemTotal = (0 until items.length()).sumOf { index ->
-        val item = items.optJSONObject(index) ?: return@synchronized null
-        val unitPrice = item.optDouble("unitPrice", Double.NaN)
-        val quantity = item.optInt("quantity", 0)
-        if (!unitPrice.isFinite() || unitPrice < 0.0 || quantity !in 1..99) return@synchronized null
-        unitPrice * quantity
-      }
-      if (kotlin.math.abs(itemTotal - total) > 0.01) return@synchronized null
+      // Virtual receipt totals may differ from line sums because of discounts, vouchers, or OCR.
+      // The parser supplies the paid total when found, otherwise its best available line sum.
+      if ((0 until items.length()).any { index ->
+          val item = items.optJSONObject(index) ?: return@any true
+          item.optString("name").isBlank() || item.optInt("quantity", 0) !in 1..99
+        }) return@synchronized null
     }
     val now = System.currentTimeMillis()
     val normalizedPlatform = if (platform == "uber") "UberEats" else "foodpanda"
@@ -829,7 +837,7 @@ internal class LocalStore(private val context: Context) {
   data class CreateResult(val status: Int, val json: JSONObject)
   fun createOrder(payload: JSONObject, clientIp: String = ""): CreateResult = synchronized(lock) {
     val entitlement = licenseStatus()
-    if (!entitlement.optBoolean("valid")) return@synchronized CreateResult(403, JSONObject().put("error", "license_expired").put("message", "7 天試用已到期，請輸入本機離線授權碼。"))
+    if (!entitlement.optBoolean("valid")) return@synchronized CreateResult(403, JSONObject().put("error", "license_required").put("message", "尚未完成本機離線授權，或 7 天授權保護期已到期。"))
     val phone = cleanText(payload.optString("phone", ""), 20)
     val serviceMode = payload.optString("serviceMode", "remote")
     if (serviceMode !in setOf("remote", "instore_dinein", "instore_takeout")) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_service_mode"))
@@ -1365,26 +1373,139 @@ internal class LocalStore(private val context: Context) {
     order.put("invoicePrintStatus", "dispatching").put("invoicePrintError", "傳送結果若中斷需先核對紙張，不會自動重送。")
     prefs.edit().putString("orders", all.toString()).commit()
   }
-  fun licenseStatus(): JSONObject = synchronized(lock) {
-    val now = System.currentTimeMillis()
-    var first = prefs.getLong("license_trial_started_at", 0L)
-    if (first <= 0L) { first = now; prefs.edit().putLong("license_trial_started_at", first).commit() }
+  private fun machineCode(): String {
     val androidId = runCatching { android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) }.getOrNull().orEmpty().ifBlank { "local-device" }
     val digest = MessageDigest.getInstance("SHA-256").digest(("OrangePOS:" + androidId).toByteArray(Charsets.UTF_8))
     val machine = ((digest[0].toInt() and 255) * 256 + (digest[1].toInt() and 255)) % 10000
-    val machineCode = machine.toString().padStart(4, '0')
-    val activatedMachine = prefs.getString("license_permanent_machine_code", "").orEmpty()
+    return machine.toString().padStart(4, '0')
+  }
+
+  private fun licenseMacKey(): SecretKey {
+    val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    (keyStore.getKey(LICENSE_HMAC_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore")
+    generator.init(KeyGenParameterSpec.Builder(LICENSE_HMAC_KEY_ALIAS, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+      .setDigests(KeyProperties.DIGEST_SHA256).build())
+    return generator.generateKey()
+  }
+
+  private fun licensePayload(machine: String, startedAt: Long, lastSeenAt: Long, permanent: Boolean, permanentAt: Long): String =
+    listOf("v1", machine, startedAt.toString(), lastSeenAt.toString(), permanent.toString(), permanentAt.toString()).joinToString("|")
+
+  private fun hmacHex(value: String): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(licenseMacKey())
+    return mac.doFinal(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+  }
+
+  private fun writeLicenseRecord(machine: String, startedAt: Long, lastSeenAt: Long, permanent: Boolean, permanentAt: Long): Boolean {
+    val record = JSONObject().put("machineCode", machine).put("trialStartedAt", startedAt).put("lastSeenAt", lastSeenAt)
+      .put("permanent", permanent).put("permanentAt", permanentAt)
+    return runCatching {
+      record.put("mac", hmacHex(licensePayload(machine, startedAt, lastSeenAt, permanent, permanentAt)))
+      prefs.edit().putString(LICENSE_RECORD_KEY, record.toString())
+        .putString("license_permanent_machine_code", if (permanent) machine else "").commit()
+    }.getOrDefault(false)
+  }
+
+  private fun verifiedLicenseRecord(machine: String): JSONObject? {
+    val raw = prefs.getString(LICENSE_RECORD_KEY, null) ?: return null
+    val record = runCatching { JSONObject(raw) }.getOrNull() ?: return JSONObject()
+    if (record.optString("machineCode") != machine) return JSONObject()
+    val startedAt = record.optLong("trialStartedAt", 0L)
+    val lastSeenAt = record.optLong("lastSeenAt", 0L)
+    val permanent = record.optBoolean("permanent", false)
+    val permanentAt = record.optLong("permanentAt", 0L)
+    val expected = runCatching { hmacHex(licensePayload(machine, startedAt, lastSeenAt, permanent, permanentAt)) }.getOrNull() ?: return JSONObject()
+    val supplied = record.optString("mac").lowercase(Locale.ROOT)
+    if (!MessageDigest.isEqual(expected.toByteArray(Charsets.US_ASCII), supplied.toByteArray(Charsets.US_ASCII))) return JSONObject()
+    return record
+  }
+
+  private fun licenseStatusLocked(): JSONObject {
+    val now = System.currentTimeMillis()
+    val machine = machineCode()
+    var record = verifiedLicenseRecord(machine)
+    if (record == null) {
+      // Preserve devices that already had a verified legacy permanent activation.
+      if (prefs.getString("license_permanent_machine_code", "").orEmpty() == machine) {
+        if (!writeLicenseRecord(machine, 0L, now, true, now)) return licenseStatusJson(machine, 0L, false, false, "storage_error")
+        record = verifiedLicenseRecord(machine)
+      } else {
+        return licenseStatusJson(machine, 0L, false, false, "unlicensed")
+      }
+    }
+    val verifiedRecord = record ?: return licenseStatusJson(machine, 0L, false, false, "integrity_error")
+    if (verifiedRecord.length() == 0) return licenseStatusJson(machine, 0L, false, false, "integrity_error")
+    val startedAt = verifiedRecord.optLong("trialStartedAt", 0L)
+    val lastSeenAt = verifiedRecord.optLong("lastSeenAt", 0L)
+    val permanent = verifiedRecord.optBoolean("permanent", false)
+    val permanentAt = verifiedRecord.optLong("permanentAt", 0L)
+    if (permanent) return licenseStatusJson(machine, 0L, true, true, "permanent")
+    if (startedAt <= 0L || lastSeenAt <= 0L) return licenseStatusJson(machine, startedAt, false, false, "integrity_error")
+    // Persist a signed high-water clock so rolling the wall clock backwards cannot extend the trial.
+    val effectiveNow = maxOf(now, lastSeenAt)
+    if (now > lastSeenAt + 60_000L) writeLicenseRecord(machine, startedAt, now, false, permanentAt)
+    val valid = effectiveNow < startedAt + LICENSE_PERIOD_MS
+    return licenseStatusJson(machine, startedAt, valid, false, if (valid) "trial" else "expired", effectiveNow)
+  }
+
+  private fun licenseStatusJson(machine: String, startedAt: Long, valid: Boolean, permanent: Boolean, state: String, now: Long = System.currentTimeMillis()): JSONObject {
+    val end = if (startedAt > 0L) startedAt + LICENSE_PERIOD_MS else 0L
+    val days = if (valid && !permanent && end > 0L) maxOf(0L, (end - now + 86_399_999L) / 86_400_000L) else 0L
+    return JSONObject().put("machineCode", machine)
+      .put("trialStartedAt", if (startedAt > 0L) java.time.Instant.ofEpochMilli(startedAt).toString() else "")
+      .put("trialEndsAt", if (end > 0L) java.time.Instant.ofEpochMilli(end).toString() else "")
+      .put("trialDaysRemaining", days).put("licensed", permanent).put("valid", valid)
+      .put("permanent", permanent).put("state", state)
+  }
+
+  fun licenseStatus(): JSONObject = synchronized(lock) { licenseStatusLocked() }
+
+  fun activateOfflineTrial(code: String): JSONObject = synchronized(lock) {
+    val machine = machineCode()
+    val stored = prefs.getString(LICENSE_RECORD_KEY, null)
+    if (!stored.isNullOrBlank()) {
+      val record = verifiedLicenseRecord(machine)
+      if (record == null || record.length() == 0) return@synchronized JSONObject().put("ok", false).put("error", "license_record_integrity_error").put("status", licenseStatusLocked())
+      val status = licenseStatusLocked()
+      return@synchronized JSONObject().put("ok", status.optBoolean("valid")).put("status", status)
+        .put("error", if (status.optBoolean("valid")) "already_activated" else "trial_expired_contact_vendor")
+    }
+    val now = System.currentTimeMillis()
+    val lockedUntil = prefs.getLong("offline_license_attempt_lock_until", 0L)
+    if (lockedUntil > now) return@synchronized JSONObject().put("ok", false).put("error", "activation_rate_limited")
+      .put("retryAfterSeconds", ((lockedUntil - now + 999L) / 1000L).coerceAtLeast(1L))
     val taipeiDate = LocalDate.now(ZoneId.of("Asia/Taipei"))
     val monthDay = taipeiDate.monthValue * 100 + taipeiDate.dayOfMonth
-    val expected = (monthDay * taipeiDate.dayOfWeek.value + machineCode.toInt()).toString()
-    val entered = engineerConfig().optString("businessLicenseCode").trim().filter { it.isDigit() }
-    val trialEnd = first + 7L * 24 * 60 * 60 * 1000
-    val alreadyActivated = activatedMachine == machineCode
-    val activated = alreadyActivated || (entered.isNotEmpty() && entered == expected)
-    if (!alreadyActivated && activated) prefs.edit().putString("license_permanent_machine_code", machineCode).commit()
-    JSONObject().put("machineCode", machineCode).put("trialStartedAt", java.time.Instant.ofEpochMilli(first).toString())
-      .put("trialEndsAt", java.time.Instant.ofEpochMilli(trialEnd).toString()).put("trialDaysRemaining", maxOf(0L, (trialEnd-now+86_399_999L)/86_400_000L))
-      .put("licensed", activated).put("valid", activated || now < trialEnd)
+    // Preserve the existing machine-code formula exactly; depending on the date it emits 4 or 5 digits.
+    val expected = (monthDay * taipeiDate.dayOfWeek.value + machine.toInt()).toString()
+    if (!code.matches(Regex("\\d{4,5}")) || !MessageDigest.isEqual(expected.toByteArray(Charsets.US_ASCII), code.toByteArray(Charsets.US_ASCII))) {
+      val failures = prefs.getInt("offline_license_attempt_failures", 0) + 1
+      if (failures >= 5) {
+        prefs.edit().remove("offline_license_attempt_failures").putLong("offline_license_attempt_lock_until", now + 15L * 60 * 1000).commit()
+        return@synchronized JSONObject().put("ok", false).put("error", "activation_rate_limited").put("retryAfterSeconds", 900)
+      }
+      prefs.edit().putInt("offline_license_attempt_failures", failures).commit()
+      return@synchronized JSONObject().put("ok", false).put("error", "invalid_activation_code")
+    }
+    prefs.edit().remove("offline_license_attempt_failures").remove("offline_license_attempt_lock_until").commit()
+    if (!writeLicenseRecord(machine, now, now, false, 0L)) return@synchronized JSONObject().put("ok", false).put("error", "license_storage_failed")
+    val status = licenseStatusLocked()
+    JSONObject().put("ok", status.optBoolean("valid")).put("status", status)
+  }
+
+  fun activatePermanentLicense(engineerPassword: String): JSONObject = synchronized(lock) {
+    val supplied = MessageDigest.getInstance("SHA-256").digest(engineerPassword.toByteArray(Charsets.UTF_8))
+    val expected = ENGINEER_PASSWORD_SHA256.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    if (!MessageDigest.isEqual(expected, supplied)) return@synchronized JSONObject().put("ok", false).put("error", "engineer_authentication_failed")
+    val machine = machineCode()
+    val now = System.currentTimeMillis()
+    val existing = verifiedLicenseRecord(machine)
+    val startedAt = if (existing != null && existing.length() > 0) existing.optLong("trialStartedAt", 0L) else 0L
+    if (!writeLicenseRecord(machine, startedAt, now, true, now)) return@synchronized JSONObject().put("ok", false).put("error", "license_storage_failed")
+    val status = licenseStatusLocked()
+    JSONObject().put("ok", status.optBoolean("valid") && status.optBoolean("permanent")).put("status", status)
   }
   fun dailySalesCsv(): String = synchronized(lock) {
     val date = LocalDate.now(ZoneId.of("Asia/Taipei")); val lines = mutableListOf("日期,訂單編號,狀態,電話,金額,發票號碼")

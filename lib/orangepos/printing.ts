@@ -146,6 +146,29 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
   return output;
 }
 
+function compactDeliveryReceiptText(order: RemoteOrder, printer: PrinterSettings) {
+  const width = printer.paperWidth === 58 ? 32 : 48;
+  const clean = (value: unknown) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  const platform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : clean(order.sourceLabel).replace(/\s*外送$/, "") || "外送平台";
+  const number = clean(order.platformOrderId || visibleOrderNumber(order)) || visibleOrderNumber(order);
+  const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Math.floor(Number(item.quantity) || 0)), 0);
+  const lines = ["\u001b@", "\u001ba\u0001", "\u001b!\x10", ...wrapReceiptLine(platform, width), "\u001b!\x30", ...wrapReceiptLine(`單號：${number}`, width), "\u001b!\x00", "\u001ba\u0000", ...wrapReceiptLine(`共 ${units} 件商品`, width)];
+  for (const item of order.items || []) {
+    const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0));
+    lines.push(...wrapReceiptLine(`${clean(item.name)} x${quantity}`, width));
+    for (const choice of customizationEntries(item)) {
+      const option = clean(choice.group ? `${choice.group}：${choice.name}` : choice.name);
+      if (option) lines.push(...wrapReceiptLine(`  ${option}`, width));
+    }
+    const itemNote = clean(item.note);
+    if (itemNote) lines.push(...wrapReceiptLine(`  單品備註：${itemNote}`, width));
+  }
+  const orderNote = clean(order.note).replace(/取得協助|get\s+help|help\s+center/gi, "").trim();
+  if (orderNote) lines.push(...wrapReceiptLine(`整單備註：${orderNote}`, width));
+  lines.push("\u001b!\x10", ...wrapReceiptLine(`總金額：${order.amountAvailable === false ? "未取得" : money(order.total)}`, width), "\u001b!\x00", "\n\n\n");
+  return lines.join("\n") + "\n";
+}
+
 export function labelText(order: RemoteOrder, item: RemoteOrder["items"][number], sequence: number, total: number, label: LabelPrinterSettings, storeName: string) {
   const safe = (value: string, maxLength = 36) => value.replace(/[\u0000-\u001f\u007f"\\]/g, " ").replace(/\s+/g, " ").slice(0, maxLength);
   const width = label.widthMm;
@@ -187,7 +210,9 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
   const count = Math.max(0, Math.min(5, Math.floor(copies)));
   if (count === 0) return [];
   const profile = printerTarget(printer, "receipt", printer.paperWidth);
-  const body = receiptText(order, printer, storeName, test);
+  const body = order.serviceMode === "delivery"
+    ? compactDeliveryReceiptText(order, printer)
+    : receiptText(order, printer, storeName, test);
   const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
   for (let copy = 1; copy <= count; copy++) {
     jobs.push({ id: `${order.id}-receipt-${copy}`, payload: body, profile });
