@@ -66,6 +66,7 @@ class BluetoothPrinterBridgeService : Service() {
   private val activeSppConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val activeTcpConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   private val sppReadinessLock = Any()
+  private val packetCaptureLock = Any()
   @Volatile private var recoveryStarted = false
   private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
@@ -517,6 +518,40 @@ class BluetoothPrinterBridgeService : Service() {
       }
     }, HEARTBEAT_INTERVAL_SECONDS, HEARTBEAT_INTERVAL_SECONDS, TimeUnit.SECONDS)
 
+  /** Stores a bounded diagnostic snapshot of each transport read without changing print data. */
+  private fun recordRawPacket(transport: String, data: ByteArray) {
+    if (data.isEmpty()) return
+    val capturedBytes = minOf(data.size, MAX_CAPTURED_HEX_BYTES)
+    val hex = buildString(capturedBytes * 3) {
+      for (index in 0 until capturedBytes) {
+        if (index > 0) append(' ')
+        val value = data[index].toInt() and 0xff
+        append(HEX_DIGITS[value ushr 4])
+        append(HEX_DIGITS[value and 0x0f])
+      }
+    }
+    val packet = JSONObject()
+      .put("transport", transport)
+      .put("byteCount", data.size)
+      .put("hex", hex)
+      .put("truncated", data.size > MAX_CAPTURED_HEX_BYTES)
+      .put("receivedAt", System.currentTimeMillis().toDouble())
+    synchronized(packetCaptureLock) {
+      val store = prefs(this)
+      val previous = runCatching { JSONArray(store.getString(KEY_RECENT_RAW_HEX_PACKETS, "[]") ?: "[]") }
+        .getOrDefault(JSONArray())
+      val recent = JSONArray().put(packet)
+      var copied = 0
+      for (index in 0 until previous.length()) {
+        if (copied >= MAX_RECENT_HEX_PACKETS - 1) break
+        val entry = previous.optJSONObject(index) ?: continue
+        recent.put(entry)
+        copied++
+      }
+      store.edit().putString(KEY_RECENT_RAW_HEX_PACKETS, recent.toString()).apply()
+    }
+  }
+
   private fun receiveTcpConnection(socket: java.net.Socket, identity: String) {
     val buffer = ByteArray(8192)
     val jobBuffer = ByteArrayOutputStream()
@@ -534,7 +569,9 @@ class BluetoothPrinterBridgeService : Service() {
           val count = input.read(buffer)
           if (count < 0) break
           if (count == 0) continue
-          val filtered = statusFilter.consume(buffer.copyOf(count))
+          val receivedBytes = buffer.copyOf(count)
+          recordRawPacket("TCP 9100", receivedBytes)
+          val filtered = statusFilter.consume(receivedBytes)
           filtered.replies.forEach { reply -> synchronized(outputLock) { output.write(reply); output.flush() } }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
@@ -595,7 +632,9 @@ class BluetoothPrinterBridgeService : Service() {
           val count = input.read(buffer)
           if (count < 0) break
           if (count == 0) continue
-          val filtered = statusFilter.consume(buffer.copyOf(count))
+          val receivedBytes = buffer.copyOf(count)
+          recordRawPacket("Bluetooth SPP", receivedBytes)
+          val filtered = statusFilter.consume(receivedBytes)
           filtered.replies.forEach { reply -> synchronized(outputLock) { output.write(reply); output.flush() } }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
@@ -793,6 +832,9 @@ class BluetoothPrinterBridgeService : Service() {
     private const val JOB_IDLE_FLUSH_MS = 700L
     private const val HEARTBEAT_INTERVAL_SECONDS = 10L
     private val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
+    private const val MAX_CAPTURED_HEX_BYTES = 80
+    private const val MAX_RECENT_HEX_PACKETS = 3
+    private const val HEX_DIGITS = "0123456789ABCDEF"
     private const val MAX_JOB_BYTES = 2 * 1024 * 1024
     private const val TCP_PORT = 9100
     private const val PREFS_NAME = "orangepos_bluetooth_bridge"
@@ -803,6 +845,7 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_LAST_CONNECTION_AT = "last_connection_at"
     private const val KEY_LAST_JOB_AT = "last_job_at"
     private const val KEY_LATEST_JOB = "latest_job"
+    private const val KEY_RECENT_RAW_HEX_PACKETS = "recent_raw_hex_packets"
     private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
     private const val KEY_TCP_ENABLED = "tcp_enabled"
     private const val KEY_SPP_LISTENER_READY = "spp_listener_ready"
@@ -924,6 +967,9 @@ class BluetoothPrinterBridgeService : Service() {
         "lastConnectionAt" to store.getLong(KEY_LAST_CONNECTION_AT, 0L).toDouble(),
         "lastJobAt" to store.getLong(KEY_LAST_JOB_AT, 0L).toDouble(),
         "latestJob" to lastJob,
+        "recentRawHexPackets" to runCatching {
+          jsonToNative(JSONArray(store.getString(KEY_RECENT_RAW_HEX_PACKETS, "[]") ?: "[]")) ?: emptyList<Any?>()
+        }.getOrDefault(emptyList<Any?>()),
       )
     }
 

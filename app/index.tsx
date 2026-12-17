@@ -2131,6 +2131,9 @@ function EngineerModal(props: {
     ? "Secure 與 Insecure SPP：藍牙接收已關閉"
     : `Secure（加密）SPP：${bluetoothDiagnostics.secureSppListenerReady === true ? "已監聽" : "尚未監聽"}；Insecure（免加密）SPP：${bluetoothDiagnostics.insecureSppListenerReady === true ? "已監聽" : "尚未監聽"}`;
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
+  const recentRawHexPackets = (props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
+    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; truncated?: boolean; receivedAt?: number }>;
+  }).recentRawHexPackets || [];
   const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（Epson ENPC 與 mDNS 已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或探索服務尚未就緒";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
   const updateLabelSettings = (patch: Partial<LabelPrinterSettings>) => props.setPrinterSettings((current) => ({ ...current, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(current.labelPrinter || {}), ...patch } }));
@@ -2177,6 +2180,11 @@ function EngineerModal(props: {
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onRequestBluetoothDiscoverability}><Text style={styles.outlineButtonText}>請求可搜尋 300 秒</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy || props.bluetoothBridgeStatus.state === "stopped"} style={styles.outlineButton} onPress={props.onStopBluetoothBridge}><Text style={styles.outlineButtonText}>停止接收服務</Text></Pressable>
           {bluetoothLatestText ? <><Text style={styles.label}>最近收到的收據文字（供檢查，不等同已列印）</Text><Text selectable style={styles.helpText}>{bluetoothLatestText}</Text></> : null}
+          <Text style={styles.label}>最近收到的原始 Hex 封包（工程師抓包除錯）</Text>
+          {recentRawHexPackets.length > 0 ? recentRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 8 }}>
+            <Text style={styles.helpText}>{packet.transport || "未知通道"}・{packet.byteCount ?? 0} bytes{packet.truncated ? "（僅顯示前 80 bytes）" : ""}</Text>
+            <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
+          </View>) : <Text style={styles.helpText}>尚未收到 SPP 或 TCP 9100 封包。</Text>}
         </View>
         <View style={extraStyles.moduleConsole}>
           <Text style={styles.operationTitle}>功能模組控制台</Text>
