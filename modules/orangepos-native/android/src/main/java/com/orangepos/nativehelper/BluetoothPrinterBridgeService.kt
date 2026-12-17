@@ -60,12 +60,16 @@ class BluetoothPrinterBridgeService : Service() {
   private val generation = AtomicLong(0L)
   private val workers = Executors.newCachedThreadPool()
   private val scheduler = Executors.newSingleThreadScheduledExecutor()
+  private val heartbeatScheduler = Executors.newScheduledThreadPool(4)
   private val captureRecovery = Executors.newSingleThreadScheduledExecutor()
+  private val activeSppConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
+  private val activeTcpConnections = Collections.synchronizedSet(mutableSetOf<java.io.Closeable>())
   @Volatile private var recoveryStarted = false
   private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
   override fun onCreate() {
     super.onCreate()
+    liveService = this
     createNotificationChannel()
     startForegroundCompat(buildNotification("正在啟動藍牙收據接收器"))
     acquireServiceLocks()
@@ -108,11 +112,13 @@ class BluetoothPrinterBridgeService : Service() {
 
   override fun onDestroy() {
     stopBridge()
+    if (liveService === this) liveService = null
     releaseServiceLocks()
     runCatching { recognizer?.close() }
     recognizer = null
     workers.shutdownNow()
     scheduler.shutdownNow()
+    heartbeatScheduler.shutdownNow()
     captureRecovery.shutdownNow()
     super.onDestroy()
   }
@@ -126,6 +132,8 @@ class BluetoothPrinterBridgeService : Service() {
     tcpServerSocket = null
     closeNetworkDiscovery()
     closeActiveConnections()
+    setListenerReady(spp = false, tcp = false)
+    prefs(this).edit().putBoolean(KEY_STAR_SDP_LISTENING, false).apply()
     prefs(this).edit().putString(KEY_IDENTITY, identity).putBoolean(KEY_BLUETOOTH_ENABLED, useBluetooth)
       .putBoolean(KEY_TCP_ENABLED, useTcp).apply()
     updateState(this, "starting", identity, "")
@@ -134,8 +142,7 @@ class BluetoothPrinterBridgeService : Service() {
     if (useTcp) Thread({ tcpAcceptLoop(token, identity) }, "OrangePOS-TCP-9100-Accept").start()
     if (useTcp) {
       Thread({ epsonEnpcLoop(token) }, "OrangePOS-Epson-ENPC-3289").start()
-      Thread({ starSdpLoop(token) }, "OrangePOS-Star-SDP-22222").start()
-      registerMdnsService(token, identity)
+      registerMdnsService(token)
     }
   }
 
@@ -159,12 +166,17 @@ class BluetoothPrinterBridgeService : Service() {
         var listener: BluetoothServerSocket? = null
         try {
           listener = adapter.listenUsingRfcommWithServiceRecord(identity, SPP_UUID)
+          if (!running || generation.get() != token) {
+            runCatching { listener?.close() }
+            return
+          }
           serverSocket = listener
+          setListenerReady(spp = true)
           updateState(this, "listening", identity, if (actualBluetoothName != identity) "bluetooth_name_change_rejected" else "")
           startForegroundCompat(buildNotification("等待裝置連線・$identity"))
           while (running && generation.get() == token) {
             val socket = listener.accept()
-            dispatchConnection(socket) { receiveConnection(socket, identity) }
+            dispatchConnection(socket, tcp = false) { receiveConnection(socket, identity) }
           }
         } catch (error: SecurityException) {
           updateState(this, if (tcpEnabled) "listening" else "error", identity, "bluetooth_permission_revoked")
@@ -176,6 +188,7 @@ class BluetoothPrinterBridgeService : Service() {
             Log.w(TAG, "SPP accept interrupted; reopening server socket", error)
           }
         } finally {
+          if (generation.get() == token) setListenerReady(spp = false)
           if (serverSocket === listener) serverSocket = null
           runCatching { listener?.close() }
         }
@@ -198,11 +211,16 @@ class BluetoothPrinterBridgeService : Service() {
       try {
         listener = ServerSocket(TCP_PORT)
         listener.reuseAddress = true
+        if (!running || generation.get() != token) {
+          runCatching { listener?.close() }
+          return
+        }
         tcpServerSocket = listener
+        setListenerReady(tcp = true)
         updateState(this, "listening", identity, "")
         while (running && generation.get() == token) {
           val socket = listener.accept()
-          dispatchConnection(socket) { receiveTcpConnection(socket, identity) }
+          dispatchConnection(socket, tcp = true) { receiveTcpConnection(socket, identity) }
         }
       } catch (error: IOException) {
         if (running && generation.get() == token) {
@@ -213,6 +231,7 @@ class BluetoothPrinterBridgeService : Service() {
         updateState(this, "error", identity, "tcp_listener_failed")
         Log.e(TAG, "Unable to start TCP receiver on port $TCP_PORT", error)
       } finally {
+        if (generation.get() == token) setListenerReady(tcp = false)
         if (tcpServerSocket === listener) tcpServerSocket = null
         runCatching { listener?.close() }
       }
@@ -284,12 +303,12 @@ class BluetoothPrinterBridgeService : Service() {
     }
   }
 
-  private fun registerMdnsService(token: Long, identity: String) {
+  private fun registerMdnsService(token: Long) {
     updateDiscoveryStatus(mdnsRegistered = false, mdnsInstanceName = "", discoveryError = "")
     try {
       val manager = getSystemService(Context.NSD_SERVICE) as NsdManager
       val serviceInfo = NsdServiceInfo().apply {
-        serviceName = identity
+        serviceName = "EPSON TM-m30"
         serviceType = MDNS_RAW_PRINT_TYPE
         port = TCP_PORT
       }
@@ -345,36 +364,82 @@ class BluetoothPrinterBridgeService : Service() {
     editor.apply()
   }
 
+  private fun setListenerReady(spp: Boolean? = null, tcp: Boolean? = null) {
+    val editor = prefs(this).edit()
+    spp?.let { editor.putBoolean(KEY_SPP_LISTENER_READY, it) }
+    tcp?.let { editor.putBoolean(KEY_TCP_LISTENER_READY, it) }
+    editor.apply()
+  }
+
+  private fun updateActiveClientCounts() {
+    val sppCount = synchronized(activeSppConnections) { activeSppConnections.size }
+    val tcpCount = synchronized(activeTcpConnections) { activeTcpConnections.size }
+    prefs(this).edit().putInt(KEY_ACTIVE_SPP_CLIENTS, sppCount).putInt(KEY_ACTIVE_TCP_CLIENTS, tcpCount).apply()
+  }
+
+  private fun bufferPrintBytes(data: ByteArray, buffer: ByteArrayOutputStream, lock: Any, identity: String): ScheduledFuture<*>? {
+    if (data.isEmpty()) return null
+    val completeJobs = mutableListOf<ByteArray>()
+    var idleFlush: ScheduledFuture<*>? = null
+    synchronized(lock) {
+      if (buffer.size() + data.size > MAX_JOB_BYTES) {
+        buffer.reset()
+        updateState(this, "error", identity, "receipt_exceeded_2mb")
+        return null
+      }
+      buffer.write(data)
+      val (jobs, incomplete) = BluetoothReceiptDecoder.splitCompleteJobsAtCut(buffer.toByteArray())
+      if (jobs.isNotEmpty()) {
+        completeJobs.addAll(jobs)
+        buffer.reset()
+        buffer.write(incomplete)
+      }
+      if (BluetoothReceiptDecoder.hasReceiptContent(buffer.toByteArray())) {
+        idleFlush = scheduler.schedule({ flushJob(buffer, lock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
+      }
+    }
+    completeJobs.forEach { raw -> scheduler.execute { processJob(raw, identity) } }
+    return idleFlush
+  }
+
+  private fun startClientHeartbeat(output: java.io.OutputStream, outputLock: Any, closeConnection: () -> Unit): ScheduledFuture<*> =
+    heartbeatScheduler.scheduleAtFixedRate({
+      try {
+        synchronized(outputLock) {
+          output.write(HEARTBEAT_STATUS)
+          output.flush()
+        }
+      } catch (error: IOException) {
+        Log.i(TAG, "Printer client closed while heartbeat was being sent", error)
+        runCatching(closeConnection)
+      } catch (error: Exception) {
+        Log.w(TAG, "Could not send virtual-printer heartbeat", error)
+        runCatching(closeConnection)
+      }
+    }, HEARTBEAT_INTERVAL_SECONDS, HEARTBEAT_INTERVAL_SECONDS, TimeUnit.SECONDS)
+
   private fun receiveTcpConnection(socket: java.net.Socket, identity: String) {
     val buffer = ByteArray(8192)
     val jobBuffer = ByteArrayOutputStream()
     val bufferLock = Any()
     val statusFilter = EscPosStatusFilter()
     var flushFuture: ScheduledFuture<*>? = null
+    var heartbeatFuture: ScheduledFuture<*>? = null
     try {
       socket.use { connected ->
         val input = connected.getInputStream()
         val output = connected.getOutputStream()
+        val outputLock = Any()
+        heartbeatFuture = startClientHeartbeat(output, outputLock) { connected.close() }
         while (running && !connected.isClosed) {
           val count = input.read(buffer)
           if (count < 0) break
           if (count == 0) continue
           val filtered = statusFilter.consume(buffer.copyOf(count))
-          filtered.replies.forEach { reply -> output.write(reply); output.flush() }
-          if (filtered.printData.isNotEmpty()) synchronized(bufferLock) {
-            if (jobBuffer.size() + filtered.printData.size > MAX_JOB_BYTES) {
-              jobBuffer.reset(); flushFuture?.cancel(false); updateState(this, "error", identity, "receipt_exceeded_2mb")
-            } else {
-              jobBuffer.write(filtered.printData)
-              if (BluetoothReceiptDecoder.hasReceiptContent(jobBuffer.toByteArray())) {
-                flushFuture?.cancel(false)
-                flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
-                if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
-                  flushFuture?.cancel(false)
-                  flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
-                }
-              }
-            }
+          filtered.replies.forEach { reply -> synchronized(outputLock) { output.write(reply); output.flush() } }
+          if (filtered.printData.isNotEmpty()) {
+            flushFuture?.cancel(false)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity)
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -382,6 +447,7 @@ class BluetoothPrinterBridgeService : Service() {
     } catch (error: IOException) {
       Log.i(TAG, "TCP peer disconnected; listener remains available", error)
     } finally {
+      heartbeatFuture?.cancel(false)
       flushFuture?.cancel(false)
       val pending = statusFilter.drainPending()
       synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
@@ -389,15 +455,25 @@ class BluetoothPrinterBridgeService : Service() {
     }
   }
 
-  private fun dispatchConnection(connection: java.io.Closeable, receive: () -> Unit) {
+  private fun dispatchConnection(connection: java.io.Closeable, tcp: Boolean, receive: () -> Unit) {
     activeConnections.add(connection)
+    val transportConnections = if (tcp) activeTcpConnections else activeSppConnections
+    transportConnections.add(connection)
+    updateActiveClientCounts()
     try {
       workers.execute {
         try { receive() }
-        finally { activeConnections.remove(connection); runCatching { connection.close() } }
+        finally {
+          activeConnections.remove(connection)
+          transportConnections.remove(connection)
+          updateActiveClientCounts()
+          runCatching { connection.close() }
+        }
       }
     } catch (error: Exception) {
       activeConnections.remove(connection)
+      transportConnections.remove(connection)
+      updateActiveClientCounts()
       runCatching { connection.close() }
       Log.w(TAG, "Could not dispatch accepted printer connection", error)
     }
@@ -409,37 +485,22 @@ class BluetoothPrinterBridgeService : Service() {
     val bufferLock = Any()
     val statusFilter = EscPosStatusFilter()
     var flushFuture: ScheduledFuture<*>? = null
+    var heartbeatFuture: ScheduledFuture<*>? = null
     try {
       socket.use { connected ->
         val input = connected.inputStream
         val output = connected.outputStream
+        val outputLock = Any()
+        heartbeatFuture = startClientHeartbeat(output, outputLock) { connected.close() }
         while (running && connected.isConnected) {
           val count = input.read(buffer)
           if (count < 0) break
           if (count == 0) continue
           val filtered = statusFilter.consume(buffer.copyOf(count))
-          filtered.replies.forEach { reply ->
-            output.write(reply)
-            output.flush()
-          }
+          filtered.replies.forEach { reply -> synchronized(outputLock) { output.write(reply); output.flush() } }
           if (filtered.printData.isNotEmpty()) {
-            synchronized(bufferLock) {
-              if (jobBuffer.size() + filtered.printData.size > MAX_JOB_BYTES) {
-                jobBuffer.reset()
-                flushFuture?.cancel(false)
-                updateState(this, "error", identity, "receipt_exceeded_2mb")
-              } else {
-                jobBuffer.write(filtered.printData)
-                if (BluetoothReceiptDecoder.hasReceiptContent(jobBuffer.toByteArray())) {
-                  flushFuture?.cancel(false)
-                  flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
-                  if (BluetoothReceiptDecoder.hasCutCommand(filtered.printData)) {
-                    flushFuture?.cancel(false)
-                    flushFuture = scheduler.schedule({ flushJob(jobBuffer, bufferLock, identity) }, 120, TimeUnit.MILLISECONDS)
-                  }
-                }
-              }
-            }
+            flushFuture?.cancel(false)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity)
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -449,6 +510,7 @@ class BluetoothPrinterBridgeService : Service() {
     } catch (error: SecurityException) {
       Log.e(TAG, "SPP connection lost after permission change", error)
     } finally {
+      heartbeatFuture?.cancel(false)
       flushFuture?.cancel(false)
       val pending = statusFilter.drainPending()
       synchronized(bufferLock) { if (pending.isNotEmpty()) jobBuffer.write(pending) }
@@ -461,6 +523,10 @@ class BluetoothPrinterBridgeService : Service() {
       if (buffer.size() == 0) return
       buffer.toByteArray().also { buffer.reset() }
     }
+    processJob(raw, identity)
+  }
+
+  private fun processJob(raw: ByteArray, identity: String) {
     if (!BluetoothReceiptDecoder.hasReceiptContent(raw)) return
     try {
       val decoded = BluetoothReceiptDecoder.decode(raw, recognizer)
@@ -542,6 +608,7 @@ class BluetoothPrinterBridgeService : Service() {
     runCatching { tcpServerSocket?.close() }
     tcpServerSocket = null
     closeNetworkDiscovery()
+    setListenerReady(spp = false, tcp = false)
     closeActiveConnections()
     updateState(this, "stopped", selectedIdentity, "")
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
@@ -552,6 +619,9 @@ class BluetoothPrinterBridgeService : Service() {
       activeConnections.forEach { connection -> runCatching { connection.close() } }
       activeConnections.clear()
     }
+    synchronized(activeSppConnections) { activeSppConnections.clear() }
+    synchronized(activeTcpConnections) { activeTcpConnections.clear() }
+    updateActiveClientCounts()
   }
 
   private fun acquireServiceLocks() {
@@ -618,6 +688,8 @@ class BluetoothPrinterBridgeService : Service() {
     private const val NOTIFICATION_ID = 8421
     private const val REOPEN_DELAY_MS = 750L
     private const val JOB_IDLE_FLUSH_MS = 700L
+    private const val HEARTBEAT_INTERVAL_SECONDS = 10L
+    private val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
     private const val MAX_JOB_BYTES = 2 * 1024 * 1024
     private const val TCP_PORT = 9100
     private const val PREFS_NAME = "orangepos_bluetooth_bridge"
@@ -630,6 +702,10 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_LATEST_JOB = "latest_job"
     private const val KEY_BLUETOOTH_ENABLED = "bluetooth_enabled"
     private const val KEY_TCP_ENABLED = "tcp_enabled"
+    private const val KEY_SPP_LISTENER_READY = "spp_listener_ready"
+    private const val KEY_TCP_LISTENER_READY = "tcp_listener_ready"
+    private const val KEY_ACTIVE_SPP_CLIENTS = "active_spp_clients"
+    private const val KEY_ACTIVE_TCP_CLIENTS = "active_tcp_clients"
     private const val KEY_EPSON_ENPC_LISTENING = "discovery_epson_enpc_listening"
     private const val KEY_STAR_SDP_LISTENING = "discovery_star_sdp_listening"
     private const val KEY_MDNS_REGISTERED = "discovery_mdns_registered"
@@ -640,6 +716,7 @@ class BluetoothPrinterBridgeService : Service() {
     private const val MAX_DISCOVERY_DATAGRAM_BYTES = 2048
     private const val MDNS_RAW_PRINT_TYPE = "_pdl-datastream._tcp."
     private const val STAR_SHORT_MODEL = "TSP100LAN"
+    @Volatile private var liveService: BluetoothPrinterBridgeService? = null
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -668,6 +745,8 @@ class BluetoothPrinterBridgeService : Service() {
       if (useBluetooth && adapter?.isEnabled != true && !useTcp) return mapOf("ok" to false, "error" to "bluetooth_disabled")
       return try {
         if (useBluetooth && adapter?.name != identity) runCatching { adapter?.setName(identity) }
+        prefs(context).edit().putBoolean(KEY_SPP_LISTENER_READY, false).putBoolean(KEY_TCP_LISTENER_READY, false)
+          .putInt(KEY_ACTIVE_SPP_CLIENTS, 0).putInt(KEY_ACTIVE_TCP_CLIENTS, 0).putBoolean(KEY_STAR_SDP_LISTENING, false).apply()
         updateState(context, "starting", identity, "")
         val intent = Intent(context, BluetoothPrinterBridgeService::class.java).setAction(ACTION_START).putExtra(EXTRA_IDENTITY, identity)
           .putExtra(EXTRA_BLUETOOTH_ENABLED, useBluetooth).putExtra(EXTRA_TCP_ENABLED, useTcp)
@@ -685,6 +764,8 @@ class BluetoothPrinterBridgeService : Service() {
     fun stop(context: Context): Boolean = try {
       context.stopService(Intent(context, BluetoothPrinterBridgeService::class.java))
       val identity = prefs(context).getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY
+      prefs(context).edit().putBoolean(KEY_SPP_LISTENER_READY, false).putBoolean(KEY_TCP_LISTENER_READY, false)
+        .putInt(KEY_ACTIVE_SPP_CLIENTS, 0).putInt(KEY_ACTIVE_TCP_CLIENTS, 0).putBoolean(KEY_STAR_SDP_LISTENING, false).apply()
       updateState(context, "stopped", identity, "")
       true
     } catch (_: Exception) { false }
@@ -693,18 +774,28 @@ class BluetoothPrinterBridgeService : Service() {
       val store = prefs(context)
       val latest = store.getString(KEY_LATEST_JOB, "")
       val lastJob = try { if (latest.isNullOrBlank()) null else jsonToNative(JSONObject(latest)) } catch (_: Exception) { null }
+      val service = liveService?.takeIf { it.running && store.getString(KEY_STATE, "") != "stopped" }
+      val sppClients = service?.let { synchronized(it.activeSppConnections) { it.activeSppConnections.size } } ?: 0
+      val tcpClients = service?.let { synchronized(it.activeTcpConnections) { it.activeTcpConnections.size } } ?: 0
+      val sppReady = service != null && store.getBoolean(KEY_SPP_LISTENER_READY, false)
+      val tcpReady = service != null && store.getBoolean(KEY_TCP_LISTENER_READY, false)
       return mapOf(
-        "state" to (store.getString(KEY_STATE, "stopped") ?: "stopped"),
+        "state" to if (service == null) "stopped" else (store.getString(KEY_STATE, "stopped") ?: "stopped"),
         "deviceName" to (store.getString(KEY_IDENTITY, DEFAULT_IDENTITY) ?: DEFAULT_IDENTITY),
         "actualBluetoothName" to runCatching { BluetoothAdapter.getDefaultAdapter()?.name ?: "" }.getOrDefault(""),
         "bluetoothEnabled" to store.getBoolean(KEY_BLUETOOTH_ENABLED, true),
         "tcpEnabled" to store.getBoolean(KEY_TCP_ENABLED, false),
+        "sppListenerReady" to sppReady,
+        "tcpListenerReady" to tcpReady,
+        "activeSppClients" to sppClients,
+        "activeTcpClients" to tcpClients,
+        "activeConnectionCount" to (sppClients + tcpClients),
         "tcpPort" to if (store.getBoolean(KEY_TCP_ENABLED, false)) TCP_PORT else 0,
         "epsonEnpcListening" to store.getBoolean(KEY_EPSON_ENPC_LISTENING, false),
         "starSdpListening" to store.getBoolean(KEY_STAR_SDP_LISTENING, false),
         "mdnsRegistered" to store.getBoolean(KEY_MDNS_REGISTERED, false),
         "mdnsInstanceName" to (store.getString(KEY_MDNS_INSTANCE_NAME, "") ?: ""),
-        "networkDiscoveryStarted" to (store.getBoolean(KEY_EPSON_ENPC_LISTENING, false) && store.getBoolean(KEY_STAR_SDP_LISTENING, false) && store.getBoolean(KEY_MDNS_REGISTERED, false)),
+        "networkDiscoveryStarted" to (store.getBoolean(KEY_EPSON_ENPC_LISTENING, false) && store.getBoolean(KEY_MDNS_REGISTERED, false)),
         "discoveryError" to (store.getString(KEY_DISCOVERY_ERROR, "") ?: ""),
         "localIp" to localIpv4(),
         "error" to (store.getString(KEY_ERROR, "") ?: ""),

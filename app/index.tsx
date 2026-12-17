@@ -49,7 +49,7 @@ const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: st
   { key: "stealth", label: "深度隱形模式", detail: "桌面圖示／喚醒方式" },
 ];
 const DEFAULT_LABEL_PRINTER: LabelPrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", widthMm: 40, heightMm: 30, enabled: false };
-const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelPrinter: DEFAULT_LABEL_PRINTER };
+const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", showReceiptCategoryHeadings: true, labelPrinter: DEFAULT_LABEL_PRINTER };
 const DEFAULT_INVOICE_PRINTER: InvoicePrinterSettings = { enabled: false, connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80 };
 const DEFAULT_DELIVERY_PRINTER: DeliveryPrinterSettings = { enabled: false, shareInvoicePrinter: false, connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "" };
 
@@ -111,7 +111,7 @@ export default function HomeScreen() {
   const [autoAcceptOrders, setAutoAcceptOrders] = useState(true);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(false);
   const [bluetoothIdentity, setBluetoothIdentity] = useState("TM-m30-ORANGE");
-  const [bluetoothBridgeStatus, setBluetoothBridgeStatus] = useState<BluetoothPrinterBridgeStatus>({ state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", tcpEnabled: false, tcpPort: 0, localIp: "", error: "", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null });
+  const [bluetoothBridgeStatus, setBluetoothBridgeStatus] = useState<BluetoothPrinterBridgeStatus>({ state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", bluetoothEnabled: false, tcpEnabled: false, tcpPort: 0, localIp: "", sppListenerReady: false, tcpListenerReady: false, activeSppClients: 0, activeTcpClients: 0, activeConnectionCount: 0, error: "", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null });
   const [bluetoothBridgeBusy, setBluetoothBridgeBusy] = useState(false);
   const [pendingPrintQueue, setPendingPrintQueue] = useState<PendingPrintEntry[]>([]);
   const [reprintQueueBusy, setReprintQueueBusy] = useState(false);
@@ -1729,7 +1729,13 @@ export default function HomeScreen() {
           <Text style={styles.storeTitle} numberOfLines={1}>{config.storeName || "橘點門市"}</Text>
         </Pressable>
         <View style={styles.headerRow}>
-          <View style={styles.statusWrap}><View style={[styles.led, serverOnline ? styles.ledOn : styles.ledOff]} /><Text style={styles.statusText}>{serverOnline ? "接單服務正常" : "接單服務未連線"}</Text></View>
+          <View style={{ flex: 1, flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, rowGap: 4 }}>
+            <View style={styles.statusWrap}><View style={[styles.led, serverOnline ? styles.ledOn : styles.ledOff]} /><Text style={styles.statusText}>{serverOnline ? "接單服務正常" : "接單服務未連線"}</Text></View>
+            {((bluetoothBridgeStatus.activeConnectionCount || 0) > 0 || ((bluetoothBridgeStatus.state !== "stopped") && ((bluetoothBridgeStatus.bluetoothEnabled && bluetoothBridgeStatus.sppListenerReady) || (bluetoothBridgeStatus.tcpEnabled && bluetoothBridgeStatus.tcpListenerReady)))) ? <View style={styles.statusWrap}>
+              <View style={[styles.led, (bluetoothBridgeStatus.activeConnectionCount || 0) > 0 ? styles.ledOn : { backgroundColor: "#E0A341" }]} />
+              <Text style={styles.statusText}>{(bluetoothBridgeStatus.activeConnectionCount || 0) > 0 ? "外送平台連線正常" : "外送平台待連線"}</Text>
+            </View> : null}
+          </View>
           <Text style={styles.countText}>今日線上訂單 <Text style={styles.countNumber}>{todayCount}</Text></Text>
         </View>
         <View style={styles.headerControls}>
@@ -2082,7 +2088,7 @@ function EngineerModal(props: {
   const lanStatusText = lanStatus.scanning || lanStatus.status === "searching" ? "正在搜尋本機 Wi‑Fi 網段內的 POS 主機…" : lanStatus.status === "connected" ? `已連線：${lanStatus.hostIp || props.settings.lanPosHostIp || "POS 主機"}（菜單同步中）` : lanStatus.status === "connection_failed" ? `連線失敗，將背景重掃；目前記憶 IP：${lanStatus.hostIp || props.settings.lanPosHostIp || "尚無"}` : lanStatus.status === "not_found" ? "目前網段未找到 POS 主機；可再次掃描或輸入備用 IP。" : lanStatus.status === "wifi_unavailable" ? "尚未連上門市 Wi‑Fi，連線後再掃描。" : lanStatus.status === "saved" ? `已記住 POS 主機 IP：${lanStatus.hostIp || props.settings.lanPosHostIp || ""}` : `主機狀態：${lanStatus.status || "待搜尋"}`;
   const bluetoothStateText = props.bluetoothBridgeStatus.state === "listening" ? "正在監聽 SPP 連線" : props.bluetoothBridgeStatus.state === "starting" ? "正在啟動" : props.bluetoothBridgeStatus.state === "reconnecting" ? "連線中斷，正在重新監聽" : props.bluetoothBridgeStatus.state === "error" ? `錯誤：${props.bluetoothBridgeStatus.error || "未知錯誤"}` : "已停止";
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
-  const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（ENPC、Star SDP 與 mDNS 均已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或部分探索服務尚未就緒";
+  const discoveryStatusText = props.bluetoothBridgeStatus.networkDiscoveryStarted === true ? "已啟動（Epson ENPC 與 mDNS 已回報就緒）" : props.bluetoothBridgeStatus.discoveryError ? `未完整啟動：${props.bluetoothBridgeStatus.discoveryError}` : "啟動中或探索服務尚未就緒";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
   const updateLabelSettings = (patch: Partial<LabelPrinterSettings>) => props.setPrinterSettings((current) => ({ ...current, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(current.labelPrinter || {}), ...patch } }));
   return <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose}>
@@ -2117,8 +2123,8 @@ function EngineerModal(props: {
             <Text style={styles.helpText}>TCP 9100 區網位址：{props.bluetoothBridgeStatus.localIp ? `${props.bluetoothBridgeStatus.localIp}:9100` : "尚未取得本機區網 IP"}</Text>
             <Text style={styles.helpText}>同一台平板位址：127.0.0.1:9100（監聽所有介面；商家 App 是否允許連入仍須在目標平板實測）</Text>
             <Text style={[styles.helpText, { marginTop: 6 }]}>網路探索狀態：{discoveryStatusText}</Text>
-            <Text style={styles.helpText}>EPSON ENPC UDP 3289：{props.bluetoothBridgeStatus.epsonEnpcListening ? "已監聽" : "未監聽"}；Star SDP UDP 22222：{props.bluetoothBridgeStatus.starSdpListening ? "已監聽" : "未監聽"}；mDNS _pdl-datastream._tcp：{props.bluetoothBridgeStatus.mdnsRegistered ? `已註冊（${props.bluetoothBridgeStatus.mdnsInstanceName || "印表機服務"}）` : "未註冊"}</Text>
-            <Text style={styles.helpText}>Star SDP 回應採用公開 TSP100LAN／TSP143IIILAN 抓包模板；mC-Print3 實機相容性尚未驗證。mDNS 僅公告 TCP 9100 原始列印服務；未公告 _printer._tcp（Bonjour 對應 LPD）或回覆非標準 UDP 9100 探測。CK710 類通用掃描仍需商家 App 實測。</Text>
+            <Text style={styles.helpText}>EPSON ENPC UDP 3289：{props.bluetoothBridgeStatus.epsonEnpcListening ? "已監聽" : "未監聽"}；mDNS _pdl-datastream._tcp：{props.bluetoothBridgeStatus.mdnsRegistered ? `已註冊（${props.bluetoothBridgeStatus.mdnsInstanceName || "EPSON TM-m30"}）` : "未註冊"}；Star SDP 廣播已停用。</Text>
+            <Text style={styles.helpText}>探索回覆屬於指定的虛擬印表機設定；商家 App 搜尋結果與實體型號相容性仍須在目標平板實測。</Text>
           </> : null}
           {props.bluetoothBridgeStatus.error ? <Text style={{ color: "#B42318", fontSize: 13, marginTop: 6 }}>{props.bluetoothBridgeStatus.error}</Text> : null}
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onStartBluetoothBridge}><Text style={styles.outlineButtonText}>{props.bluetoothBridgeBusy ? "處理中…" : "啟動／套用名稱"}</Text></Pressable>
@@ -2415,6 +2421,8 @@ function GeneralSettingsModal(props: {
         <Pressable accessibilityRole="button" accessibilityState={{ selected: props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(true)} style={[extraStyles.modeChoice, props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>自動接單（預設）</Text></Pressable>
         <Pressable accessibilityRole="button" accessibilityState={{ selected: !props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(false)} style={[extraStyles.modeChoice, !props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, !props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>手動接單</Text></Pressable>
       </View></View>
+      <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.printerSettings.showReceiptCategoryHeadings !== false }} onPress={() => props.setPrinterSettings((current) => ({ ...current, showReceiptCategoryHeadings: current.showReceiptCategoryHeadings === false }))} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>收據顯示分類標題</Text><Text style={styles.outlineButtonText}>{props.printerSettings.showReceiptCategoryHeadings === false ? "關閉" : "開啟"}</Text></Pressable>
+      <Text style={[styles.helpText, { marginBottom: 8 }]}>預設開啟；設定會保存於本機，關閉時仍依菜單分類順序排列商品。</Text>
       {renderCard("bluetooth")}{renderCard("network")}{renderCard("usb")}
       <Text style={styles.helpText}>可同時啟用藍牙、網口與 USB 等多台裝置。傳輸成功不保證印表機實際出紙；請現場確認紙張、字碼及切刀。</Text>
       <View style={extraStyles.printerSummaryCard}>

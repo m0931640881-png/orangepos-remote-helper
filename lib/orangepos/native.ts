@@ -6,6 +6,11 @@ export type OrderLine = {
   id?: string;
   itemId?: string;
   productId?: string;
+  sourceProductId?: string;
+  categoryId?: string;
+  categoryName?: string;
+  isPaidCustomization?: boolean;
+  customizationGroup?: string;
   name: string;
   quantity: number;
   unitPrice: number;
@@ -93,6 +98,7 @@ export type PrinterSettings = {
   copies: number;
   receiptHeader: string;
   receiptFooter: string;
+  showReceiptCategoryHeadings?: boolean;
   printerName?: string;
   labelPrinter?: LabelPrinterSettings;
   profiles?: PrinterProfile[];
@@ -173,8 +179,13 @@ export type BluetoothPrinterBridgeStatus = {
   state: string; deviceName: string; error: string; receivedCount: number;
   lastConnectionAt: number; lastJobAt: number; latestJob?: Record<string, unknown> | null;
   actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; localIp?: string;
+  sppListenerReady?: boolean; tcpListenerReady?: boolean; activeSppClients?: number; activeTcpClients?: number; activeConnectionCount?: number;
   epsonEnpcListening?: boolean; starSdpListening?: boolean; mdnsRegistered?: boolean; mdnsInstanceName?: string;
   networkDiscoveryStarted?: boolean; discoveryError?: string;
+};
+export type ReceiptMenuCatalog = {
+  categories: { id: string; name: string; sortOrder: number }[];
+  products: { id: string; name: string; categoryId: string; categoryName: string; sortOrder: number }[];
 };
 export type LocalOperations = {
   temporaryClosed: boolean;
@@ -240,6 +251,7 @@ type NativeOrangePOS = {
   startBluetoothPrinterBridge(identity: string, bluetoothEnabled: boolean, tcpEnabled: boolean): { ok: boolean; state?: string; deviceName?: string; actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; error?: string; detail?: string };
   stopBluetoothPrinterBridge(): boolean;
   getBluetoothPrinterBridgeStatus(): BluetoothPrinterBridgeStatus;
+  getReceiptMenuCatalog(): ReceiptMenuCatalog;
   requestBluetoothPrinterDiscoverability(): { ok: boolean; durationSeconds?: number; userConfirmationRequired?: boolean; error?: string };
   claimLatestPrintedDeliverySnapshot(): DeliveryOrderSnapshot | null;
   releaseLatestPrintedDeliverySnapshotClaim(claimId: string): boolean;
@@ -301,7 +313,8 @@ export const OrangePOSNative = {
   async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
   async startBluetoothPrinterBridge(identity: string, bluetoothEnabled = true, tcpEnabled = true) { return getNative()?.startBluetoothPrinterBridge(identity, bluetoothEnabled, tcpEnabled) ?? { ok: false, error: "native_module_unavailable" }; },
   async stopBluetoothPrinterBridge(): Promise<boolean> { return getNative()?.stopBluetoothPrinterBridge() ?? false; },
-  async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", tcpEnabled: false, tcpPort: 0, localIp: "", error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
+  async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", bluetoothEnabled: false, tcpEnabled: false, tcpPort: 0, localIp: "", sppListenerReady: false, tcpListenerReady: false, activeSppClients: 0, activeTcpClients: 0, activeConnectionCount: 0, epsonEnpcListening: false, starSdpListening: false, mdnsRegistered: false, networkDiscoveryStarted: false, error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
+  async getReceiptMenuCatalog(): Promise<ReceiptMenuCatalog> { return getNative()?.getReceiptMenuCatalog() ?? { categories: [], products: [] }; },
   async requestBluetoothPrinterDiscoverability() { return getNative()?.requestBluetoothPrinterDiscoverability() ?? { ok: false, error: "native_module_unavailable" }; },
   async markInvoicePrintResult(orderId: string, status: "submitted" | "failed" | "blocked_missing_qr", error = ""): Promise<boolean> { return getNative()?.markInvoicePrintResult(orderId, status, error) ?? false; },
   async claimInvoiceProofPrint(orderId: string): Promise<boolean> { return getNative()?.claimInvoiceProofPrint(orderId) ?? false; },

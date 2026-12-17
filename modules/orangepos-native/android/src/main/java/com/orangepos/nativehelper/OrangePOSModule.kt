@@ -129,6 +129,47 @@ class OrangePOSModule : Module() {
       BluetoothPrinterBridgeService.status(context)
     }
 
+    Function("getReceiptMenuCatalog") {
+      val menu = LocalStore(context).menu()
+      val categories = mutableListOf<Map<String, Any?>>()
+      val products = mutableListOf<Map<String, Any?>>()
+      val seenCategoryIds = mutableSetOf<String>()
+      val seenProductIds = mutableSetOf<String>()
+      val roots = listOfNotNull(menu, menu.optJSONObject("data"), menu.optJSONObject("menu"),
+        menu.optJSONObject("payload")?.optJSONObject("state"), menu.optJSONObject("state"))
+      fun addProduct(product: JSONObject, categoryId: String, categoryName: String, productIndex: Int) {
+        val id = product.optString("id", product.optString("productId", product.optString("code", product.optString("name")))).trim()
+        val name = product.optString("name", product.optString("label")).trim()
+        if (id.isBlank() || name.isBlank() || !seenProductIds.add(id)) return
+        products += mapOf("id" to id, "name" to name, "categoryId" to categoryId, "categoryName" to categoryName,
+          "sortOrder" to product.optInt("sortOrder", product.optInt("sort", productIndex)))
+      }
+      roots.forEach { root ->
+        val categoryArray = root.optJSONArray("categories") ?: JSONArray()
+        for (categoryIndex in 0 until categoryArray.length()) {
+          val category = categoryArray.optJSONObject(categoryIndex) ?: continue
+          val categoryId = category.optString("id", category.optString("categoryId")).trim()
+          val categoryName = category.optString("name", category.optString("label")).trim()
+          val categoryKey = categoryId.ifBlank { "name:$categoryName" }
+          val categorySort = category.optInt("sortOrder", category.optInt("sort", categoryIndex))
+          if (categoryKey.isNotBlank() && seenCategoryIds.add(categoryKey)) {
+            categories += mapOf("id" to categoryId, "name" to categoryName, "sortOrder" to categorySort)
+          }
+          val items = category.optJSONArray("items") ?: category.optJSONArray("products") ?: category.optJSONArray("menuItems") ?: JSONArray()
+          for (productIndex in 0 until items.length()) items.optJSONObject(productIndex)?.let {
+            addProduct(it, categoryId, categoryName, productIndex)
+          }
+        }
+        for (key in listOf("products", "items", "menuItems")) {
+          val items = root.optJSONArray(key) ?: continue
+          for (productIndex in 0 until items.length()) items.optJSONObject(productIndex)?.let { product ->
+            addProduct(product, product.optString("categoryId"), product.optString("categoryName"), productIndex)
+          }
+        }
+      }
+      mapOf("categories" to categories.sortedBy { it["sortOrder"] as? Int ?: Int.MAX_VALUE }, "products" to products)
+    }
+
     Function("requestBluetoothPrinterDiscoverability") {
       val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
         ?: return@Function mapOf("ok" to false, "error" to "bluetooth_not_supported")

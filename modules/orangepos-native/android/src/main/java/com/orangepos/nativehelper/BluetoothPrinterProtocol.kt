@@ -35,7 +35,7 @@ internal class EscPosStatusFilter {
         b0 == 0x10 -> {
           if (remaining < 2) true else if ((data[i + 1].toInt() and 0xff) == 0x04 && remaining < 3) true else false
         }
-        b0 == 0x1d -> remaining < 2 || ((data[i + 1].toInt() and 0xff) == 0x61 && remaining < 3)
+        b0 == 0x1d -> remaining < 2 || ((data[i + 1].toInt() and 0xff) in setOf(0x49, 0x61) && remaining < 3)
         b0 == 0x1b -> remaining < 2 || ((data[i + 1].toInt() and 0xff) in setOf(0x06, 0x1e) && remaining < 3)
         else -> false
       }
@@ -56,6 +56,11 @@ internal class EscPosStatusFilter {
           }
           b0 == 0x1d && b1 == 0x61 -> {
             replies += byteArrayOf(0x14, 0x00, 0x00, 0x0f)
+            i += 3
+            continue
+          }
+          b0 == 0x1d && b1 == 0x49 -> {
+            printerIdReply(b2)?.let { replies += it }
             i += 3
             continue
           }
@@ -82,6 +87,17 @@ internal class EscPosStatusFilter {
   fun drainPending(): ByteArray {
     pending = ByteArray(0)
     return ByteArray(0)
+  }
+
+  private fun printerIdReply(selector: Int): ByteArray? = when (selector) {
+    0x01, 0x31 -> byteArrayOf(0x20)
+    0x02, 0x32 -> byteArrayOf(0x02)
+    0x41, 0x65 -> byteArrayOf(0x5f) + "01.00 ESC/POS".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+    0x42, 0x66 -> byteArrayOf(0x5f) + "EPSON".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+    0x43, 0x67 -> byteArrayOf(0x5f) + "TM-m30".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+    0x44, 0x68 -> byteArrayOf(0x5f) + "TM-m30-ORANGE".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+    0x45, 0x69 -> byteArrayOf(0x5f) + "20".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+    else -> null
   }
 
   private companion object {
@@ -201,6 +217,75 @@ internal object BluetoothReceiptDecoder {
     return false
   }
 
+  /** Splits complete jobs at cut commands while skipping binary raster payloads. */
+  fun splitCompleteJobsAtCut(data: ByteArray): Pair<List<ByteArray>, ByteArray> {
+    val jobs = mutableListOf<ByteArray>()
+    var i = 0
+    var segmentStart = 0
+    while (i < data.size) {
+      val remaining = data.size - i
+      when (u8(data[i])) {
+        0x1d -> {
+          if (remaining < 2) break
+          val command = u8(data[i + 1])
+          if (command == 0x56) {
+            if (remaining < 3) break
+            val mode = u8(data[i + 2])
+            val length = if (mode == 65 || mode == 66) 4 else 3
+            if (remaining < length) break
+            i += length
+            jobs += data.copyOfRange(segmentStart, i)
+            segmentStart = i
+            continue
+          }
+          if (command == 0x76) {
+            if (remaining < 8) break
+            if (u8(data[i + 2]) == 0x30) {
+              val widthBytes = u8(data[i + 4]) + (u8(data[i + 5]) shl 8)
+              val height = u8(data[i + 6]) + (u8(data[i + 7]) shl 8)
+              val end = i.toLong() + 8L + widthBytes.toLong() * height
+              if (widthBytes > 0 && height > 0 && end > data.size) break
+              if (widthBytes > 0 && height > 0 && end <= data.size) { i = end.toInt(); continue }
+            }
+          }
+          val length = when (command) {
+            0x21, 0x42, 0x48, 0x61, 0x68, 0x77, 0x49 -> 3
+            0x4c, 0x57 -> 4
+            else -> 2
+          }
+          if (remaining < length) break
+          i += length
+        }
+        0x1b -> {
+          if (remaining < 2) break
+          val command = u8(data[i + 1])
+          if (command == 0x2a) {
+            if (remaining < 5) break
+            val mode = u8(data[i + 2])
+            val width = u8(data[i + 3]) + (u8(data[i + 4]) shl 8)
+            val bandHeight = if (mode == 0 || mode == 1) 8 else if (mode == 32 || mode == 33) 24 else 0
+            if (bandHeight > 0 && width > 0) {
+              val end = i.toLong() + 5L + width.toLong() * (bandHeight / 8)
+              if (end > data.size) break
+              i = end.toInt()
+              continue
+            }
+          }
+          val length = when (command) {
+            0x21, 0x45, 0x47, 0x4d, 0x2d, 0x33, 0x32, 0x74, 0x20, 0x61, 0x64 -> 3
+            0x24, 0x5c -> 4
+            0x70 -> 5
+            else -> 2
+          }
+          if (remaining < length) break
+          i += length
+        }
+        else -> i++
+      }
+    }
+    return jobs to data.copyOfRange(segmentStart, data.size)
+  }
+
   /** Visible text or a complete raster payload; printer setup/status controls are not jobs. */
   fun hasReceiptContent(data: ByteArray): Boolean {
     var i = 0
@@ -235,7 +320,7 @@ internal object BluetoothReceiptDecoder {
       if (b == 0x1d) {
         if (i + 1 >= data.size) break
         val skip = when (u8(data[i + 1])) {
-          0x21, 0x42, 0x48, 0x68, 0x77, 0x61, 0x6b -> 3
+          0x21, 0x42, 0x48, 0x68, 0x77, 0x61, 0x6b, 0x49 -> 3
           0x56 -> if (i + 2 < data.size && u8(data[i + 2]) in setOf(0x65, 0x66)) 4 else 3
           else -> 2
         }
@@ -338,7 +423,7 @@ internal object BluetoothReceiptDecoder {
         val command = raw[i + 1].toInt() and 0xff
         val skip = when (command) {
           0x56 -> if (i + 2 < raw.size && (raw[i + 2].toInt() and 0xff) in setOf(0x65, 0x66)) 4 else 3
-          0x21, 0x42, 0x48, 0x68, 0x77, 0x61 -> 3
+          0x21, 0x42, 0x48, 0x68, 0x77, 0x61, 0x49 -> 3
           else -> 2
         }
         i = (i + skip).coerceAtMost(raw.size)
@@ -465,4 +550,5 @@ internal object BluetoothReceiptDecoder {
   }
 
   private fun u8(value: Byte) = value.toInt() and 0xff
+
 }
