@@ -117,7 +117,6 @@ export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
   autoAcceptOrders?: boolean;
-  autoOpenDeliveryOrderDetails?: boolean;
   ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
@@ -152,6 +151,10 @@ export type DeliveryOrderSnapshot = {
   amountAvailable?: boolean; totalEstimated?: boolean;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[]; capturedText?: string;
   printSubmitted?: boolean; printSubmittedAt?: string; nativePrintPending?: boolean; reprintClaimId?: string; reprintFlag?: boolean; isTestOrder?: boolean;
+};
+export type BluetoothPrinterBridgeStatus = {
+  state: string; deviceName: string; error: string; receivedCount: number;
+  lastConnectionAt: number; lastJobAt: number; latestJob?: Record<string, unknown> | null;
 };
 export type LocalOperations = {
   temporaryClosed: boolean;
@@ -210,16 +213,16 @@ type NativeOrangePOS = {
   markDeliverySnapshotPrintSubmitted(orderId: string): boolean;
   markDeliverySnapshotPrintFailed(orderId: string): boolean;
   markInvoicePrintResult(orderId: string, status: string, error: string): boolean;
-  notifyManualCapturePrintResult(platform: "uber" | "foodpanda", platformOrderId: string, success: boolean): boolean;
+  startBluetoothPrinterBridge(identity: string): { ok: boolean; state?: string; deviceName?: string; error?: string; detail?: string };
+  stopBluetoothPrinterBridge(): boolean;
+  getBluetoothPrinterBridgeStatus(): BluetoothPrinterBridgeStatus;
+  requestBluetoothPrinterDiscoverability(): { ok: boolean; durationSeconds?: number; userConfirmationRequired?: boolean; error?: string };
   claimLatestPrintedDeliverySnapshot(): DeliveryOrderSnapshot | null;
   releaseLatestPrintedDeliverySnapshotClaim(claimId: string): boolean;
   saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number): { ok: boolean; error?: string; uberCommissionRate?: number; foodpandaCommissionRate?: number };
   exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search: string): DeliveryReportExport;
   getLicenseStatus(): LicenseStatus;
   getInvoiceQuotaWarnings(): { remaining: number; lowStock: boolean; periodChangeReminder: boolean; amegoUrl: string; ecpayUrl: string };
-  openAccessibilitySettings(): boolean;
-  openAppDetailsSettings(): boolean;
-  isDeliveryAccessibilityEnabled(): boolean;
   openBatteryOptimizationSettings(): boolean;
   isIgnoringBatteryOptimizations(): boolean;
 };
@@ -270,7 +273,10 @@ export const OrangePOSNative = {
   async getDeliverySnapshot(orderId: string): Promise<DeliveryOrderSnapshot | null> { return getNative()?.getDeliverySnapshot(orderId) ?? null; },
   async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
   async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
-  async notifyManualCapturePrintResult(platform: "uber" | "foodpanda", platformOrderId: string, success: boolean): Promise<boolean> { return getNative()?.notifyManualCapturePrintResult(platform, platformOrderId, success) ?? false; },
+  async startBluetoothPrinterBridge(identity: string) { return getNative()?.startBluetoothPrinterBridge(identity) ?? { ok: false, error: "native_module_unavailable" }; },
+  async stopBluetoothPrinterBridge(): Promise<boolean> { return getNative()?.stopBluetoothPrinterBridge() ?? false; },
+  async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m10-ORANGE", error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
+  async requestBluetoothPrinterDiscoverability() { return getNative()?.requestBluetoothPrinterDiscoverability() ?? { ok: false, error: "native_module_unavailable" }; },
   async markInvoicePrintResult(orderId: string, status: "submitted" | "failed" | "blocked_missing_qr", error = ""): Promise<boolean> { return getNative()?.markInvoicePrintResult(orderId, status, error) ?? false; },
   async claimLatestPrintedDeliverySnapshot(): Promise<DeliveryOrderSnapshot | null> { return getNative()?.claimLatestPrintedDeliverySnapshot() ?? null; },
   async releaseLatestPrintedDeliverySnapshotClaim(claimId: string): Promise<boolean> { return getNative()?.releaseLatestPrintedDeliverySnapshotClaim(claimId) ?? false; },
@@ -278,9 +284,6 @@ export const OrangePOSNative = {
   async exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search = ""): Promise<DeliveryReportExport> { return getNative()?.exportDeliveryReportCsv(platform, fromDate, toDate, search) ?? { ok: false, error: "native_module_unavailable" }; },
   async getLicenseStatus(): Promise<LicenseStatus> { return getNative()?.getLicenseStatus() ?? { machineCode: "", trialStartedAt: "", trialEndsAt: "", trialDaysRemaining: 0, licensed: false, valid: false }; },
   async getInvoiceQuotaWarnings() { return getNative()?.getInvoiceQuotaWarnings() ?? { remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/" }; },
-  async openAccessibilitySettings(): Promise<boolean> { return getNative()?.openAccessibilitySettings() ?? false; },
-  async openAppDetailsSettings(): Promise<boolean> { return getNative()?.openAppDetailsSettings() ?? false; },
-  async isDeliveryAccessibilityEnabled(): Promise<boolean> { return getNative()?.isDeliveryAccessibilityEnabled() ?? false; },
   async openBatteryOptimizationSettings(): Promise<boolean> { return getNative()?.openBatteryOptimizationSettings() ?? false; },
   async isIgnoringBatteryOptimizations(): Promise<boolean> { return getNative()?.isIgnoringBatteryOptimizations() ?? false; },
 };

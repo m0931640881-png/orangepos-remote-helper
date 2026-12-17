@@ -31,17 +31,11 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
     catch { throw new Error("目前畫面訂單資料格式無效。"); }
     const platform = captured.platform;
     const automatic = captured.nativePrintPending === true && Boolean(captured.id) && captured.reprintFlag !== true;
-    let manualResultReported = false;
     let retryOrder: RemoteOrder | null = null;
     let retryPrinter = DEFAULT_PRINTER;
     let retryStoreName = "橘點門市";
     let failureQueued = false;
     let automaticPrintSubmitted = false;
-    const reportManualResult = async (success: boolean) => {
-      if (automatic || manualResultReported || !(platform === "uber" || platform === "foodpanda") || !captured.platformOrderId) return;
-      manualResultReported = true;
-      await native.notifyManualCapturePrintResult(platform, captured.platformOrderId, success);
-    };
     try {
       const items = captured.items || [];
       const total = Number(captured.total);
@@ -84,7 +78,6 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         const message = failed.error || "目前外送訂單列印傳輸失敗。";
         await enqueueFailedPrint({ id: `${order.id}:${Date.now()}`, order, printer, storeName: config.storeName || "橘點門市", reason: message });
         failureQueued = true;
-        if (!automatic) await reportManualResult(false);
         throw new Error(message);
       }
       if (automatic) {
@@ -98,7 +91,6 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         notify("外送新單收據與標籤已送出列印。");
         return;
       }
-      await reportManualResult(true);
       const savedOrder = await native.recordPrintedDeliveryOrder({ ...order, reprintFlag: true, historicalReprint: true });
       if (!savedOrder) {
         notify("列印已送出，但真實訂單保存失敗；請檢查本機儲存。");
@@ -128,8 +120,6 @@ export async function runBackgroundReprint(taskData?: { action?: string; orderJs
         notify(`外送新單自動列印失敗，已記錄補印狀態${failureQueued ? "並加入待補印佇列" : ""}：${message}`);
       } else if (automatic) {
         notify(`外送新單已送至印表機通道，但後續狀態同步失敗：${message}`);
-      } else {
-        await reportManualResult(false);
       }
       throw error;
     }

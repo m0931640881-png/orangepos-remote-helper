@@ -80,8 +80,34 @@ class OrangePOSModule : Module() {
       LocalStore(context).markInvoicePrintResult(id, status, error)
     }
 
-    Function("notifyManualCapturePrintResult") { platform: String, platformOrderId: String, success: Boolean ->
-      DeliveryOrderAccessibilityService.notifyManualCapturePrintResult(context, platform, platformOrderId, success)
+    Function("startBluetoothPrinterBridge") { identity: String ->
+      BluetoothPrinterBridgeService.start(context, identity)
+    }
+
+    Function("stopBluetoothPrinterBridge") {
+      BluetoothPrinterBridgeService.stop(context)
+    }
+
+    Function("getBluetoothPrinterBridgeStatus") {
+      BluetoothPrinterBridgeService.status(context)
+    }
+
+    Function("requestBluetoothPrinterDiscoverability") {
+      val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+        ?: return@Function mapOf("ok" to false, "error" to "bluetooth_not_supported")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        return@Function mapOf("ok" to false, "error" to "bluetooth_advertise_permission_missing")
+      }
+      if (!adapter.isEnabled) return@Function mapOf("ok" to false, "error" to "bluetooth_disabled")
+      try {
+        val intent = Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+          .putExtra(android.bluetooth.BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        mapOf("ok" to true, "durationSeconds" to 300, "userConfirmationRequired" to true)
+      } catch (error: Exception) {
+        mapOf("ok" to false, "error" to (error.message ?: "discoverability_request_failed"))
+      }
     }
 
     Function("claimLatestPrintedDeliverySnapshot") {
@@ -304,29 +330,6 @@ class OrangePOSModule : Module() {
       jsonObjectToMap(EInvoiceService.quotaWarnings(context))
     }
 
-
-    Function("openAccessibilitySettings") {
-      runCatching {
-        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        true
-      }.getOrDefault(false)
-    }
-
-    Function("isDeliveryAccessibilityEnabled") {
-      val manager = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
-      val expected = "${context.packageName}/${DeliveryOrderAccessibilityService::class.java.name}"
-      manager.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-        .any { info -> info.resolveInfo.serviceInfo.let { service -> "${service.packageName}/${service.name}" == expected } }
-    }
-
-    Function("openAppDetailsSettings") {
-      runCatching {
-        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:${context.packageName}"))
-          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        true
-      }.getOrDefault(false)
-    }
 
     Function("openBatteryOptimizationSettings") {
       runCatching {

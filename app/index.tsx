@@ -16,7 +16,7 @@ import {
   View,
   type ScrollViewInstance,
 } from "react-native";
-import type { DeliveryReport, EngineerConfig, InvoicePrinterSettings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
+import type { BluetoothPrinterBridgeStatus, DeliveryReport, EngineerConfig, InvoicePrinterSettings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
 import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printerTarget } from "@/lib/orangepos/printing";
@@ -40,8 +40,8 @@ const DEFAULT_ENGINEER_MODULES: EngineerModuleSelection = { single: false, dual:
 const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: string }[] = [
   { key: "single", label: "單機掃碼", detail: "Port 8080／Tunnel" },
   { key: "dual", label: "雙機版（僅供橘點 POS 連線使用）", detail: "POS 共用資料夾" },
-  { key: "uber", label: "Uber Eats", detail: "無障礙自動抓單" },
-  { key: "foodpanda", label: "foodpanda", detail: "無障礙自動抓單" },
+  { key: "uber", label: "Uber Eats", detail: "外送平台接單" },
+  { key: "foodpanda", label: "foodpanda", detail: "外送平台接單" },
   { key: "printer", label: "出單機／標籤機", detail: "藍牙／網口／USB" },
   { key: "invoice", label: "電子發票", detail: "光貿／綠界與字軌" },
   { key: "reconciliation", label: "外送查帳與寄信", detail: "區間查帳／打烊寄信" },
@@ -50,6 +50,7 @@ const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: st
 const DEFAULT_LABEL_PRINTER: LabelPrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", widthMm: 40, heightMm: 30, enabled: false };
 const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelPrinter: DEFAULT_LABEL_PRINTER };
 const DEFAULT_INVOICE_PRINTER: InvoicePrinterSettings = { enabled: false, connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80 };
+const BLUETOOTH_BRIDGE_IDENTITIES = ["TM-m10-ORANGE", "Star Micronics", "CK710-UWB-ORANGE"] as const;
 
 type QrCodeProps = { value: string; size: number; color: string; backgroundColor: string };
 
@@ -98,8 +99,10 @@ export default function HomeScreen() {
   const [showAssistant, setShowAssistant] = useState(true);
   const [showGeneralSettings, setShowGeneralSettings] = useState(false);
   const [autoAcceptOrders, setAutoAcceptOrders] = useState(true);
-  const [deliveryAccessibilityEnabled, setDeliveryAccessibilityEnabled] = useState(false);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(false);
+  const [bluetoothIdentity, setBluetoothIdentity] = useState("TM-m10-ORANGE");
+  const [bluetoothBridgeStatus, setBluetoothBridgeStatus] = useState<BluetoothPrinterBridgeStatus>({ state: "stopped", deviceName: "TM-m10-ORANGE", error: "", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null });
+  const [bluetoothBridgeBusy, setBluetoothBridgeBusy] = useState(false);
   const [pendingPrintQueue, setPendingPrintQueue] = useState<PendingPrintEntry[]>([]);
   const [reprintQueueBusy, setReprintQueueBusy] = useState(false);
   const [ready, setReady] = useState(false);
@@ -335,8 +338,10 @@ export default function HomeScreen() {
       if (businessHoursFocusCount.current === 0) setLocalOperations(operations);
       setTunnelReportStatus(tunnelConfig.tunnelReportStatus || "waiting_url");
       setTunnelReportMessage(tunnelConfig.tunnelReportMessage || "尚未取得 Tunnel 公開網址");
-      setDeliveryAccessibilityEnabled(await (await loadNativeBridge()).isDeliveryAccessibilityEnabled());
-      setBatteryUnrestricted(await (await loadNativeBridge()).isIgnoringBatteryOptimizations());
+      const bluetoothBridge = await native.getBluetoothPrinterBridgeStatus();
+      setBluetoothBridgeStatus(bluetoothBridge);
+      setBluetoothIdentity(bluetoothBridge.deviceName || "TM-m10-ORANGE");
+      setBatteryUnrestricted(await native.isIgnoringBatteryOptimizations());
       const savedQueue = await readPendingPrintQueue();
       setPendingPrintQueue(savedQueue);
       queueAlertCountRef.current = savedQueue.length;
@@ -513,18 +518,6 @@ export default function HomeScreen() {
       updateStartupStatus(enabled ? "已切換為自動接單。" : "已切換為手動接單；新訂單待確認後才會出單。", false);
     } catch (error) {
       Alert.alert("接單模式保存失敗", errorText(error));
-    }
-  };
-
-  const changeAutoOpenDeliveryDetails = async (enabled: boolean) => {
-    try {
-      const native = await loadNativeBridge();
-      const current = await native.getEngineerConfig();
-      const result = await native.saveEngineerConfig({ ...current, autoOpenDeliveryOrderDetails: enabled });
-      if (!result.saved) throw new Error("列表自動點開設定未能保存");
-      setConfig((value) => ({ ...value, ...current, autoOpenDeliveryOrderDetails: enabled }));
-    } catch (error) {
-      Alert.alert("設定保存失敗", errorText(error));
     }
   };
 
@@ -1393,13 +1386,62 @@ export default function HomeScreen() {
     }
   };
 
-  const openSystemSetting = async (kind: "accessibility" | "battery" | "restricted") => {
+  const requestBluetoothPermissions = async (permissionNames: string[]) => {
+    if (Platform.OS !== "android" || Number(Platform.Version) < 31) return;
+    const grants = await PermissionsAndroid.requestMultiple(permissionNames as never) as Record<string, string>;
+    if (permissionNames.some((permission) => grants[permission] !== PermissionsAndroid.RESULTS.GRANTED)) {
+      throw new Error("未授予藍牙權限；請在 Android 系統提示中允許藍牙連線及可搜尋權限。");
+    }
+  };
+
+  const startBluetoothBridge = async () => {
+    setBluetoothBridgeBusy(true);
     try {
       const native = await loadNativeBridge();
-      const opened = kind === "accessibility" ? await native.openAccessibilitySettings() : kind === "battery" ? await native.openBatteryOptimizationSettings() : await native.openAppDetailsSettings();
-      if (!opened) throw new Error("Android 未能開啟設定頁面");
-      if (kind === "accessibility") Alert.alert("請完成無障礙授權", "在 Android 設定中開啟「OrangePOS 外送訂單擷取」。本服務只監聽 Uber Eats 與 foodpanda 商家 App，且只在對應開關開啟時解析畫面。");
-    } catch (error) { reportFailure(kind === "accessibility" ? "無障礙設定捷徑" : kind === "battery" ? "電池最佳化設定捷徑" : "受限制設定引導", error); }
+      const permissions = PermissionsAndroid.PERMISSIONS as Record<string, string>;
+      await requestBluetoothPermissions([
+        permissions.BLUETOOTH_CONNECT || "android.permission.BLUETOOTH_CONNECT",
+        permissions.BLUETOOTH_ADVERTISE || "android.permission.BLUETOOTH_ADVERTISE",
+      ]);
+      const result = await native.startBluetoothPrinterBridge(bluetoothIdentity);
+      if (!result.ok) throw new Error(result.detail || result.error || "藍牙接收服務未啟動");
+      const discoverability = await native.requestBluetoothPrinterDiscoverability();
+      const status = await native.getBluetoothPrinterBridgeStatus();
+      setBluetoothBridgeStatus(status);
+      Alert.alert(discoverability.ok ? "請在 Android 系統視窗確認" : "接收服務已啟動；可搜尋未開啟", discoverability.ok
+        ? `目前藍牙名稱：${result.deviceName || bluetoothIdentity}。已向 Android 送出最長 300 秒的可搜尋請求，請在系統視窗明確同意；外送平板需使用 SPP/RFCOMM。收到資料不代表真實印表機出紙。`
+        : `目前藍牙名稱：${result.deviceName || bluetoothIdentity}。服務已啟動，但可搜尋請求失敗：${discoverability.error || "未知錯誤"}。可再按「請求可搜尋 300 秒」；仍須在 Android 系統視窗確認。`);
+    } catch (error) { Alert.alert("藍牙接收服務啟動失敗", errorText(error)); }
+    finally { setBluetoothBridgeBusy(false); }
+  };
+
+  const stopBluetoothBridge = async () => {
+    setBluetoothBridgeBusy(true);
+    try {
+      const native = await loadNativeBridge();
+      if (!await native.stopBluetoothPrinterBridge()) throw new Error("原生服務未能停止");
+      setBluetoothBridgeStatus(await native.getBluetoothPrinterBridgeStatus());
+    } catch (error) { Alert.alert("停止藍牙接收服務失敗", errorText(error)); }
+    finally { setBluetoothBridgeBusy(false); }
+  };
+
+  const requestBluetoothDiscoverability = async () => {
+    setBluetoothBridgeBusy(true);
+    try {
+      const native = await loadNativeBridge();
+      const permissions = PermissionsAndroid.PERMISSIONS as Record<string, string>;
+      await requestBluetoothPermissions([permissions.BLUETOOTH_ADVERTISE || "android.permission.BLUETOOTH_ADVERTISE"]);
+      const result = await native.requestBluetoothPrinterDiscoverability();
+      if (!result.ok) throw new Error(result.error || "無法送出可搜尋請求");
+      Alert.alert("請在 Android 系統視窗確認", "已向 Android 送出最長 300 秒的可搜尋請求。系統會顯示同意視窗；是否允許由使用者決定，本 App 無法確認你是否接受。藍牙名稱可被搜尋不代表 SPP 相容性已驗證。");
+    } catch (error) { Alert.alert("藍牙可搜尋請求失敗", errorText(error)); }
+    finally { setBluetoothBridgeBusy(false); }
+  };
+
+  const openBatterySettings = async () => {
+    try {
+      if (!await (await loadNativeBridge()).openBatteryOptimizationSettings()) throw new Error("Android 未能開啟設定頁面");
+    } catch (error) { reportFailure("電池最佳化設定捷徑", error); }
   };
 
   const engineerModalProps = {
@@ -1408,8 +1450,10 @@ export default function HomeScreen() {
     storeName, setStoreName, token: cloudflareToken, setToken: setCloudflareToken,
     publicUrl, setPublicUrl, redirectServerUrl, setRedirectServerUrl, storeId, setStoreId,
     operationMode, setOperationMode,
-    onOpenAccessibility: () => void openSystemSetting("accessibility"), onOpenRestrictedSettings: () => void openSystemSetting("restricted"), onOpenBatterySettings: () => void openSystemSetting("battery"),
-    accessibilityReady: deliveryAccessibilityEnabled, batteryReady: batteryUnrestricted,
+    onOpenBatterySettings: () => void openBatterySettings(),
+    batteryReady: batteryUnrestricted,
+    bluetoothIdentity, setBluetoothIdentity, bluetoothBridgeStatus, setBluetoothBridgeStatus, bluetoothBridgeBusy,
+    onStartBluetoothBridge: () => void startBluetoothBridge(), onStopBluetoothBridge: () => void stopBluetoothBridge(), onRequestBluetoothDiscoverability: () => void requestBluetoothDiscoverability(),
     panelModules: engineerModuleSelection, onTogglePanelModule: toggleEngineerPanelModule,
     printerReady: (printerSettings.profiles || []).some((profile) => profile.enabled),
     onOpenPrinterSettings: () => { setShowEngineerPanel(false); setShowGeneralSettings(true); },
@@ -1417,7 +1461,6 @@ export default function HomeScreen() {
     uberCommissionRate, setUberCommissionRate, foodpandaCommissionRate, setFoodpandaCommissionRate,
     onShowDeliveryReport: () => { setDeliveryReportReturnToEngineer(true); setShowEngineerPanel(false); setShowDeliveryReport(true); }, onSaveDeliveryRates: () => void saveDeliveryRates(),
     onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void saveEngineerModuleSettings(key),
-    onChangeAutoOpenDeliveryDetails: changeAutoOpenDeliveryDetails,
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
     ticketStartNumber, setTicketStartNumber, orderSoundEnabled, setOrderSoundEnabled, orderSound, setOrderSound,
     onTestSound: async () => { const native = await loadNativeBridge(); if (!(await native.previewOrderSound(orderSound))) throw new Error("音效無法播放，請檢查裝置音量及 Android 通知權限。"); },
@@ -1547,10 +1590,6 @@ export default function HomeScreen() {
           <View style={styles.statusWrap}><View style={[styles.led, serverOnline ? styles.ledOn : styles.ledOff]} /><Text style={styles.statusText}>{serverOnline ? "接單服務正常" : "接單服務未連線"}</Text></View>
           <Text style={styles.countText}>今日線上訂單 <Text style={styles.countNumber}>{todayCount}</Text></Text>
         </View>
-        {(moduleModes.uber || moduleModes.foodpanda) ? <View style={styles.deliveryStatusColumn}>
-          {moduleModes.uber ? <Pressable accessibilityRole="button" onPress={() => void openSystemSetting("accessibility")} style={styles.deliveryStatusRow}><View style={[styles.led, deliveryAccessibilityEnabled ? styles.ledOn : styles.ledOff]} /><Text style={[styles.deliveryStatusText, deliveryAccessibilityEnabled ? styles.deliveryStatusSuccess : styles.deliveryStatusError]}>{deliveryAccessibilityEnabled ? "Uber Eats 正常接單中" : "Uber Eats 異常（請檢查）・點此開啟設定"}</Text></Pressable> : null}
-          {moduleModes.foodpanda ? <Pressable accessibilityRole="button" onPress={() => void openSystemSetting("accessibility")} style={styles.deliveryStatusRow}><View style={[styles.led, deliveryAccessibilityEnabled ? styles.ledOn : styles.ledOff]} /><Text style={[styles.deliveryStatusText, deliveryAccessibilityEnabled ? styles.deliveryStatusSuccess : styles.deliveryStatusError]}>{deliveryAccessibilityEnabled ? "foodpanda 正常接單中" : "foodpanda 異常（請檢查）・點此開啟設定"}</Text></Pressable> : null}
-        </View> : null}
         <View style={styles.headerControls}>
           <View style={styles.acceptModePanel}><Text style={styles.acceptModeTitle}>接單方式</Text><View style={styles.acceptModeButtons}>
             <Pressable accessibilityRole="button" accessibilityState={{ selected: autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(true)} style={[styles.acceptModeButton, autoAcceptOrders && styles.acceptModeButtonActive]}><Text style={[styles.acceptModeText, autoAcceptOrders && styles.acceptModeTextActive]}>自動接單</Text></Pressable>
@@ -1826,13 +1865,14 @@ function EngineerModal(props: {
   visible: boolean; onClose: () => void; storeName: string; setStoreName: (v: string) => void; token: string; setToken: (v: string) => void;
   publicUrl: string; setPublicUrl: (v: string) => void; redirectServerUrl: string; setRedirectServerUrl: (v: string) => void;
   panelModules: EngineerModuleSelection; onTogglePanelModule: (key: EngineerModuleKey) => void;
-  onOpenAccessibility: () => void; onOpenRestrictedSettings: () => void; onOpenBatterySettings: () => void;
-  accessibilityReady: boolean; batteryReady: boolean; printerReady: boolean; onOpenPrinterSettings: () => void;
+  onOpenBatterySettings: () => void;
+  batteryReady: boolean; printerReady: boolean; onOpenPrinterSettings: () => void;
+  bluetoothIdentity: string; setBluetoothIdentity: (identity: string) => void; bluetoothBridgeStatus: BluetoothPrinterBridgeStatus; setBluetoothBridgeStatus: (status: BluetoothPrinterBridgeStatus) => void; bluetoothBridgeBusy: boolean;
+  onStartBluetoothBridge: () => void; onStopBluetoothBridge: () => void; onRequestBluetoothDiscoverability: () => void;
   deliveryBigOrderThreshold: string; setDeliveryBigOrderThreshold: (value: string) => void;
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
   onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void;
-  onChangeAutoOpenDeliveryDetails: (enabled: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   printerDevices: PrinterDevice[]; printerStatus: string; printerBusy: boolean;
   ticketStartNumber: string; setTicketStartNumber: (value: string) => void; orderSoundEnabled: boolean; setOrderSoundEnabled: (value: boolean) => void;
@@ -1855,6 +1895,22 @@ function EngineerModal(props: {
     void loadNativeBridge().then((native) => native.getInvoiceQuotaWarnings()).then((value) => { if (active) setInvoiceQuota(value); }).catch(() => undefined);
     return () => { active = false; };
   }, [props.visible, props.settings.invoiceRemaining]);
+  useEffect(() => {
+    if (!props.visible) return;
+    let active = true;
+    const refreshBridge = async () => {
+      try {
+        const status = await (await loadNativeBridge()).getBluetoothPrinterBridgeStatus();
+        if (active) {
+          props.setBluetoothBridgeStatus(status);
+          if (status.deviceName) props.setBluetoothIdentity(status.deviceName);
+        }
+      } catch { /* Native status remains the last confirmed state. */ }
+    };
+    void refreshBridge();
+    const timer = setInterval(() => void refreshBridge(), 1500);
+    return () => { active = false; clearInterval(timer); };
+  }, [props.visible]);
   useEffect(() => {
     if (!props.visible || !props.settings.lanPosEnabled) return;
     let active = true;
@@ -1882,6 +1938,8 @@ function EngineerModal(props: {
     finally { setLanScanBusy(false); }
   };
   const lanStatusText = lanStatus.scanning || lanStatus.status === "searching" ? "正在搜尋本機 Wi‑Fi 網段內的 POS 主機…" : lanStatus.status === "connected" ? `已連線：${lanStatus.hostIp || props.settings.lanPosHostIp || "POS 主機"}（菜單同步中）` : lanStatus.status === "connection_failed" ? `連線失敗，將背景重掃；目前記憶 IP：${lanStatus.hostIp || props.settings.lanPosHostIp || "尚無"}` : lanStatus.status === "not_found" ? "目前網段未找到 POS 主機；可再次掃描或輸入備用 IP。" : lanStatus.status === "wifi_unavailable" ? "尚未連上門市 Wi‑Fi，連線後再掃描。" : lanStatus.status === "saved" ? `已記住 POS 主機 IP：${lanStatus.hostIp || props.settings.lanPosHostIp || ""}` : `主機狀態：${lanStatus.status || "待搜尋"}`;
+  const bluetoothStateText = props.bluetoothBridgeStatus.state === "listening" ? "正在監聽 SPP 連線" : props.bluetoothBridgeStatus.state === "starting" ? "正在啟動" : props.bluetoothBridgeStatus.state === "reconnecting" ? "連線中斷，正在重新監聽" : props.bluetoothBridgeStatus.state === "error" ? `錯誤：${props.bluetoothBridgeStatus.error || "未知錯誤"}` : "已停止";
+  const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
   const labelSettings: LabelPrinterSettings = { ...DEFAULT_LABEL_PRINTER, ...(props.printerSettings.labelPrinter || {}) };
   const updateLabelSettings = (patch: Partial<LabelPrinterSettings>) => props.setPrinterSettings((current) => ({ ...current, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(current.labelPrinter || {}), ...patch } }));
   return <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose}>
@@ -1889,13 +1947,24 @@ function EngineerModal(props: {
       <ScrollView ref={panelScroll} contentContainerStyle={styles.engineerPage} keyboardShouldPersistTaps="handled">
         <Text style={styles.eyebrow}>ENGINEER ONLY</Text><Text style={styles.setupTitle}>工程師開通面板</Text><Text style={styles.bodyText}>完成設定後立即鎖定回店員看板。請勿將此面板交由店員使用。</Text>
         <View style={{ backgroundColor: "#F2F6F3", borderRadius: 14, padding: 12, marginBottom: 12 }}>
-          <Text style={styles.operationTitle}>裝機檢查精靈（四步）</Text>
+          <Text style={styles.operationTitle}>裝機檢查精靈（三步）</Text>
           {([
-            { n: "①", title: "無障礙抓單服務", ready: props.accessibilityReady, action: props.onOpenAccessibility, info: props.accessibilityReady ? "已啟用" : "點此開啟設定" },
-            { n: "②", title: "電池省電無限制", ready: props.batteryReady, action: props.onOpenBatterySettings, info: props.batteryReady ? "已設為無限制" : "點此檢查電池設定" },
-            { n: "③", title: "出單機／標籤機已啟用", ready: props.printerReady, action: props.onOpenPrinterSettings, info: props.printerReady ? "至少一台已啟用" : "點此設定印表機" },
-            { n: "④", title: "授權狀態", ready: props.licenseStatus.valid, action: () => panelScroll.current?.scrollToEnd({ animated: true }), info: props.licenseStatus.licensed ? "永久開通" : props.licenseStatus.valid ? `試用中・剩 ${props.licenseStatus.trialDaysRemaining} 天` : "未授權・點此前往授權設定" },
+            { n: "①", title: "電池省電無限制", ready: props.batteryReady, action: props.onOpenBatterySettings, info: props.batteryReady ? "已設為無限制" : "點此檢查電池設定" },
+            { n: "②", title: "出單機／標籤機已啟用", ready: props.printerReady, action: props.onOpenPrinterSettings, info: props.printerReady ? "至少一台已啟用" : "點此設定印表機" },
+            { n: "③", title: "授權狀態", ready: props.licenseStatus.valid, action: () => panelScroll.current?.scrollToEnd({ animated: true }), info: props.licenseStatus.licensed ? "永久開通" : props.licenseStatus.valid ? `試用中・剩 ${props.licenseStatus.trialDaysRemaining} 天` : "未授權・點此前往授權設定" },
           ]).map((step) => <Pressable key={step.n} accessibilityRole="button" onPress={step.action} style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 9 }}><Text style={{ color: step.ready ? "#16804A" : "#B42318", fontSize: 18, fontWeight: "900" }}>{step.ready ? "🟢" : "🔴"}</Text><View style={{ flex: 1 }}><Text style={styles.operationLabel}>{step.n} {step.title}</Text><Text style={styles.helpText}>{step.info}</Text></View><Text style={styles.outlineButtonText}>{step.ready ? "就緒" : "設定"}</Text></Pressable>)}
+        </View>
+        <View style={{ backgroundColor: "#F2F6F3", borderRadius: 14, padding: 12, marginBottom: 12 }}>
+          <Text style={styles.operationTitle}>虛擬藍牙印表機（SPP）</Text>
+          <Text style={styles.helpText}>接收相容裝置送來的 ESC/POS 資料並保存解析結果；虛擬狀態回覆不代表真實印表機有紙或無故障，OCR 與訂單欄位辨識需依收據格式驗證。</Text>
+          <Text style={styles.label}>藍牙名稱（白名單）</Text>
+          <View style={extraStyles.modeChoiceRow}>{BLUETOOTH_BRIDGE_IDENTITIES.map((identity) => <Pressable key={identity} accessibilityRole="button" accessibilityState={{ selected: props.bluetoothIdentity === identity }} onPress={() => props.setBluetoothIdentity(identity)} style={[extraStyles.modeChoice, props.bluetoothIdentity === identity && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.bluetoothIdentity === identity && extraStyles.modeChoiceTextActive]}>{identity}</Text></Pressable>)}</View>
+          <Text style={[styles.helpText, { marginTop: 8 }]}>目前狀態：{bluetoothStateText}　已接收工作：{props.bluetoothBridgeStatus.receivedCount}</Text>
+          {props.bluetoothBridgeStatus.error ? <Text style={{ color: "#B42318", fontSize: 13, marginTop: 6 }}>{props.bluetoothBridgeStatus.error}</Text> : null}
+          <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onStartBluetoothBridge}><Text style={styles.outlineButtonText}>{props.bluetoothBridgeBusy ? "處理中…" : "啟動／套用名稱"}</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onRequestBluetoothDiscoverability}><Text style={styles.outlineButtonText}>請求可搜尋 300 秒</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy || props.bluetoothBridgeStatus.state === "stopped"} style={styles.outlineButton} onPress={props.onStopBluetoothBridge}><Text style={styles.outlineButtonText}>停止接收服務</Text></Pressable>
+          {bluetoothLatestText ? <><Text style={styles.label}>最近收到的收據文字（供檢查，不等同已列印）</Text><Text selectable style={styles.helpText}>{bluetoothLatestText}</Text></> : null}
         </View>
         <View style={extraStyles.moduleConsole}>
           <Text style={styles.operationTitle}>功能模組控制台</Text>
@@ -1916,12 +1985,8 @@ function EngineerModal(props: {
         <Text style={styles.label}>分店代號（Store ID）</Text><TextInput style={styles.input} value={props.storeId} onChangeText={(value) => props.setStoreId(value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80))} autoCapitalize="none" autoCorrect={false} placeholder="store01" />
         <Text style={styles.helpText}>以上兩項會自動保存。分店代號只可使用英文字母、數字、底線或連字號。</Text>
         {(props.panelModules.uber || props.panelModules.foodpanda) ? <>
-          <Pressable style={styles.outlineButton} onPress={props.onOpenRestrictedSettings}><Text style={styles.outlineButtonText}>1. 前往解除受限制設定</Text></Pressable>
-          <Text style={styles.helpText}>Android 13 以上平板請先點此鈕 ➔ 點右上角「︙」➔ 選擇「允許受限制的設定」，再開啟下方無障礙抓單權限</Text>
-          <Pressable style={styles.outlineButton} onPress={props.onOpenAccessibility}><Text style={styles.outlineButtonText}>2. 開啟無障礙抓單權限設定</Text></Pressable>
-          <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.autoOpenDeliveryOrderDetails !== false }} onPress={() => props.onChangeAutoOpenDeliveryDetails(props.settings.autoOpenDeliveryOrderDetails === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>列表自動點開明細</Text><Text style={styles.outlineButtonText}>{props.settings.autoOpenDeliveryOrderDetails !== false ? "開啟" : "關閉（僅被動捕獲）"}</Text></Pressable>
           <Pressable style={styles.outlineButton} onPress={props.onOpenBatterySettings}><Text style={styles.outlineButtonText}>前往關閉電池省電限制</Text></Pressable>
-          <Text style={styles.helpText}>Android 系統權限需由使用者在系統設定頁明確授權；App 不會代替使用者開啟無障礙權限。</Text>
+          <Text style={styles.helpText}>電池背景限制由使用者在 Android 系統設定頁自行確認；App 不會修改系統權限。</Text>
           <Text style={styles.label}>外送大單語音提醒門檻（新台幣）</Text><TextInput style={styles.input} value={props.deliveryBigOrderThreshold} onChangeText={(value) => props.setDeliveryBigOrderThreshold(value.replace(/[^0-9]/g, "").slice(0, 7))} keyboardType="number-pad" maxLength={7} placeholder="1000" />
         </> : null}
         {props.panelModules.reconciliation ? <>

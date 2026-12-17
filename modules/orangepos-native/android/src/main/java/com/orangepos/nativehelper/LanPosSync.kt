@@ -146,7 +146,7 @@ internal object LanPosSync {
     return dispatchCanonicalOrder(app, canonical)
   }
 
-  /** Accessibility events call this variant so bounded LAN timeouts never block the service thread. */
+  /** Queue delivery so bounded LAN timeouts never block the caller thread. */
   fun enqueueIncomingOrder(context: Context, order: JSONObject) {
     val app = context.applicationContext
     val copy = runCatching { JSONObject(order.toString()) }.getOrNull() ?: return

@@ -12,17 +12,12 @@ class QuickActionProxyActivity : Activity() {
     val action = intent?.getStringExtra(EXTRA_ACTION) ?: intent?.action
     when (action) {
       NotificationReprintReceiver.ACTION_REPRINT_LAST -> {
-        val capturingScreenOrder = DeliveryOrderAccessibilityService.requestManualCapture(applicationContext)
-        if (capturingScreenOrder) {
-          Toast.makeText(applicationContext, "正在讀取目前外送訂單畫面...", Toast.LENGTH_SHORT).show()
-        } else {
-          Toast.makeText(applicationContext, "未偵測到外送訂單畫面，正在補印最後一單...", Toast.LENGTH_SHORT).show()
-          NotificationReprintReceiver().onReceive(
-            applicationContext,
-            Intent(applicationContext, NotificationReprintReceiver::class.java)
-              .setAction(NotificationReprintReceiver.ACTION_REPRINT_LAST),
-          )
-        }
+        Toast.makeText(applicationContext, "正在補印最後一筆已送印外送訂單...", Toast.LENGTH_SHORT).show()
+        NotificationReprintReceiver().onReceive(
+          applicationContext,
+          Intent(applicationContext, NotificationReprintReceiver::class.java)
+            .setAction(NotificationReprintReceiver.ACTION_REPRINT_LAST),
+        )
       }
       NotificationReprintReceiver.ACTION_TEST_DELIVERY -> {
         Toast.makeText(applicationContext, "正在直接列印測試單 TEST-001...", Toast.LENGTH_SHORT).show()

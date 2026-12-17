@@ -39,11 +39,11 @@ HQ password is read from app-private configuration; three failed logins lock HQ 
 
 The SAF picker initially suggests `Download/OrangePOS` and persists the user-granted directory tree. Only after staff acceptance, the service writes `incoming_orders/order_<id>.json`. It checks `menu_sync.json` every three seconds without deleting the POS source file. It scans `ready_orders/ready_<id>.json` every two seconds and deletes a ready notification after applying it. SAF uses document-provider APIs and fixed filenames/strict ID checks rather than arbitrary filesystem paths. SAF operations remain unavailable until a folder has been selected and granted.
 
-## Delivery accessibility capture
+## Bluetooth SPP receipt receiver
 
-When enabled for Uber Eats or foodpanda, the accessibility service accumulates visible order-detail lines, scrolls the recognized vertical list, and re-reads after a 400 ms render delay. It de-duplicates overlapping viewport rows by text and horizontal position, stops on a validated order summary or a confirmed end of a recognized scrollable list, and bounds work to 30 pages. It does not submit when the scan makes no progress, hits the page cap, or cannot verify the visible total against the item lines. If the recognized list cannot scroll further and the platform shows no total, the item-line sum is used only with `totalEstimated: true` and an explanatory note.
+The native foreground receiver accepts Bluetooth Classic RFCOMM/SPP jobs, retries its server socket after disconnects, filters the requested status queries, and stores the most recent parsed receipt locally. The parser recognizes common ESC/POS `GS v 0` and `ESC *` raster forms and runs bundled offline Chinese ML Kit OCR; text decoding tries UTF-8, Big5, and GBK. Order number, total, item, and note extraction uses conservative text patterns and is format-dependent; it is not guaranteed to parse every POS receipt accurately and does not print paper.
 
-Software verification for this change: `npx tsc --noEmit`, Android Expo embed bundle export, and `./gradlew assembleRelease` succeeded; the resulting APK passed `apksigner`, `zipalign`, and ZIP integrity checks. Scrolling and text recognition have not been validated on physical Uber Eats or foodpanda devices; merchant-app layouts, accessibility labels, and platform price/fee presentation may vary.
+The service can select only `TM-m10-ORANGE`, `Star Micronics`, or `CK710-UWB-ORANGE`. On Android 12+, Bluetooth Connect/Advertise runtime permissions are required. The 300-second discoverability request opens Android's own confirmation UI; the app cannot silently enable discoverability or confirm the user's choice from this request. Virtual ready replies are not real paper, cover, or fault readings. TypeScript/Kotlin compilation does not prove pairing, model compatibility, receipt decoding accuracy, or real-device behavior; those require target tablet testing.
 
 ## Limits and safety notes
 

@@ -1174,7 +1174,6 @@ internal class LocalStore(private val context: Context) {
     if (config.optString("storeId").isBlank()) config.put("storeId", "store01")
     if (config.optString("operationMode") !in setOf("dual", "single")) config.put("operationMode", "dual")
     if (!config.has("autoAcceptOrders")) config.put("autoAcceptOrders", true)
-    if (!config.has("autoOpenDeliveryOrderDetails")) config.put("autoOpenDeliveryOrderDetails", true)
     if (!config.has("uberCommissionRate")) config.put("uberCommissionRate", 32.0)
     if (!config.has("foodpandaCommissionRate")) config.put("foodpandaCommissionRate", 32.0)
     val modes = config.optJSONObject("modes") ?: JSONObject()
@@ -1225,7 +1224,6 @@ internal class LocalStore(private val context: Context) {
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")
     if (!saved.has("autoAcceptOrders")) saved.put("autoAcceptOrders", true)
-    if (!saved.has("autoOpenDeliveryOrderDetails")) saved.put("autoOpenDeliveryOrderDetails", true)
     for (rateKey in listOf("uberCommissionRate", "foodpandaCommissionRate")) {
       if (!saved.has(rateKey)) saved.put(rateKey, 32.0)
       val rate = saved.optDouble(rateKey, 32.0)

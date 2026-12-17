@@ -41,7 +41,6 @@ const config: ExpoConfig = {
           "-keep class expo.modules.** { *; }",
           "-keep class com.orangepos.nativehelper.** { *; }",
           "-keep class com.orangepos.printer.** { *; }",
-          "-keep class **.DeliveryOrderAccessibilityService { *; }",
         ].join("\n"),
       },
     }],
