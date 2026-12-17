@@ -60,11 +60,22 @@ private class PrinterCommandStreamScanner {
       val first = u8(data[index])
       val second = if (remaining >= 2) u8(data[index + 1]) else -1
 
+      // DLE EOT is an out-of-band query. Prioritize it even during opaque raster data
+      // so the peer receives a ready byte while a large bitmap is still streaming.
+      if (first == 0x10 && second == 0x04) {
+        if (remaining < 3) break
+        val selector = u8(data[index + 2])
+        val commandLength = if (selector == 0x12) 4 else 3
+        if (remaining < commandLength) break
+        replies += byteArrayOf(0x12)
+        index += commandLength
+        continue
+      }
+
       if (opaquePayloadRemaining > 0) {
-        val payloadCount = minOf(remaining.toLong(), opaquePayloadRemaining).toInt()
-        printData.write(data, index, payloadCount)
-        index += payloadCount
-        opaquePayloadRemaining -= payloadCount
+        printData.write(data[index].toInt())
+        index++
+        opaquePayloadRemaining--
         continue
       }
 
@@ -97,10 +108,15 @@ private class PrinterCommandStreamScanner {
 
       if (first == 0x10 && second == 0x14) {
         if (remaining < 3) break
-        if (u8(data[index + 2]) == 0x08) {
-          if (remaining < 10) break
+        val commandLength = when (u8(data[index + 2])) {
+          0x06 -> 12
+          0x08 -> 10
+          else -> 0
+        }
+        if (commandLength > 0) {
+          if (remaining < commandLength) break
           replies += byteArrayOf(0x37, 0x25, 0x00)
-          index += 10
+          index += commandLength
           continue
         }
       }
@@ -127,14 +143,14 @@ private class PrinterCommandStreamScanner {
       }
       if (incompletePrefix) break
 
+      if (remaining >= 2 && first == 0x1b && second == 0x40) {
+        index += 2
+        continue
+      }
+
       if (remaining >= 3) {
         val third = u8(data[index + 2])
         when {
-          first == 0x10 && second == 0x04 && third in 1..4 -> {
-            replies += byteArrayOf(if (third == 1) 0x16.toByte() else 0x12.toByte())
-            index += 3
-            continue
-          }
           first == 0x1d && second == 0x49 -> {
             replies += PRINTER_MODEL_REPLY
             index += 3
@@ -177,8 +193,10 @@ private class PrinterCommandStreamScanner {
 
   @Synchronized
   fun drainPending(): ByteArray {
+    val trailingRasterBytes = if (opaquePayloadRemaining > 0) pending else ByteArray(0)
+    opaquePayloadRemaining = (opaquePayloadRemaining - trailingRasterBytes.size).coerceAtLeast(0L)
     pending = ByteArray(0)
-    return ByteArray(0)
+    return trailingRasterBytes
   }
 
   private fun matchesPrefix(data: ByteArray, offset: Int, prefix: ByteArray): Boolean {
