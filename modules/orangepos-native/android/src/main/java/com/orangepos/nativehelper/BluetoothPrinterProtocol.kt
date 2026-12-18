@@ -33,7 +33,9 @@ internal class EscPosStatusFilter {
       val remaining = data.size - i
       val possiblePrefix = when {
         b0 == 0x10 -> {
-          if (remaining < 2) true else if ((data[i + 1].toInt() and 0xff) == 0x04 && remaining < 3) true else false
+          if (remaining < 2) true else if ((data[i + 1].toInt() and 0xff) == 0x04 && remaining < 3) true
+          else if ((data[i + 1].toInt() and 0xff) == 0x04 && remaining >= 3 && (data[i + 2].toInt() and 0xff) == 0x12 && remaining < 4) true
+          else false
         }
         b0 == 0x1d -> remaining < 2 || ((data[i + 1].toInt() and 0xff) in setOf(0x49, 0x61) && remaining < 3)
         b0 == 0x1b -> remaining < 2 || ((data[i + 1].toInt() and 0xff) in setOf(0x06, 0x1e) && remaining < 3)
@@ -44,8 +46,13 @@ internal class EscPosStatusFilter {
         val b1 = data[i + 1].toInt() and 0xff
         val b2 = data[i + 2].toInt() and 0xff
         when {
+          b0 == 0x10 && b1 == 0x04 && b2 == 0x12 && remaining >= 4 -> {
+            replies += byteArrayOf(0x12)
+            i += 4
+            continue
+          }
           b0 == 0x10 && b1 == 0x04 && b2 in 1..4 -> {
-            replies += byteArrayOf(if (b2 == 1) 0x16.toByte() else 0x12.toByte())
+            replies += byteArrayOf(0x12)
             i += 3
             continue
           }

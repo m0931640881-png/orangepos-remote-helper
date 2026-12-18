@@ -66,6 +66,7 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
   private var pending = ByteArray(0)
   private var opaquePayloadRemaining = 0L
   private var discardOptionalFormFeed = false
+  private var starRasterMode = false
   private val channelOpenAck = byteArrayOf(0x16, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10)
 
   @Synchronized
@@ -114,7 +115,7 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
         val selector = u8(data[index + 2])
         val commandLength = if (selector == 0x12) 4 else 3
         if (remaining < commandLength) break
-        replies += if (selector == 0x12) statusReplyOverrides["10 04 12 02"] ?: byteArrayOf(0x12, 0x12) else byteArrayOf(0x12)
+        replies += byteArrayOf(0x12)
         sawControl = true
         index += commandLength
         continue
@@ -163,7 +164,7 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
             if (matchesPrefix(data, index, GS_E_PREFIX)) break
           } else if (matchesPrefix(data, index, GS_E_PREFIX)) {
             val function = data[index + 6]
-            replies += byteArrayOf(0x37, 0x21, function) + "00000000".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+            replies += byteArrayOf(0x37, 0x21, function) + "01.10 ESC/POS".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
             sawControl = true
             index += 7
             continue
@@ -179,6 +180,72 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
           index += totalLength.toInt()
           continue
         }
+      }
+
+      // Star Line Mode raster setup is stateful; strip setup commands and preserve
+      // vertical spacing while normalizing each binary transfer to the existing GS v 0 OCR path.
+      if (first == 0x1b && second == 0x2a && remaining >= 3 && u8(data[index + 2]) == 0x72) {
+        if (remaining < 4) break
+        val command = u8(data[index + 3])
+        val argumentStart = when (command) {
+          0x6d -> {
+            if (remaining < 5) break
+            index + 5
+          }
+          0x45, 0x46, 0x50, 0x51, 0x54, 0x4b, 0x59, 0x4e, 0x56, 0x65 -> index + 4
+          else -> -1
+        }
+        if (argumentStart >= 0) {
+          val terminator = findNullTerminator(data, argumentStart, STAR_RASTER_MAX_COMMAND_ARGUMENT_BYTES)
+          if (terminator < 0) {
+            if (data.size - argumentStart > STAR_RASTER_MAX_COMMAND_ARGUMENT_BYTES) {
+              starRasterMode = false
+              pending = ByteArray(0)
+              index = data.size
+              break
+            }
+            break
+          }
+          if (command == 0x59 && starRasterMode) {
+            val verticalDots = String(data, argumentStart, terminator - argumentStart, Charsets.US_ASCII).toIntOrNull()
+            if (verticalDots == null || verticalDots !in 0..STAR_RASTER_MAX_ROWS) starRasterMode = false
+            else if (verticalDots > 0) printData.write(normalizeStarBlankRows(verticalDots))
+          }
+          sawControl = true
+          index = terminator + 1
+          continue
+        }
+        when (command) {
+          0x41 -> starRasterMode = true // ESC * r A: enter raster mode
+          0x42, 0x52 -> starRasterMode = false // ESC * r B: quit; R: initialize
+        }
+        sawControl = true
+        index += 4
+        continue
+      }
+
+      // Star b/k blocks have a little-endian 16-bit byte count. Do not scan inside
+      // their payload: arbitrary image bytes may equal status or ESC/POS commands.
+      if (starRasterMode && (first == 0x62 || first == 0x6b)) {
+        if (remaining < 3) break
+        val payloadLength = u8(data[index + 1]) + (u8(data[index + 2]) shl 8)
+        if (payloadLength == 0) {
+          sawControl = true
+          index += 3
+          continue
+        }
+        val commandLength = 3L + payloadLength
+        if (remaining.toLong() < commandLength) break
+        val normalized = normalizeStarRasterBlock(
+          data,
+          index + 3,
+          payloadLength,
+          autoLineFeed = first == 0x62,
+        )
+        if (normalized != null) printData.write(normalized) else starRasterMode = false
+        sawControl = true
+        index += commandLength.toInt()
+        continue
       }
 
       if (first == 0x1d && second == 0x76) {
@@ -215,6 +282,18 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
         continue
       }
 
+      if (first == 0x1b && second == 0x1d) {
+        if (remaining < 4) break
+        if (u8(data[index + 2]) == 0x61) {
+          val function = u8(data[index + 3])
+          val capturedReply = if (function == 0x01) statusReplyOverrides["1B 1D 61 01"] else null
+          replies += capturedReply ?: statusReplyOverrides["1B 1D 61 *"] ?: STAR_READY_STATUS
+          sawControl = true
+          index += 4
+          continue
+        }
+      }
+
       if (first == 0x1d && second == 0x61) {
         if (remaining < 3) break
         replies += HEARTBEAT_STATUS
@@ -232,7 +311,7 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
 
       if (first == 0x1b && second == 0x06) {
         if (remaining < 3) break
-        if (u8(data[index + 2]) == 0x01) replies += STAR_READY_STATUS
+        if (u8(data[index + 2]) == 0x01) replies += statusReplyOverrides["1B 06 01"] ?: STAR_READY_STATUS
         sawControl = true
         index += 3
         continue
@@ -250,6 +329,13 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
         replies += byteArrayOf(0x00)
         sawControl = true
         index += 2
+        continue
+      }
+
+      if (first == 0x1b && second == 0x0c && remaining >= 3 &&
+        (u8(data[index + 2]) == 0x00 || u8(data[index + 2]) == 0x04)) {
+        sawControl = true
+        index += 3
         continue
       }
 
@@ -290,6 +376,47 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
     return true
   }
 
+  private fun findNullTerminator(data: ByteArray, start: Int, maximumBytes: Int): Int {
+    val end = minOf(data.size, start + maximumBytes + 1)
+    for (index in start until end) if (u8(data[index]) == 0) return index
+    return -1
+  }
+
+  /** Converts Star raster bytes to the GS v 0 format already consumed by the OCR decoder. */
+  private fun normalizeStarRasterBlock(data: ByteArray, offset: Int, byteCount: Int, autoLineFeed: Boolean): ByteArray? {
+    val widthBytes = STAR_TSP143_RASTER_WIDTH_BYTES
+    val rasterRows = (byteCount + widthBytes - 1) / widthBytes
+    val height = rasterRows + if (autoLineFeed) 1 else 0
+    val rasterPayloadBytes = widthBytes.toLong() * height
+    if (height !in 1..STAR_RASTER_MAX_ROWS || rasterPayloadBytes > STAR_RASTER_MAX_PAYLOAD_BYTES || offset < 0 || offset + byteCount > data.size) return null
+    val output = ByteArray(8 + rasterPayloadBytes.toInt())
+    output[0] = 0x1d
+    output[1] = 0x76
+    output[2] = 0x30
+    output[3] = 0x00
+    output[4] = (widthBytes and 0xff).toByte()
+    output[5] = (widthBytes ushr 8).toByte()
+    output[6] = (height and 0xff).toByte()
+    output[7] = (height ushr 8).toByte()
+    data.copyInto(output, destinationOffset = 8, startIndex = offset, endIndex = offset + byteCount)
+    return output
+  }
+
+  /** Encodes Star vertical movement as white rows so the OCR image keeps the received spacing. */
+  private fun normalizeStarBlankRows(rows: Int): ByteArray {
+    val widthBytes = STAR_TSP143_RASTER_WIDTH_BYTES
+    val output = ByteArray(8 + widthBytes * rows)
+    output[0] = 0x1d
+    output[1] = 0x76
+    output[2] = 0x30
+    output[3] = 0x00
+    output[4] = (widthBytes and 0xff).toByte()
+    output[5] = (widthBytes ushr 8).toByte()
+    output[6] = (rows and 0xff).toByte()
+    output[7] = (rows ushr 8).toByte()
+    return output
+  }
+
   /** Converts Epson GS ( L Fn 112 row-packed raster payloads to the existing GS v 0 OCR input. */
   private fun normalizeGsLRaster(data: ByteArray, offset: Int, parameterLength: Int): ByteArray? {
     // Format: m=48, fn=112, format=48, bx, by, 49, xL, xH, yL, yH, then row data.
@@ -328,6 +455,10 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
   }
 
   private companion object {
+    const val STAR_RASTER_MAX_COMMAND_ARGUMENT_BYTES = 255
+    const val STAR_TSP143_RASTER_WIDTH_BYTES = 72
+    const val STAR_RASTER_MAX_ROWS = 4096
+    const val STAR_RASTER_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
     const val GS_L_RASTER_HEADER_BYTES = 10
     const val MAX_GS_L_RASTER_SIDE = 4096
     const val MAX_GS_L_RASTER_PIXELS = 8_000_000L
@@ -1425,6 +1556,7 @@ class BluetoothPrinterBridgeService : Service() {
     private const val JOB_IDLE_FLUSH_MS = 700L
     private const val HEARTBEAT_INTERVAL_SECONDS = 10L
     private val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
+    private val CK710_TCP_READY_STATUS = byteArrayOf(0x23, 0x86.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
     private const val MAX_CAPTURED_HEX_BYTES = 80
     private const val LARGE_PACKET_THRESHOLD_BYTES = 20
     private const val MAX_LARGE_PACKET_PREVIEW_BYTES = 64
@@ -1665,10 +1797,18 @@ class BluetoothPrinterBridgeService : Service() {
     private fun decodeHex(hex: String): ByteArray = runCatching { hexBytes(hex) }.getOrDefault(byteArrayOf())
 
     private fun cloneStatusReplyOverrides(context: Context, preferBluetooth: Boolean): Map<String, ByteArray> {
-      val profile = runCatching { LocalStore(context).engineerConfig().optJSONObject("ck710CloneProfile") }.getOrNull() ?: return emptyMap()
+      if (!preferBluetooth) {
+        val ready = CK710_TCP_READY_STATUS.copyOf()
+        val tcpOverrides = linkedMapOf<String, ByteArray>()
+        listOf("10 14 06", "10 14 08", "1B 06 01", "1B 1D 61 01", "1B 1D 61 *").forEach { command ->
+          tcpOverrides[command] = ready.copyOf()
+        }
+        return tcpOverrides
+      }
+      val profile = runCatching { LocalStore(context).engineerConfig().optJSONObject("ck710CloneProfile") }.getOrNull()
       val overrides = linkedMapOf<String, ByteArray>()
-      val tcp = profile.optJSONObject("tcp")
-      val bluetooth = profile.optJSONObject("bluetooth")
+      val tcp = profile?.optJSONObject("tcp")
+      val bluetooth = profile?.optJSONObject("bluetooth")
       fun firstReply(block: JSONObject?, command: String): ByteArray? {
         val replies = block?.optJSONArray("probes") ?: return null
         for (i in 0 until replies.length()) {
