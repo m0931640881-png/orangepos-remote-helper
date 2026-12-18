@@ -84,6 +84,50 @@ private class PrinterCommandStreamScanner {
             continue
           }
         }
+        if (opaquePayloadRemaining > 0) {
+          printData.write(data[index].toInt())
+          index++
+          opaquePayloadRemaining--
+          continue
+        }
+        if (first == 0x10 && remaining < 2) break
+        if (first == 0x1d && remaining < 2) break
+        if (first == 0x1b && remaining < 2) break
+        if (first == 0x1d && second == 0x76) {
+          if (remaining < 3) break
+          if (u8(data[index + 2]) == 0x30) {
+            if (remaining < 8) break
+            val widthBytes = u8(data[index + 4]) + (u8(data[index + 5]) shl 8)
+            val height = u8(data[index + 6]) + (u8(data[index + 7]) shl 8)
+            printData.write(data, index, 8)
+            index += 8
+            opaquePayloadRemaining = widthBytes.toLong() * height
+            continue
+          }
+        }
+        if (first == 0x1b && second == 0x2a) {
+          if (remaining < 3) break
+          val mode = u8(data[index + 2])
+          if (mode == 0 || mode == 1 || mode == 32 || mode == 33) {
+            if (remaining < 5) break
+            val width = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
+            printData.write(data, index, 5)
+            index += 5
+            opaquePayloadRemaining = width.toLong() * (if (mode == 0 || mode == 1) 1 else 3)
+            continue
+          }
+        }
+        if (first == 0x1d && second == 0x28) {
+          if (remaining < 3) break
+          if (u8(data[index + 2]) == 0x4c) {
+            if (remaining < 5) break
+            val parameterLength = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
+            printData.write(data, index, 5)
+            index += 5
+            opaquePayloadRemaining = parameterLength.toLong()
+            continue
+          }
+        }
         if (first == 0x10 && second == 0x04) {
           if (remaining < 3) break
           val selector = u8(data[index + 2])
@@ -105,8 +149,9 @@ private class PrinterCommandStreamScanner {
           index += 3
           continue
         }
-        printData.write(data, index, remaining)
-        index = data.size
+        // Advance bytewise so control sequences later in this same RX chunk are still scanned.
+        printData.write(data[index].toInt())
+        index++
         continue
       }
 
