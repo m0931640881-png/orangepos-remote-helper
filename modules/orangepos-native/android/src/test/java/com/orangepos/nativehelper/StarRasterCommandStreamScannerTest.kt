@@ -66,6 +66,51 @@ class StarRasterCommandStreamScannerTest {
   }
 
   @Test
+  fun tcpSingleZeroByteReturnsExactElevenByteReadyFrameWithoutPrintData() {
+    val ready = bytes(0x23, 0x86, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    val result = consume(newScanner(mapOf("00" to ready)), bytes(0x00))
+    val replies = property(result, "replies") as List<ByteArray>
+
+    assertEquals(1, replies.size)
+    assertArrayEquals(ready, replies.single())
+    assertEquals(0, (property(result, "printData") as ByteArray).size)
+    assertEquals("control", property(result, "packetKind"))
+  }
+
+  @Test
+  fun zeroByteInsideRasterPayloadIsPreservedInsteadOfTreatedAsTcpHandshake() {
+    val scanner = newScanner(mapOf("00" to bytes(0x23, 0x86, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+    val header = consume(scanner, bytes(0x1d, 0x76, 0x30, 0x00, 0x01, 0x00, 0x01, 0x00))
+    assertTrue(property(header, "awaitingContinuation") as Boolean)
+
+    val payload = consume(scanner, bytes(0x00))
+    assertTrue((property(payload, "replies") as List<*>).isEmpty())
+    assertArrayEquals(bytes(0x00), property(payload, "printData") as ByteArray)
+  }
+
+  @Test
+  fun recognizedOcrTextWithoutPlatformMarkerUsesPrintOnlyFallback() {
+    val decoded = DecodedBluetoothReceipt(
+      rawText = "recognized receipt content",
+      platform = null,
+      orderNumber = null,
+      amount = null,
+      items = emptyList(),
+      notes = emptyList(),
+      customerName = null,
+      captureFingerprint = "",
+      autoCaptureEligible = false,
+      captureEligibilityReason = "platform_marker_missing_or_ambiguous",
+      encodingCandidates = emptyList(),
+      imageCount = 1,
+      ocrAvailable = true,
+    )
+
+    assertTrue(shouldDispatchVirtualPrinterFallback(decoded))
+    assertFalse(shouldDispatchVirtualPrinterFallback(decoded.copy(rawText = " ")))
+  }
+
+  @Test
   fun starRasterPayloadSplitAcrossReadsBecomesGsV0WithoutParsingPixelsAsCommands() {
     val scanner = newScanner()
     val rasterPrefix = bytes(0x1b, 0x2a, 0x72, 0x41, 0x62, 0x06, 0x00, 0x10, 0x04)

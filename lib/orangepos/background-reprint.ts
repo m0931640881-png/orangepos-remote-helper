@@ -32,6 +32,7 @@ function deliveryOutputSettings(base: PrinterSettings, delivery?: DeliveryPrinte
 const ACTION_TEST_DELIVERY = "com.orangepos.nativehelper.ACTION_TEST_DELIVERY";
 const ACTION_PRINT_CAPTURE = "com.orangepos.nativehelper.ACTION_PRINT_CAPTURE";
 const ACTION_PRINT_VIRTUAL_TEST = "com.orangepos.nativehelper.ACTION_PRINT_VIRTUAL_TEST";
+const ACTION_PRINT_VIRTUAL_FALLBACK = "com.orangepos.nativehelper.ACTION_PRINT_VIRTUAL_FALLBACK";
 
 function notify(message: string) {
   try { ToastAndroid.show(message, ToastAndroid.SHORT); } catch { /* Headless UI feedback is best-effort. */ }
@@ -39,6 +40,51 @@ function notify(message: string) {
 
 export async function runBackgroundReprint(taskData?: { action?: string; orderJson?: string }): Promise<void> {
   const native = OrangePOSNative;
+  if (taskData?.action === ACTION_PRINT_VIRTUAL_FALLBACK) {
+    let capture: { id?: string; platform?: string; platformOrderId?: string; total?: number; amountAvailable?: boolean; items?: RemoteOrder["items"]; note?: string; rawText?: string; sourceLabel?: string };
+    try { capture = JSON.parse(taskData.orderJson || "") as typeof capture; }
+    catch { throw new Error("虛擬印表機保底收據資料格式無效。"); }
+    const config = await native.getEngineerConfig();
+    const printer: PrinterSettings = {
+      ...DEFAULT_PRINTER,
+      ...(config.printer || {}),
+      labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(config.printer?.labelPrinter || {}) },
+    };
+    const outputPrinter = deliveryOutputSettings(printer, config.deliveryPrinter, config.invoicePrinter);
+    const items = capture.items || [];
+    const validItems = items.length > 0 && items.every((item) => Boolean(item.name?.trim()) && Number.isInteger(item.quantity) && item.quantity >= 1 && item.quantity <= 99);
+    if (validItems) {
+      const totalFromItems = items.reduce((sum, item) => sum + (Number(item.unitPrice) || 0) * item.quantity, 0);
+      const order: RemoteOrder = {
+        id: capture.id || `virtual-print-${Date.now()}`,
+        phone: "",
+        pickupTime: "",
+        status: "preparing",
+        total: Number.isFinite(capture.total) ? Math.max(0, capture.total as number) : totalFromItems,
+        items,
+        createdAt: Date.now(),
+        source: capture.platform === "uber" || capture.platform === "foodpanda" ? capture.platform : "virtual-printer",
+        sourceLabel: capture.sourceLabel || "虛擬印表機保底總單",
+        serviceMode: "delivery",
+        platformOrderId: capture.platformOrderId || "未辨識",
+        note: capture.note || "",
+        amountAvailable: capture.amountAvailable === true,
+      };
+      const results = await printConfiguredOrder(order, outputPrinter, config.storeName || "橘點門市", Math.max(1, outputPrinter.copies));
+      const failed = results.allResults.find((result) => !result.success);
+      if (failed) throw new Error(failed.error || "虛擬印表機保底總單／標籤傳輸失敗。");
+      notify(`未辨識平台的收據已送出總單${results.labelResults.length ? `及 ${results.labelResults.length} 張 TSPL 標籤` : ""}；未建立營業訂單或發票。`);
+      return;
+    }
+    const text = (capture.rawText || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").trim().slice(0, 24_000);
+    if (!text) throw new Error("缺少可列印商品明細與純文字內容；未送出空白列印工作。");
+    const payload = `\u001b@\u001ba\u0000${text}\n\n\n\u001d\u0056\u0000`;
+    const result = await printRawBatch([{ id: capture.id || `virtual-text-${Date.now()}`, payload, profile: printerTarget(outputPrinter, "receipt", outputPrinter.paperWidth) }]);
+    const failed = result.find((item) => !item.success);
+    if (failed) throw new Error(failed.error || "虛擬印表機純文字總單傳輸失敗。");
+    notify("未辨識平台的收據已以純文字總單送出；未建立營業訂單或發票。");
+    return;
+  }
   if (taskData?.action === ACTION_PRINT_VIRTUAL_TEST) {
     const config = await native.getEngineerConfig();
     const printer: PrinterSettings = {

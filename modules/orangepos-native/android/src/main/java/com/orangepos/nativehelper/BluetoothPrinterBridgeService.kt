@@ -100,6 +100,14 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
         continue
       }
 
+      if (first == 0x00 && remaining == 1 && input.size == 1 && pending.isEmpty() &&
+        statusReplyOverrides["00"] != null) {
+        replies += statusReplyOverrides.getValue("00")
+        sawControl = true
+        index++
+        continue
+      }
+
       if (remaining == 1 && (first == 0x10 || first == 0x16 || first == 0x1d || first == 0x1b)) break
 
       if (first == 0x16 && second == 0x01) {
@@ -468,6 +476,11 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
     val ESC_J_READY_REPLY = byteArrayOf(0x14, 0x00, 0x00, 0x0f, 0x12)
     val STAR_READY_STATUS = byteArrayOf(0x23, 0x86.toByte(), 0, 0, 0, 0, 0, 0, 0)
   }
+}
+
+internal fun shouldDispatchVirtualPrinterFallback(decoded: DecodedBluetoothReceipt): Boolean {
+  val platformMarkerMissingOrAmbiguous = decoded.captureEligibilityReason == "platform_marker_missing_or_ambiguous"
+  return decoded.rawText.isNotBlank() && (!decoded.autoCaptureEligible || platformMarkerMissingOrAmbiguous)
 }
 
 /** Bluetooth Classic SPP receiver for order data sent by compatible printer clients. */
@@ -1038,6 +1051,8 @@ class BluetoothPrinterBridgeService : Service() {
         val input = connected.getInputStream()
         val output = connected.getOutputStream()
         val outputLock = Any()
+        val initialStatus = writeScannerReplies(output, outputLock, listOf(CK710_TCP_READY_STATUS))
+        initialStatus.second?.let { throw IOException("tcp_initial_ready_reply_failed:${it.message.orEmpty()}", it) }
         heartbeatFuture = startClientHeartbeat(output, outputLock) { connected.close() }
         while (running && !connected.isClosed) {
           val count = input.read(buffer)
@@ -1241,6 +1256,29 @@ class BluetoothPrinterBridgeService : Service() {
           .put("failureReason", if (dispatched) "" else "測試列印派送未接受")
         saveVirtualDiagnostic(entry)
         Log.i(TAG, "Virtual printer connection-test strip dispatch accepted=$dispatched; no order, sales, invoice, or labels created")
+        return
+      }
+      if (shouldDispatchVirtualPrinterFallback(decoded)) {
+        val itemTotal = decoded.items.sumOf { item ->
+          item.optDouble("displayedAmount", Double.NaN).takeIf { it.isFinite() }
+            ?: (item.optDouble("unitPrice", 0.0).coerceAtLeast(0.0) * item.optInt("quantity", 0).coerceAtLeast(0))
+        }
+        val printOnly = JSONObject()
+          .put("id", "virtual-print-$diagnosticId")
+          .put("platform", decoded.platform ?: "")
+          .put("platformOrderId", decoded.orderNumber ?: "")
+          .put("total", decoded.amount ?: itemTotal)
+          .put("amountAvailable", decoded.amount != null)
+          .put("items", JSONArray(decoded.items))
+          .put("note", decoded.notes.joinToString("；").take(20_000))
+          .put("rawText", sanitizeReceiptPreview(decoded.rawText))
+          .put("sourceLabel", "虛擬印表機保底總單")
+        val dispatched = NotificationReprintReceiver.dispatchVirtualPrinterFallback(this, printOnly)
+        entry.put("status", if (dispatched) "print_only" else "failed")
+          .put("stage4", if (dispatched) "已交由既有總單／TSPL 標籤列印管線（不建立平台營業訂單）" else "保底列印工作派送失敗")
+          .put("failureReason", if (dispatched) "" else "虛擬列印保底工作派送失敗")
+        saveVirtualDiagnostic(entry)
+        Log.i(TAG, "Virtual printer print-only fallback accepted=$dispatched (platform=${decoded.platform ?: "unmarked"}, items=${decoded.items.size})")
         return
       }
       if (decoded.autoCaptureEligible && decoded.platform != null) {
@@ -1800,7 +1838,7 @@ class BluetoothPrinterBridgeService : Service() {
       if (!preferBluetooth) {
         val ready = CK710_TCP_READY_STATUS.copyOf()
         val tcpOverrides = linkedMapOf<String, ByteArray>()
-        listOf("10 14 06", "10 14 08", "1B 06 01", "1B 1D 61 01", "1B 1D 61 *").forEach { command ->
+        listOf("00", "10 14 06", "10 14 08", "1B 06 01", "1B 1D 61 01", "1B 1D 61 *").forEach { command ->
           tcpOverrides[command] = ready.copyOf()
         }
         return tcpOverrides

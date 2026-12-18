@@ -32,6 +32,7 @@ class NotificationReprintReceiver : BroadcastReceiver() {
     const val ACTION_TEST_DELIVERY = "com.orangepos.nativehelper.ACTION_TEST_DELIVERY"
     const val ACTION_PRINT_CAPTURE = "com.orangepos.nativehelper.ACTION_PRINT_CAPTURE"
     const val ACTION_PRINT_VIRTUAL_TEST = "com.orangepos.nativehelper.ACTION_PRINT_VIRTUAL_TEST"
+    const val ACTION_PRINT_VIRTUAL_FALLBACK = "com.orangepos.nativehelper.ACTION_PRINT_VIRTUAL_FALLBACK"
     const val EXTRA_TASK_ACTION = "task_action"
     const val EXTRA_ORDER_JSON = "order_json"
     private val activeCaptureIds = ConcurrentHashMap.newKeySet<String>()
@@ -86,6 +87,23 @@ class NotificationReprintReceiver : BroadcastReceiver() {
       }
     }
 
+    fun dispatchVirtualPrinterFallback(context: Context, capture: JSONObject): Boolean {
+      val encoded = capture.toString()
+      if (encoded.toByteArray(Charsets.UTF_8).size > 256 * 1024) return false
+      val appContext = context.applicationContext
+      return try {
+        HeadlessJsTaskService.acquireWakeLockNow(appContext)
+        appContext.startService(Intent(appContext, NotificationReprintTaskService::class.java)
+          .setAction(ACTION_PRINT_VIRTUAL_FALLBACK)
+          .putExtra(EXTRA_TASK_ACTION, ACTION_PRINT_VIRTUAL_FALLBACK)
+          .putExtra(EXTRA_ORDER_JSON, encoded))
+        true
+      } catch (error: Exception) {
+        Log.e("OrangePOSReprint", "Could not start virtual-printer print-only fallback", error)
+        false
+      }
+    }
+
     fun completeCaptureDispatch(orderId: String) {
       activeCaptureIds.remove(orderId.trim())
     }
@@ -95,7 +113,7 @@ class NotificationReprintReceiver : BroadcastReceiver() {
 class NotificationReprintTaskService : HeadlessJsTaskService() {
   override fun getTaskConfig(intent: Intent?): HeadlessJsTaskConfig? {
     val action = intent?.getStringExtra(NotificationReprintReceiver.EXTRA_TASK_ACTION) ?: intent?.action
-    if (action !in setOf(NotificationReprintReceiver.ACTION_REPRINT_LAST, NotificationReprintReceiver.ACTION_TEST_DELIVERY, NotificationReprintReceiver.ACTION_PRINT_CAPTURE, NotificationReprintReceiver.ACTION_PRINT_VIRTUAL_TEST)) return null
+    if (action !in setOf(NotificationReprintReceiver.ACTION_REPRINT_LAST, NotificationReprintReceiver.ACTION_TEST_DELIVERY, NotificationReprintReceiver.ACTION_PRINT_CAPTURE, NotificationReprintReceiver.ACTION_PRINT_VIRTUAL_TEST, NotificationReprintReceiver.ACTION_PRINT_VIRTUAL_FALLBACK)) return null
     val data = Arguments.createMap().apply {
       putString("action", action)
       intent?.getStringExtra(NotificationReprintReceiver.EXTRA_ORDER_JSON)?.let { putString("orderJson", it) }
