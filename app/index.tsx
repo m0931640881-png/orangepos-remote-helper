@@ -2235,6 +2235,16 @@ function EngineerModal(props: {
   const [virtualPrintEvents, setVirtualPrintEvents] = useState<VirtualPrintEvent[]>([]);
   const [virtualPrintOutcomes, setVirtualPrintOutcomes] = useState<Record<string, VirtualPrintOutcome>>({});
   const [reprintingCaptureId, setReprintingCaptureId] = useState("");
+  const diagnosticsVisibilityTouched = useRef(false);
+  useEffect(() => {
+    if (!props.visible) return;
+    let active = true;
+    diagnosticsVisibilityTouched.current = false;
+    void AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_VISIBLE_KEY).then((visible) => {
+      if (active && !diagnosticsVisibilityTouched.current && visible !== null) setShowCaptureDiagnostics(visible === "true");
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [props.visible]);
   useEffect(() => {
     if (!props.visible) return;
     let active = true;
@@ -2253,8 +2263,7 @@ function EngineerModal(props: {
         }
       } catch { /* Native status remains the last confirmed state. */ }
       try {
-        const [visible, clearedAt, baseline, events, outcomes, hideHeartbeat] = await Promise.all([
-          AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_VISIBLE_KEY),
+        const [clearedAt, baseline, events, outcomes, hideHeartbeat] = await Promise.all([
           AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_CLEAR_AT_KEY),
           AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_BASELINE_KEY),
           AsyncStorage.getItem(VIRTUAL_PRINT_EVENTS_KEY),
@@ -2262,7 +2271,6 @@ function EngineerModal(props: {
           AsyncStorage.getItem(ENGINEER_DIAGNOSTICS_HIDE_HEARTBEAT_KEY),
         ]);
         if (!active) return;
-        if (visible !== null) setShowCaptureDiagnostics(visible === "true");
         if (clearedAt) setCaptureLogsClearedAt(Number(clearedAt) || 0);
         if (baseline) setDiagnosticBaseline(JSON.parse(baseline) as { sent: number; success: number });
         if (events) setVirtualPrintEvents(JSON.parse(events) as VirtualPrintEvent[]);
@@ -2347,6 +2355,7 @@ function EngineerModal(props: {
       : String(latestRecord?.stage4 || "尚無列印結果");
   const toggleCaptureDiagnostics = async () => {
     const next = !showCaptureDiagnostics;
+    diagnosticsVisibilityTouched.current = true;
     setShowCaptureDiagnostics(next);
     await AsyncStorage.setItem(ENGINEER_DIAGNOSTICS_VISIBLE_KEY, String(next)).catch(() => undefined);
   };
@@ -2495,7 +2504,7 @@ function EngineerModal(props: {
             <Text style={[styles.helpText, { marginTop: 4 }]}>清除會將此面板的顯示游標移至現在；Android 原生端仍暫存最多 100 筆，舊項目會自然被新資料淘汰。</Text>
             <ScrollView nestedScrollEnabled style={{ maxHeight: 260, marginTop: 8, backgroundColor: "#FFFFFF", borderRadius: 8, padding: 8 }}>
               {visibleRawHexPackets.length > 0 ? visibleRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 10, paddingBottom: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#D6D9DE" }}>
-                <Text style={styles.helpText}>{packet.time || (packet.receivedAt ? new Date(packet.receivedAt).toISOString().slice(11, 23) : "時間未記錄")}・{packet.transport || "未知通道"}・總計 {packet.byteCount ?? 0} bytes{(packet.byteCount ?? 0) > 20 ? "（大封包：顯示前 32 bytes Hex）" : packet.truncated ? `（Hex 顯示前 ${packet.previewByteCount ?? 80} bytes）` : ""}</Text>
+                <Text style={styles.helpText}>{packet.time || (packet.receivedAt ? new Date(packet.receivedAt).toISOString().slice(11, 23) : "時間未記錄")}・{packet.transport || "未知通道"}・總計 {packet.byteCount ?? 0} bytes{(packet.byteCount ?? 0) > 20 ? "（大封包：顯示前 64 bytes Hex）" : packet.truncated ? `（Hex 顯示前 ${packet.previewByteCount ?? 80} bytes）` : ""}</Text>
                 <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
                 <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}</Text>
               </View>) : <Text style={styles.helpText}>{sortedRawHexPackets.length ? "目前篩選條件下沒有資料封包。" : "清除時間之後尚無新抓包。"}</Text>}

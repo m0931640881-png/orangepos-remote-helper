@@ -59,6 +59,8 @@ private class PrinterCommandStreamScanner {
 
   private var pending = ByteArray(0)
   private var opaquePayloadRemaining = 0L
+  private var flowChannelOpen = false
+  private val channelOpenAck = byteArrayOf(0x16, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10)
 
   @Synchronized
   fun consume(input: ByteArray): Result {
@@ -71,11 +73,27 @@ private class PrinterCommandStreamScanner {
       val first = u8(data[index])
       val second = if (remaining >= 2) u8(data[index + 1]) else -1
 
+      // After the explicit Epson channel-open handshake, preserve every subsequent byte verbatim.
+      if (flowChannelOpen) {
+        printData.write(data, index, remaining)
+        index = data.size
+        continue
+      }
+
       // Raster bytes are opaque; escape sequences inside the image must not be parsed as controls.
       if (opaquePayloadRemaining > 0) {
         printData.write(data[index].toInt())
         index++
         opaquePayloadRemaining--
+        continue
+      }
+
+      // Epson private channel-open request: consume exactly eight bytes and ACK once.
+      if (first == 0x16 && second == 0x01) {
+        if (remaining < 8) break
+        replies += channelOpenAck
+        flowChannelOpen = true
+        index += 8
         continue
       }
 
@@ -86,7 +104,7 @@ private class PrinterCommandStreamScanner {
         val commandLength = if (selector == 0x12) 4 else 3
         if (remaining < commandLength) break
         replies += when (selector) {
-          0x01 -> byteArrayOf(0x16)
+          0x01 -> byteArrayOf(0x12)
           0x12 -> byteArrayOf(0x12, 0x12)
           else -> byteArrayOf(0x12)
         }
@@ -1337,7 +1355,7 @@ class BluetoothPrinterBridgeService : Service() {
     private val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
     private const val MAX_CAPTURED_HEX_BYTES = 80
     private const val LARGE_PACKET_THRESHOLD_BYTES = 20
-    private const val MAX_LARGE_PACKET_PREVIEW_BYTES = 32
+    private const val MAX_LARGE_PACKET_PREVIEW_BYTES = 64
     private const val MAX_RECENT_HEX_PACKETS = 100
     private const val MAX_VIRTUAL_DIAGNOSTICS = 50
     private const val HEX_DIGITS = "0123456789ABCDEF"
