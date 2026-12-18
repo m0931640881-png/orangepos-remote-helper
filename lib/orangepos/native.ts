@@ -150,6 +150,7 @@ export type EngineerConfig = {
   businessLicenseCode?: string;
   operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; invoicePrinter?: InvoicePrinterSettings; deliveryPrinter?: DeliveryPrinterSettings; activated?: boolean;
   virtualPrinterBluetoothEnabled?: boolean; virtualPrinterTcpEnabled?: boolean; virtualPrinterIdentity?: "TM-m30-ORANGE" | "Star Micronics" | "CK710-UWB-ORANGE";
+  ck710CloneProfile?: Record<string, unknown>;
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
   lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosStatus?: { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
 };
@@ -182,7 +183,7 @@ export type BluetoothPrinterBridgeStatus = {
   lastConnectionAt: number; lastJobAt: number; latestJob?: Record<string, unknown> | null;
   actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; localIp?: string;
   sppListenerReady?: boolean; tcpListenerReady?: boolean; activeSppClients?: number; activeTcpClients?: number; activeConnectionCount?: number;
-  epsonEnpcListening?: boolean; starSdpListening?: boolean; mdnsRegistered?: boolean; mdnsInstanceName?: string;
+  epsonEnpcListening?: boolean; starSdpListening?: boolean; mdnsRegistered?: boolean; mdnsInstanceName?: string; ck710CloneProfile?: Record<string, unknown> | null;
   networkDiscoveryStarted?: boolean; discoveryError?: string;
 };
 export type ReceiptMenuCatalog = {
@@ -251,6 +252,7 @@ type NativeOrangePOS = {
   issueDeliveryInvoice(id: string): RemoteOrder | null;
   completeDeliveryCaptureDispatch(id: string): boolean;
   startBluetoothPrinterBridge(identity: string, bluetoothEnabled: boolean, tcpEnabled: boolean): { ok: boolean; state?: string; deviceName?: string; actualBluetoothName?: string; bluetoothEnabled?: boolean; tcpEnabled?: boolean; tcpPort?: number; error?: string; detail?: string };
+  cloneCk710PrinterProtocol(): { ok: boolean; error?: string; detail?: string; udp?: Record<string, unknown>; tcp?: Array<Record<string, unknown>>; bluetooth?: Array<Record<string, unknown>>; applied?: Record<string, unknown> };
   stopBluetoothPrinterBridge(): boolean;
   getBluetoothPrinterBridgeStatus(): BluetoothPrinterBridgeStatus;
   getReceiptMenuCatalog(): ReceiptMenuCatalog;
@@ -314,6 +316,7 @@ export const OrangePOSNative = {
   async markDeliverySnapshotPrintSubmitted(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintSubmitted(orderId) ?? false; },
   async markDeliverySnapshotPrintFailed(orderId: string): Promise<boolean> { return getNative()?.markDeliverySnapshotPrintFailed(orderId) ?? false; },
   async startBluetoothPrinterBridge(identity: string, bluetoothEnabled = true, tcpEnabled = true) { return getNative()?.startBluetoothPrinterBridge(identity, bluetoothEnabled, tcpEnabled) ?? { ok: false, error: "native_module_unavailable" }; },
+  async cloneCk710PrinterProtocol() { return getNative()?.cloneCk710PrinterProtocol() ?? { ok: false, error: "native_module_unavailable" }; },
   async stopBluetoothPrinterBridge(): Promise<boolean> { return getNative()?.stopBluetoothPrinterBridge() ?? false; },
   async getBluetoothPrinterBridgeStatus(): Promise<BluetoothPrinterBridgeStatus> { return getNative()?.getBluetoothPrinterBridgeStatus() ?? { state: "stopped", deviceName: "TM-m30-ORANGE", actualBluetoothName: "", bluetoothEnabled: false, tcpEnabled: false, tcpPort: 0, localIp: "", sppListenerReady: false, tcpListenerReady: false, activeSppClients: 0, activeTcpClients: 0, activeConnectionCount: 0, epsonEnpcListening: false, starSdpListening: false, mdnsRegistered: false, networkDiscoveryStarted: false, error: "native_module_unavailable", receivedCount: 0, lastConnectionAt: 0, lastJobAt: 0, latestJob: null }; },
   async getReceiptMenuCatalog(): Promise<ReceiptMenuCatalog> { return getNative()?.getReceiptMenuCatalog() ?? { categories: [], products: [] }; },

@@ -54,7 +54,7 @@ import java.util.concurrent.atomic.AtomicLong
 private data class VirtualNetworkIdentity(val ip: ByteArray, val subnetMask: ByteArray, val gateway: ByteArray, val mac: ByteArray)
 
 /** Scans one continuous printer stream for both SPP and TCP, retaining partial commands across reads. */
-private class PrinterCommandStreamScanner {
+private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<String, ByteArray> = emptyMap()) {
   data class Result(
     val printData: ByteArray,
     val replies: List<ByteArray>,
@@ -114,7 +114,7 @@ private class PrinterCommandStreamScanner {
         val selector = u8(data[index + 2])
         val commandLength = if (selector == 0x12) 4 else 3
         if (remaining < commandLength) break
-        replies += if (selector == 0x12) byteArrayOf(0x12, 0x12) else byteArrayOf(0x12)
+        replies += if (selector == 0x12) statusReplyOverrides["10 04 12 02"] ?: byteArrayOf(0x12, 0x12) else byteArrayOf(0x12)
         sawControl = true
         index += commandLength
         continue
@@ -143,7 +143,8 @@ private class PrinterCommandStreamScanner {
         }
         if (commandLength > 0) {
           if (remaining < commandLength) break
-          replies += if (u8(data[index + 2]) == 0x06) {
+          val probeKey = if (u8(data[index + 2]) == 0x06) "10 14 06" else "10 14 08"
+          replies += statusReplyOverrides[probeKey] ?: if (u8(data[index + 2]) == 0x06) {
             byteArrayOf(0x37, 0x24, 0x00)
           } else {
             byteArrayOf(0x37, 0x25, 0x00)
@@ -463,6 +464,9 @@ class BluetoothPrinterBridgeService : Service() {
       Thread({ epsonEnpcLoop(token) }, "OrangePOS-Epson-ENPC-3289").start()
       registerMdnsService(token)
     }
+    if (prefs(this).getBoolean(KEY_STAR_SDP_ENABLED, false)) {
+      Thread({ starSdpLoop(token) }, "OrangePOS-Star-SDP-22222").start()
+    }
   }
 
   private fun acceptLoop(token: Long, identity: String, secureChannel: Boolean) {
@@ -628,7 +632,9 @@ class BluetoothPrinterBridgeService : Service() {
         listener.receive(request)
         val query = request.data.copyOfRange(request.offset, request.offset + request.length)
         if (!isStarSdpQuery(query)) continue
-        val response = starSdpResponse(networkIdentity(this), STAR_SHORT_MODEL)
+        val cloneProfile = runCatching { JSONObject(LocalStore(this).engineerConfig().optJSONObject("ck710CloneProfile")?.toString() ?: "{}") }.getOrDefault(JSONObject())
+        val template = decodeHex(cloneProfile.optString("udpResponseHex", ""))
+        val response = starSdpResponse(networkIdentity(this), STAR_SHORT_MODEL, template)
         listener.send(DatagramPacket(response, response.size, request.address, request.port))
       }
     } catch (error: Exception) {
@@ -893,7 +899,7 @@ class BluetoothPrinterBridgeService : Service() {
     val buffer = ByteArray(8192)
     val jobBuffer = ByteArrayOutputStream()
     val bufferLock = Any()
-    val streamScanner = PrinterCommandStreamScanner()
+    val streamScanner = PrinterCommandStreamScanner(cloneStatusReplyOverrides(this, preferBluetooth = false))
     var flushFuture: ScheduledFuture<*>? = null
     var heartbeatFuture: ScheduledFuture<*>? = null
     try {
@@ -965,7 +971,7 @@ class BluetoothPrinterBridgeService : Service() {
     val buffer = ByteArray(8192)
     val jobBuffer = ByteArrayOutputStream()
     val bufferLock = Any()
-    val streamScanner = PrinterCommandStreamScanner()
+    val streamScanner = PrinterCommandStreamScanner(cloneStatusReplyOverrides(this, preferBluetooth = true))
     var flushFuture: ScheduledFuture<*>? = null
     var heartbeatFuture: ScheduledFuture<*>? = null
     try {
@@ -1457,6 +1463,7 @@ class BluetoothPrinterBridgeService : Service() {
     private const val KEY_MDNS_REGISTERED = "discovery_mdns_registered"
     private const val KEY_MDNS_INSTANCE_NAME = "discovery_mdns_instance_name"
     private const val KEY_DISCOVERY_ERROR = "discovery_error"
+    private const val KEY_STAR_SDP_ENABLED = "star_sdp_enabled"
     private const val EPSON_ENPC_PORT = 3289
     private const val STAR_SDP_PORT = 22222
     private const val MAX_DISCOVERY_DATAGRAM_BYTES = 2048
@@ -1552,6 +1559,7 @@ class BluetoothPrinterBridgeService : Service() {
         "tcpPort" to if (store.getBoolean(KEY_TCP_ENABLED, false)) TCP_PORT else 0,
         "epsonEnpcListening" to store.getBoolean(KEY_EPSON_ENPC_LISTENING, false),
         "starSdpListening" to store.getBoolean(KEY_STAR_SDP_LISTENING, false),
+        "ck710CloneProfile" to runCatching { jsonToNative(LocalStore(context).engineerConfig().optJSONObject("ck710CloneProfile")) }.getOrNull(),
         "mdnsRegistered" to store.getBoolean(KEY_MDNS_REGISTERED, false),
         "mdnsInstanceName" to (store.getString(KEY_MDNS_INSTANCE_NAME, "") ?: ""),
         "networkDiscoveryStarted" to (store.getBoolean(KEY_EPSON_ENPC_LISTENING, false) && store.getBoolean(KEY_MDNS_REGISTERED, false)),
@@ -1617,8 +1625,8 @@ class BluetoothPrinterBridgeService : Service() {
       return data[24] == 0.toByte() && data[25] == 28.toByte()
     }
 
-    private fun starSdpResponse(network: VirtualNetworkIdentity, shortModel: String): ByteArray {
-      val response = hexBytes(
+    private fun starSdpResponse(network: VirtualNetworkIdentity, shortModel: String, capturedTemplate: ByteArray = byteArrayOf()): ByteArray {
+      val response = if (capturedTemplate.size == 302 && capturedTemplate.copyOfRange(0, 9).contentEquals("STR_BCAST".toByteArray(Charsets.US_ASCII))) capturedTemplate.copyOf() else hexBytes(
         "5354525f424341535400000000000000" +
         "5253312e302e3100012e00220074008a" +
         "012c00525453503130304c414e000000" +
@@ -1646,13 +1654,48 @@ class BluetoothPrinterBridgeService : Service() {
       network.ip.copyInto(response, 0x58)
       network.subnetMask.copyInto(response, 0x6c)
       network.gateway.copyInto(response, 0x70)
-      val fullModel = "TSP143IIILAN (STR_T-001)".toByteArray(Charsets.US_ASCII).copyOf(64)
+      val fullModel = "TSP143IIILAN (STR_T-002)".toByteArray(Charsets.US_ASCII).copyOf(64)
       response.fill(0, 0xcc, 0x10c)
       fullModel.copyInto(response, 0xcc)
       return response
     }
 
-    private fun hexBytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    private fun hexBytes(hex: String): ByteArray = hex.filter { !it.isWhitespace() }.chunked(2).filter { it.length == 2 }.map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun decodeHex(hex: String): ByteArray = runCatching { hexBytes(hex) }.getOrDefault(byteArrayOf())
+
+    private fun cloneStatusReplyOverrides(context: Context, preferBluetooth: Boolean): Map<String, ByteArray> {
+      val profile = runCatching { LocalStore(context).engineerConfig().optJSONObject("ck710CloneProfile") }.getOrNull() ?: return emptyMap()
+      val overrides = linkedMapOf<String, ByteArray>()
+      val tcp = profile.optJSONObject("tcp")
+      val bluetooth = profile.optJSONObject("bluetooth")
+      fun firstReply(block: JSONObject?, command: String): ByteArray? {
+        val replies = block?.optJSONArray("probes") ?: return null
+        for (i in 0 until replies.length()) {
+          val row = replies.optJSONObject(i) ?: continue
+          if (row.optString("commandHex") == command) {
+            val bytes = decodeHex(row.optString("responseHex", ""))
+            if (bytes.isNotEmpty()) return bytes
+          }
+        }
+        return null
+      }
+      (if (preferBluetooth) listOf(bluetooth, tcp) else listOf(tcp, bluetooth)).forEach { source ->
+        firstReply(source, "10 14 06")?.let { if (!overrides.containsKey("10 14 06")) overrides["10 14 06"] = it }
+        firstReply(source, "10 14 08")?.let { if (!overrides.containsKey("10 14 08")) overrides["10 14 08"] = it }
+        firstReply(source, "10 04 12 02")?.let { if (!overrides.containsKey("10 04 12 02")) overrides["10 04 12 02"] = it }
+      }
+      return overrides
+    }
+
+    fun applyCloneProfile(context: Context, profile: JSONObject) {
+      prefs(context).edit().putBoolean(KEY_STAR_SDP_ENABLED, profile.optJSONObject("udp")?.optBoolean("found", false) == true).apply()
+      runCatching {
+        val current = LocalStore(context).engineerConfig()
+        current.put("ck710CloneProfile", JSONObject(profile.toString()))
+        LocalStore(context).saveEngineerConfig(current)
+      }.onFailure { Log.e(TAG, "Could not persist CK710 clone profile", it) }
+    }
 
     private fun networkIdentity(context: Context): VirtualNetworkIdentity {
       val ipText = localIpv4()

@@ -1,5 +1,8 @@
 package com.orangepos.nativehelper
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothSocket
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ContentValues
@@ -9,16 +12,185 @@ import android.provider.MediaStore
 import android.provider.Settings
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.kotlin.functions.Coroutine
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.io.IOException
 import java.util.Collections
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class OrangePOSModule : Module() {
   private val context get() = appContext.reactContext?.applicationContext
     ?: throw IllegalStateException("React application context is unavailable")
+
+  private suspend fun cloneCk710Protocol(): Map<String, Any?> {
+    val query = "STR_BCAST\u0000\u0000\u0000\u0000\u0000\u0000\u0000RQ1.0.0\u0000".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00, 0x1c, 0x64, 0x31)
+    val udp = linkedMapOf<String, Any?>("found" to false, "responseHex" to "", "host" to "", "byteCount" to 0)
+    val tcpProbes = mutableListOf<Map<String, Any?>>()
+    val bluetoothProbes = mutableListOf<Map<String, Any?>>()
+    var targetHost = ""
+    var capturedUdp = byteArrayOf()
+    val foundHosts = linkedMapOf<String, ByteArray>()
+    runCatching {
+      DatagramSocket().use { socket ->
+        socket.broadcast = true
+        socket.soTimeout = 350
+        socket.send(DatagramPacket(query, query.size, InetAddress.getByName("255.255.255.255"), 22222))
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1100L
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+          try {
+            val bytes = ByteArray(2048)
+            val packet = DatagramPacket(bytes, bytes.size)
+            socket.receive(packet)
+            val data = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
+            if (data.size == 302 && data.copyOfRange(0, 9).contentEquals("STR_BCAST".toByteArray(Charsets.US_ASCII)) && String(data.copyOfRange(0xcc, 0xec), Charsets.US_ASCII).contains("TSP143IIILAN")) {
+              foundHosts[packet.address.hostAddress ?: continue] = data
+            }
+          } catch (_: java.net.SocketTimeoutException) { }
+        }
+      }
+    }.onFailure { udp["error"] = it.message ?: it.javaClass.simpleName }
+    if (foundHosts.size == 1) {
+      targetHost = foundHosts.keys.first()
+      capturedUdp = foundHosts.values.first()
+      udp["found"] = true; udp["host"] = targetHost; udp["responseHex"] = toHex(capturedUdp); udp["byteCount"] = capturedUdp.size
+    } else if (foundHosts.size > 1) {
+      udp["error"] = "discovery_ambiguous_multiple_printers"; udp["candidateHosts"] = foundHosts.keys.toList()
+    } else if (udp["error"] == null) udp["error"] = "no_valid_302_byte_star_sdp_response"
+
+    val probeCommands = listOf(
+      "10 14 06" to byteArrayOf(0x10,0x14,0x06,0x04,0x00,0x01,0x03,0x14,0x01,0x06,0x02,0x08),
+      "10 14 08" to byteArrayOf(0x10,0x14,0x08,0x01,0x03,0x14,0x01,0x06,0x02,0x08),
+    )
+    if (targetHost.isNotBlank()) {
+      runCatching {
+        Socket().use { socket ->
+          socket.connect(InetSocketAddress(targetHost, 9100), 900)
+          socket.soTimeout = 120
+          probeCommands.forEach { (label, command) ->
+            socket.getOutputStream().write(command); socket.getOutputStream().flush()
+            val response = readSocketResponse(socket)
+            tcpProbes += mapOf("commandHex" to label, "txHex" to toHex(command), "responseHex" to toHex(response), "byteCount" to response.size, "ok" to response.isNotEmpty())
+          }
+        }
+      }.onFailure { error ->
+        if (tcpProbes.isEmpty()) probeCommands.forEach { (label, _) -> tcpProbes += mapOf("commandHex" to label, "txHex" to toHex(probeCommands.first { it.first == label }.second), "responseHex" to "", "byteCount" to 0, "ok" to false, "error" to (error.message ?: error.javaClass.simpleName)) }
+      }
+    } else {
+      probeCommands.forEach { (label, command) -> tcpProbes += mapOf("commandHex" to label, "txHex" to toHex(command), "responseHex" to "", "byteCount" to 0, "ok" to false, "error" to "no_unique_ck710_discovered") }
+    }
+    probeCommands.forEach { (label, command) ->
+      if (tcpProbes.none { it["commandHex"] == label }) tcpProbes += mapOf("commandHex" to label, "txHex" to toHex(command), "responseHex" to "", "byteCount" to 0, "ok" to false, "error" to "probe_interrupted")
+    }
+
+    val statusCommand = "10 04 12 02" to byteArrayOf(0x10,0x04,0x12,0x02)
+    val allCommands = probeCommands + statusCommand
+    val bt = linkedMapOf<String, Any?>("deviceName" to "Star Micronics", "connected" to false)
+    try {
+      val adapter = BluetoothAdapter.getDefaultAdapter()
+      runCatching { adapter?.cancelDiscovery() }
+      val matches = adapter?.bondedDevices?.filter { runCatching { it.name == "Star Micronics" }.getOrDefault(false) }.orEmpty()
+      when (matches.size) {
+        0 -> bt["error"] = "paired_device_named_Star_Micronics_not_found"
+        1 -> {
+          val device = matches.single()
+          val socket = connectPairedStar(device)
+          socket.use { connected ->
+            bt["connected"] = true
+            allCommands.forEach { (label, command) ->
+              connected.outputStream.write(command); connected.outputStream.flush()
+              val response = readBluetoothResponse(connected)
+              bluetoothProbes += mapOf("commandHex" to label, "txHex" to toHex(command), "responseHex" to toHex(response), "byteCount" to response.size, "ok" to response.isNotEmpty())
+            }
+          }
+        }
+        else -> bt["error"] = "multiple_paired_devices_named_Star_Micronics"
+      }
+    } catch (error: SecurityException) {
+      bt["error"] = "bluetooth_permission_missing:${error.message ?: ""}"
+    } catch (error: Exception) {
+      bt["error"] = error.message ?: error.javaClass.simpleName
+    }
+    allCommands.forEach { (label, command) ->
+      if (bluetoothProbes.none { it["commandHex"] == label }) bluetoothProbes += mapOf("commandHex" to label, "txHex" to toHex(command), "responseHex" to "", "byteCount" to 0, "ok" to false, "error" to (bt["error"] ?: "probe_interrupted"))
+    }
+
+    val localIp = localIpv4ForClone()
+    val profile = org.json.JSONObject()
+      .put("capturedAt", System.currentTimeMillis())
+      .put("virtualName", "STR_T-002")
+      .put("localIp", localIp)
+      .put("udp", mapToJsonObject(udp))
+      .put("udpResponseHex", if (capturedUdp.isNotEmpty()) toHex(capturedUdp) else "")
+      .put("tcp", org.json.JSONObject().put("host", targetHost).put("port", 9100).put("probes", mapsToJsonArray(tcpProbes)))
+      .put("bluetooth", org.json.JSONObject().put("deviceName", "Star Micronics").put("connected", bt["connected"] == true).put("probes", mapsToJsonArray(bluetoothProbes)).put("error", bt["error"] ?: ""))
+    runCatching {
+      val store = LocalStore(context)
+      val config = store.engineerConfig().put("ck710CloneProfile", profile)
+        .put("virtualPrinterBluetoothEnabled", true).put("virtualPrinterTcpEnabled", true)
+      store.saveEngineerConfig(config)
+      BluetoothPrinterBridgeService.applyCloneProfile(context, profile)
+    }.onFailure { return mapOf("ok" to false, "error" to "clone_profile_save_failed", "detail" to (it.message ?: it.javaClass.simpleName), "udp" to udp, "tcp" to tcpProbes, "bluetooth" to bluetoothProbes) }
+    val identity = runCatching { LocalStore(context).engineerConfig().optString("virtualPrinterIdentity", "TM-m30-ORANGE") }.getOrDefault("TM-m30-ORANGE")
+      .takeIf { it in BluetoothPrinterBridgeService.ALLOWED_IDENTITIES } ?: "TM-m30-ORANGE"
+    val started = BluetoothPrinterBridgeService.start(context, identity, true, true)
+    return mapOf("ok" to true, "udp" to udp, "tcp" to tcpProbes, "bluetooth" to bluetoothProbes, "applied" to mapOf("virtualName" to "STR_T-002", "localIp" to localIp, "sdpListenerRequested" to (udp["found"] == true), "tcp9100Enabled" to true, "bluetoothSppEnabled" to true, "serviceStarted" to (started["ok"] == true), "udpTemplateApplied" to (capturedUdp.isNotEmpty()), "tcpReplyOverridesApplied" to tcpProbes.count { (it["responseHex"] as? String).orEmpty().isNotBlank() }, "bluetoothReplyOverridesApplied" to bluetoothProbes.count { (it["responseHex"] as? String).orEmpty().isNotBlank() }, "serviceResult" to started))
+  }
+
+  private fun connectPairedStar(device: BluetoothDevice): BluetoothSocket {
+    val uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    var last: Exception? = null
+    for (secure in listOf(true, false)) {
+      val socket = if (secure) device.createRfcommSocketToServiceRecord(uuid) else device.createInsecureRfcommSocketToServiceRecord(uuid)
+      val thread = Thread({ try { socket.connect() } catch (_: Exception) { } }, "CK710-SPP-Probe-Connect")
+      thread.start(); thread.join(2500)
+      if (socket.isConnected) return socket
+      runCatching { socket.close() }
+      if (thread.isAlive) thread.interrupt()
+      last = IOException("${if (secure) "secure" else "insecure"}_spp_connect_timeout_or_failed")
+    }
+    throw last ?: IOException("spp_connect_failed")
+  }
+
+  private fun readSocketResponse(socket: Socket): ByteArray {
+    val out = java.io.ByteArrayOutputStream(); val buffer = ByteArray(128)
+    val deadline = android.os.SystemClock.elapsedRealtime() + 700L
+    while (out.size() < 512 && android.os.SystemClock.elapsedRealtime() < deadline) {
+      try { val n = socket.getInputStream().read(buffer, 0, minOf(buffer.size, 512 - out.size())); if (n < 0) break; if (n > 0) out.write(buffer, 0, n) }
+      catch (_: java.net.SocketTimeoutException) { if (out.size() > 0) break }
+    }
+    return out.toByteArray()
+  }
+
+  private fun readBluetoothResponse(socket: BluetoothSocket): ByteArray {
+    val out = java.io.ByteArrayOutputStream(); val buffer = ByteArray(128); val deadline = android.os.SystemClock.elapsedRealtime() + 900L
+    var lastByteAt = 0L
+    while (android.os.SystemClock.elapsedRealtime() < deadline && out.size() < 512) {
+      val available = runCatching { socket.inputStream.available() }.getOrDefault(0)
+      if (available > 0) { val n = socket.inputStream.read(buffer, 0, minOf(buffer.size, available, 512 - out.size())); if (n > 0) { out.write(buffer, 0, n); lastByteAt = android.os.SystemClock.elapsedRealtime() } }
+      else if (out.size() > 0 && android.os.SystemClock.elapsedRealtime() - lastByteAt > 120) break
+      else Thread.sleep(20)
+    }
+    return out.toByteArray()
+  }
+
+  private fun toHex(bytes: ByteArray): String = bytes.joinToString(" ") { "%02X".format(it.toInt() and 0xff) }
+
+  private fun localIpv4ForClone(): String = runCatching {
+    Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence().filter { runCatching { it.isUp && !it.isLoopback }.getOrDefault(false) }.flatMap { Collections.list(it.inetAddresses).asSequence() }
+      .filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }?.hostAddress ?: ""
+  }.getOrDefault("")
+
+  private fun mapsToJsonArray(rows: List<Map<String, Any?>>): org.json.JSONArray = org.json.JSONArray().also { array -> rows.forEach { array.put(mapToJsonObject(it)) } }
 
   override fun definition() = ModuleDefinition {
     Name("OrangePOSNative")
@@ -128,6 +300,11 @@ class OrangePOSModule : Module() {
     Function("getBluetoothPrinterBridgeStatus") {
       BluetoothPrinterBridgeService.status(context)
     }
+
+    val cloneCk710Probe: suspend () -> Map<String, Any?> = {
+      withContext(Dispatchers.IO) { cloneCk710Protocol() }
+    }
+    AsyncFunction("cloneCk710PrinterProtocol") Coroutine cloneCk710Probe
 
     Function("getReceiptMenuCatalog") {
       val menu = LocalStore(context).menu()

@@ -1681,6 +1681,30 @@ export default function HomeScreen() {
     finally { setBluetoothBridgeBusy(false); }
   };
 
+    const cloneCk710Protocol = async () => {
+    Alert.alert(
+      "確認探測實體 Star 印表機",
+      "將廣播 Star STR_BCAST、連線唯一找到的 Star 印表機 TCP 9100，並向已配對且名稱完全為「Star Micronics」的 SPP 裝置傳送測試命令。注意：10 14 06/08 並非 Star 官方已確認的查詢命令，可能有未文件化副作用；請只在可接受風險的測試機執行。未找到唯一設備時不會任意選擇。",
+      [
+        { text: "取消", style: "cancel" },
+        { text: "我了解，開始探測", style: "destructive", onPress: () => { void (async () => {
+          setBluetoothBridgeBusy(true);
+          try {
+            const permissions = PermissionsAndroid.PERMISSIONS as Record<string, string>;
+            await requestBluetoothPermissions([permissions.BLUETOOTH_CONNECT || "android.permission.BLUETOOTH_CONNECT"]);
+            const native = await loadNativeBridge();
+            const result = await native.cloneCk710PrinterProtocol();
+            setBluetoothBridgeStatus(await native.getBluetoothPrinterBridgeStatus());
+            if (!result.ok) throw new Error(result.detail || result.error || "協定探測／保存失敗");
+            const applied = result.applied || {};
+            Alert.alert("CK710 探測流程結束", `本機 IP：${String(applied.localIp || "未取得")}；虛擬名稱：${String(applied.virtualName || "STR_T-002")}。Star UDP 真實模板：${applied.udpTemplateApplied ? "已取得並套用" : "未取得，Star SDP 不會冒充克隆成功"}；實測 TCP 回覆覆寫 ${Number(applied.tcpReplyOverridesApplied || 0)} 項；SPP 回覆覆寫 ${Number(applied.bluetoothReplyOverridesApplied || 0)} 項。服務啟動：${String(applied.serviceStarted || false)}。無回覆通道保留原 fallback；請在下方核對 RX Hex。`);
+          } catch (error) { Alert.alert("克隆探測未完成", errorText(error)); }
+          finally { setBluetoothBridgeBusy(false); }
+        })(); } },
+      ],
+    );
+  };
+
   const stopBluetoothBridge = async () => {
     setBluetoothBridgeBusy(true);
     try {
@@ -1742,7 +1766,7 @@ export default function HomeScreen() {
     onOpenBatterySettings: () => void openBatterySettings(),
     batteryReady: batteryUnrestricted,
     bluetoothIdentity, setBluetoothIdentity, onSelectBluetoothIdentity: selectBluetoothIdentity, bluetoothBridgeStatus, setBluetoothBridgeStatus, bluetoothBridgeBusy,
-    onStartBluetoothBridge: () => void startBluetoothBridge(), onStopBluetoothBridge: () => void stopBluetoothBridge(), onRequestBluetoothDiscoverability: () => void requestBluetoothDiscoverability(),
+        onStartBluetoothBridge: () => void startBluetoothBridge(), onStopBluetoothBridge: () => void stopBluetoothBridge(), onRequestBluetoothDiscoverability: () => void requestBluetoothDiscoverability(), onCloneCk710Protocol: () => void cloneCk710Protocol(),
     panelModules: engineerModuleSelection, onTogglePanelModule: toggleEngineerPanelModule,
     printerReady: (printerSettings.profiles || []).some((profile) => profile.enabled),
     onOpenPrinterSettings: () => { setShowEngineerPanel(false); setShowGeneralSettings(true); },
@@ -2195,6 +2219,22 @@ function DeliveryReportModal(props: {
   </Modal>;
 }
 
+function CloneProfileResult({ profile }: { profile: Record<string, unknown> }) {
+  const udp = (profile.udp && typeof profile.udp === "object" ? profile.udp : {}) as Record<string, unknown>;
+  const tcp = (profile.tcp && typeof profile.tcp === "object" ? profile.tcp : {}) as Record<string, unknown>;
+  const bluetooth = (profile.bluetooth && typeof profile.bluetooth === "object" ? profile.bluetooth : {}) as Record<string, unknown>;
+  const rows = (value: unknown) => Array.isArray(value) ? value as Record<string, unknown>[] : [];
+  const renderRows = (title: string, list: Record<string, unknown>[]) => <View style={{ marginTop: 6 }}><Text style={styles.operationLabel}>{title}</Text>{list.map((row, index) => <Text selectable key={`${title}-${index}`} style={[styles.helpText, { fontFamily: "monospace", marginTop: 3 }]}>TX {String(row.txHex || row.commandHex || "")} → RX {String(row.responseHex || "（無回覆）")}{row.error ? `｜${String(row.error)}` : ""}</Text>)}</View>;
+  return <View style={{ marginTop: 8, backgroundColor: "#FFFFFF", borderRadius: 10, padding: 10 }}>
+    <Text style={styles.operationLabel}>CK710 克隆設定（保存時間：{profile.capturedAt ? new Date(Number(profile.capturedAt)).toLocaleString() : "未知"}）</Text>
+    <Text style={styles.helpText}>Star UDP：{udp.found === true ? `找到 ${String(udp.host || "設備")}（${String(udp.byteCount || 0)} bytes）` : `未找到／不唯一（${String(udp.error || "尚未探測")}）`}</Text>
+    {typeof profile.udpResponseHex === "string" && profile.udpResponseHex ? <Text selectable style={[styles.helpText, { fontFamily: "monospace", marginTop: 3 }]}>UDP RX Hex（302-byte response）：{String(profile.udpResponseHex)}</Text> : null}
+    {renderRows(`TCP 9100（${String(tcp.host || "未探測")}）`, rows(tcp.probes))}
+    {renderRows(`Bluetooth SPP（${String(bluetooth.deviceName || "Star Micronics")}；連線 ${bluetooth.connected === true ? "成功" : "未成功"}）`, rows(bluetooth.probes))}
+    <Text style={[styles.helpText, { marginTop: 6 }]}>套用目標：本機 {String(profile.localIp || "IP 未取得")}／STR_T-002。Hex 僅代表原生讀到的位元組；未取得回覆不會用假資料覆寫。</Text>
+  </View>;
+}
+
 function EngineerModal(props: {
   visible: boolean; onClose: () => void; storeName: string; setStoreName: (v: string) => void; token: string; setToken: (v: string) => void;
   publicUrl: string; setPublicUrl: (v: string) => void; redirectServerUrl: string; setRedirectServerUrl: (v: string) => void;
@@ -2202,7 +2242,7 @@ function EngineerModal(props: {
   onOpenBatterySettings: () => void;
   batteryReady: boolean; printerReady: boolean; onOpenPrinterSettings: () => void;
   bluetoothIdentity: string; setBluetoothIdentity: (identity: string) => void; onSelectBluetoothIdentity: (identity: BluetoothBridgeIdentity) => void; bluetoothBridgeStatus: BluetoothPrinterBridgeStatus; setBluetoothBridgeStatus: (status: BluetoothPrinterBridgeStatus) => void; bluetoothBridgeBusy: boolean;
-  onStartBluetoothBridge: () => void; onStopBluetoothBridge: () => void; onRequestBluetoothDiscoverability: () => void;
+  onStartBluetoothBridge: () => void; onStopBluetoothBridge: () => void; onRequestBluetoothDiscoverability: () => void; onCloneCk710Protocol: () => void;
   deliveryBigOrderThreshold: string; setDeliveryBigOrderThreshold: (value: string) => void;
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
@@ -2450,11 +2490,13 @@ function EngineerModal(props: {
             <Text style={styles.helpText}>TCP 9100 區網位址：{props.bluetoothBridgeStatus.localIp ? `${props.bluetoothBridgeStatus.localIp}:9100` : "尚未取得本機區網 IP"}</Text>
             <Text style={styles.helpText}>同一台平板位址：127.0.0.1:9100（監聽所有介面；商家 App 是否允許連入仍須在目標平板實測）</Text>
             <Text style={[styles.helpText, { marginTop: 6 }]}>網路探索狀態：{discoveryStatusText}</Text>
-            <Text style={styles.helpText}>EPSON ENPC UDP 3289：{props.bluetoothBridgeStatus.epsonEnpcListening ? "已監聽" : "未監聽"}；mDNS _pdl-datastream._tcp：{props.bluetoothBridgeStatus.mdnsRegistered ? `已註冊（${props.bluetoothBridgeStatus.mdnsInstanceName || "EPSON TM-m30"}）` : "未註冊"}；Star SDP 廣播已停用。</Text>
+            <Text style={styles.helpText}>EPSON ENPC UDP 3289：{props.bluetoothBridgeStatus.epsonEnpcListening ? "已監聽" : "未監聽"}；mDNS _pdl-datastream._tcp：{props.bluetoothBridgeStatus.mdnsRegistered ? `已註冊（${props.bluetoothBridgeStatus.mdnsInstanceName || "EPSON TM-m30"}）` : "未註冊"}；Star SDP UDP 22222：{props.bluetoothBridgeStatus.starSdpListening ? "已監聽（STR_T-002）" : "未啟用／未監聽"}。</Text>
             <Text style={styles.helpText}>探索回覆屬於指定的虛擬印表機設定；商家 App 搜尋結果與實體型號相容性仍須在目標平板實測。</Text>
           </> : null}
           {props.bluetoothBridgeStatus.error ? <Text style={{ color: "#B42318", fontSize: 13, marginTop: 6 }}>{props.bluetoothBridgeStatus.error}</Text> : null}
-          <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onStartBluetoothBridge}><Text style={styles.outlineButtonText}>{props.bluetoothBridgeBusy ? "處理中…" : "啟動／套用名稱"}</Text></Pressable>
+                    <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onStartBluetoothBridge}><Text style={styles.outlineButtonText}>{props.bluetoothBridgeBusy ? "處理中…" : "啟動／套用名稱"}</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={[styles.outlineButton, { backgroundColor: "#E87817", marginTop: 8 }]} onPress={props.onCloneCk710Protocol}><Text style={[styles.outlineButtonText, { color: "#FFFFFF", fontWeight: "900" }]}>{props.bluetoothBridgeBusy ? "正在探測／保存…" : "一鍵克隆 CK710 實體機協定"}</Text></Pressable>
+          {props.bluetoothBridgeStatus.ck710CloneProfile ? <CloneProfileResult profile={props.bluetoothBridgeStatus.ck710CloneProfile} /> : null}
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy} style={styles.outlineButton} onPress={props.onRequestBluetoothDiscoverability}><Text style={styles.outlineButtonText}>請求可搜尋 300 秒</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={props.bluetoothBridgeBusy || props.bluetoothBridgeStatus.state === "stopped"} style={styles.outlineButton} onPress={props.onStopBluetoothBridge}><Text style={styles.outlineButtonText}>停止接收服務</Text></Pressable>
           <Pressable accessibilityRole="switch" accessibilityState={{ checked: showCaptureDiagnostics }} onPress={() => void toggleCaptureDiagnostics()} style={[extraStyles.cutterToggle, { marginTop: 10, backgroundColor: showCaptureDiagnostics ? "#FFF1E5" : "#FFFFFF" }]}>
