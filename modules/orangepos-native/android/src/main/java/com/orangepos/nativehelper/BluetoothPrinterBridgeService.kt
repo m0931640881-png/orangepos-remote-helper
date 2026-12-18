@@ -71,6 +71,13 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
 
   @Synchronized
   fun consume(input: ByteArray): Result {
+    // TCP's isolated 00 ready probe must not be absorbed by a stale partial command prefix.
+    // Keep raster bytes opaque; only the TCP profile supplies this override.
+    val singleZeroReply = statusReplyOverrides["00"]
+    if (input.size == 1 && input[0] == 0.toByte() && singleZeroReply != null && opaquePayloadRemaining == 0L) {
+      return Result(ByteArray(0), listOf(singleZeroReply), pending.isNotEmpty(), "control", true)
+    }
+
     val data = pending + input
     val printData = ByteArrayOutputStream(data.size)
     val replies = mutableListOf<ByteArray>()
@@ -97,14 +104,6 @@ private class PrinterCommandStreamScanner(private val statusReplyOverrides: Map<
         printData.write(data[index].toInt())
         index++
         opaquePayloadRemaining--
-        continue
-      }
-
-      if (first == 0x00 && remaining == 1 && input.size == 1 && pending.isEmpty() &&
-        statusReplyOverrides["00"] != null) {
-        replies += statusReplyOverrides.getValue("00")
-        sawControl = true
-        index++
         continue
       }
 

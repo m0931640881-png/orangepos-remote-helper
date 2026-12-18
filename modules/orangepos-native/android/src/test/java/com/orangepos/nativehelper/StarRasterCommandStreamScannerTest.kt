@@ -78,6 +78,23 @@ class StarRasterCommandStreamScannerTest {
   }
 
   @Test
+  fun tcpSingleZeroByteProbeIsHandledBeforePendingPartialCommandPrefix() {
+    val ready = bytes(0x23, 0x86, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    val scanner = newScanner(mapOf("00" to ready))
+    val prefix = consume(scanner, bytes(0x1d))
+    assertEquals("partial", property(prefix, "packetKind"))
+
+    val result = consume(scanner, bytes(0x00))
+    assertArrayEquals(ready, (property(result, "replies") as List<ByteArray>).single())
+    assertEquals(0, (property(result, "printData") as ByteArray).size)
+    assertEquals("control", property(result, "packetKind"))
+    assertTrue(property(result, "awaitingContinuation") as Boolean)
+
+    val continued = consume(scanner, bytes(0x56, 0x00))
+    assertArrayEquals(bytes(0x1d, 0x56, 0x00), property(continued, "printData") as ByteArray)
+  }
+
+  @Test
   fun zeroByteInsideRasterPayloadIsPreservedInsteadOfTreatedAsTcpHandshake() {
     val scanner = newScanner(mapOf("00" to bytes(0x23, 0x86, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
     val header = consume(scanner, bytes(0x1d, 0x76, 0x30, 0x00, 0x01, 0x00, 0x01, 0x00))
