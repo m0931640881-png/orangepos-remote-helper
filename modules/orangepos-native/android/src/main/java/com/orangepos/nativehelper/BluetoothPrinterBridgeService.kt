@@ -60,6 +60,7 @@ private class PrinterCommandStreamScanner {
   private var pending = ByteArray(0)
   private var opaquePayloadRemaining = 0L
   private var flowChannelOpen = false
+  private var awaitingEscJOptional0C = false
   private val channelOpenAck = byteArrayOf(0x16, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10)
 
   @Synchronized
@@ -73,11 +74,49 @@ private class PrinterCommandStreamScanner {
       val first = u8(data[index])
       val second = if (remaining >= 2) u8(data[index + 1]) else -1
 
-      // After the explicit Epson channel-open handshake, preserve every subsequent byte verbatim.
+      // After channel open, keep print data verbatim while still answering explicit control queries.
       if (flowChannelOpen) {
+        if (awaitingEscJOptional0C) {
+          awaitingEscJOptional0C = false
+          if (first == 0x0c) {
+            replies += byteArrayOf(0x12)
+            index++
+            continue
+          }
+        }
+        if (first == 0x10 && second == 0x04) {
+          if (remaining < 3) break
+          val selector = u8(data[index + 2])
+          val commandLength = if (selector == 0x12) 4 else 3
+          if (remaining < commandLength) break
+          replies += when (selector) {
+            0x12 -> byteArrayOf(0x12, 0x12)
+            else -> byteArrayOf(0x12)
+          }
+          index += commandLength
+          continue
+        }
+        if (first == 0x1b && second == 0x4a) {
+          if (remaining < 3) break
+          val parameter = u8(data[index + 2])
+          replies += HEARTBEAT_STATUS
+          if (parameter == 0x0c) replies += byteArrayOf(0x12)
+          awaitingEscJOptional0C = parameter == 0x00
+          index += 3
+          continue
+        }
         printData.write(data, index, remaining)
         index = data.size
         continue
+      }
+
+      if (awaitingEscJOptional0C) {
+        awaitingEscJOptional0C = false
+        if (first == 0x0c) {
+          replies += byteArrayOf(0x12)
+          index++
+          continue
+        }
       }
 
       // Raster bytes are opaque; escape sequences inside the image must not be parsed as controls.
@@ -109,6 +148,17 @@ private class PrinterCommandStreamScanner {
           else -> byteArrayOf(0x12)
         }
         index += commandLength
+        continue
+      }
+
+      // ESC J <n> is an out-of-band pre-print confirmation in the observed Uber sequence.
+      if (first == 0x1b && second == 0x4a) {
+        if (remaining < 3) break
+        val parameter = u8(data[index + 2])
+        replies += HEARTBEAT_STATUS
+        if (parameter == 0x0c) replies += byteArrayOf(0x12)
+        awaitingEscJOptional0C = parameter == 0x00
+        index += 3
         continue
       }
 
