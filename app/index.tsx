@@ -2327,7 +2327,7 @@ function EngineerModal(props: {
     ? "Secure 與 Insecure SPP：藍牙接收已關閉"
     : `Secure（加密）SPP：${bluetoothDiagnostics.secureSppListenerReady === true ? "已監聽" : "尚未監聽"}；Insecure（免加密）SPP：${bluetoothDiagnostics.insecureSppListenerReady === true ? "已監聽" : "尚未監聽"}`;
   const diagnosticStatus = props.bluetoothBridgeStatus as BluetoothPrinterBridgeStatus & {
-    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; truncated?: boolean; receivedAt?: number; isPrintContent?: boolean; previewByteCount?: number; time?: string }>;
+    recentRawHexPackets?: Array<{ transport?: string; byteCount?: number; hex?: string; txReplyHex?: string; txError?: string; packetKind?: string; replyExpected?: boolean; truncated?: boolean; receivedAt?: number; isPrintContent?: boolean; previewByteCount?: number; time?: string }>;
     virtualPrinterDiagnostics?: Array<Record<string, unknown>>; uberSentCount?: number;
   };
   const bluetoothLatestText = typeof props.bluetoothBridgeStatus.latestJob?.rawText === "string" ? String(props.bluetoothBridgeStatus.latestJob.rawText).slice(0, 1800) : "";
@@ -2339,6 +2339,8 @@ function EngineerModal(props: {
     if (!hideHeartbeatPackets) return true;
     return !(packet.byteCount === 3 && (packet.hex || "").trim().toUpperCase() === "10 04 01");
   });
+  const packetKindLabel = (kind?: string) => kind === "control" ? "握手／狀態控制（不送 OCR）" : kind === "partial" ? "待續封包（尚未送 OCR）" : kind === "mixed" ? "控制＋候選列印資料" : kind === "candidate_data" ? "候選列印資料（仍需內容判定）" : "舊版／未分類封包";
+  const packetTxLabel = (packet: { txReplyHex?: string; txError?: string; packetKind?: string; replyExpected?: boolean }) => packet.txReplyHex?.trim() || (packet.txError?.trim() ? `（回覆寫入／flush 失敗：${packet.txError}）` : packet.packetKind === "partial" ? "（命令未收齊；等待續包，尚未回覆）" : packet.replyExpected === false ? "（已辨識；此封包沒有需回覆的命令）" : "（本次 RX 無成功 flush 的回覆）");
   const virtualReceiptHistory = diagnosticStatus.virtualPrinterDiagnostics || [];
   const latestReceiptImage = virtualReceiptHistory.find((entry) => typeof entry.imagePreviewUri === "string" && entry.imagePreviewUri.length > 0);
   const currentUberSent = Math.max(0, Number(diagnosticStatus.uberSentCount || 0) - diagnosticBaseline.sent);
@@ -2373,7 +2375,7 @@ function EngineerModal(props: {
     const content = visibleRawHexPackets.map((packet) => {
       const time = packet.time || (packet.receivedAt ? new Date(packet.receivedAt).toISOString().slice(11, 23) : "時間未記錄");
       const rx = `${packet.hex || "（無 Hex 資料）"}${packet.truncated ? " …（截斷預覽）" : ""}`;
-      return `${time}・${packet.transport || "未知通道"}・${packet.byteCount ?? 0} bytes\nRX Hex: ${rx}\nTx 已回傳 Hex: ${packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}`;
+      return `${time}・${packet.transport || "未知通道"}・${packet.byteCount ?? 0} bytes\n封包類型：${packetKindLabel(packet.packetKind)}\nRX Hex: ${rx}\nTx 已回傳 Hex: ${packetTxLabel(packet)}`;
     }).join("\n\n");
     if (!content) { Alert.alert("沒有抓包資料", "目前篩選條件下沒有可複製的封包。"); return; }
     setCopyFallbackText("");
@@ -2390,7 +2392,7 @@ function EngineerModal(props: {
       setCopyFallbackText("");
       Alert.alert("已複製抓包日誌", `已複製 ${visibleRawHexPackets.length} 筆目前顯示的 RX／TX 記錄。`);
     } else if (message === "failed") {
-      const content = visibleRawHexPackets.map((packet) => `${packet.time || "時間未記錄"}・${packet.transport || "未知通道"}・${packet.byteCount ?? 0} bytes\nRX Hex: ${packet.hex || ""}\nTx 已回傳 Hex: ${packet.txReplyHex || "（無）"}`).join("\n\n");
+      const content = visibleRawHexPackets.map((packet) => `${packet.time || "時間未記錄"}・${packet.transport || "未知通道"}・${packet.byteCount ?? 0} bytes\n封包類型：${packetKindLabel(packet.packetKind)}\nRX Hex: ${packet.hex || ""}\nTx 已回傳 Hex: ${packetTxLabel(packet)}`).join("\n\n");
       setCopyFallbackText(content);
       Alert.alert("裝置未允許剪貼簿寫入", "已在抓包區下方展開可選取文字，請長按內容手動複製。");
     }
@@ -2494,6 +2496,7 @@ function EngineerModal(props: {
 
             {bluetoothLatestText ? <><Text style={styles.label}>最近收到的收據文字（供檢查，不等同已列印）</Text><Text selectable style={styles.helpText}>{bluetoothLatestText}</Text></> : null}
             <Text style={[styles.label, { marginTop: 4 }]}>最近收到的原始 Hex 封包（最多 100 筆）</Text>
+            <Text style={styles.helpText}>原始抓包會保留；純握手／狀態命令只記錄 RX／TX，不建立訂單或進 OCR。舊版已存的工作紀錄不會由此重構自動刪除。</Text>
             <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: hideHeartbeatPackets }} onPress={() => void toggleHeartbeatPacketFilter()} style={[extraStyles.cutterToggle, { marginTop: 2 }]}>
               <Text style={styles.operationLabel}>僅顯示資料封包（隱藏 10 04 01 心跳）</Text><Text style={styles.outlineButtonText}>{hideHeartbeatPackets ? "☑" : "☐"}</Text>
             </Pressable>
@@ -2505,8 +2508,9 @@ function EngineerModal(props: {
             <ScrollView nestedScrollEnabled style={{ maxHeight: 260, marginTop: 8, backgroundColor: "#FFFFFF", borderRadius: 8, padding: 8 }}>
               {visibleRawHexPackets.length > 0 ? visibleRawHexPackets.map((packet, index) => <View key={`${packet.receivedAt || index}-${index}`} style={{ marginBottom: 10, paddingBottom: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#D6D9DE" }}>
                 <Text style={styles.helpText}>{packet.time || (packet.receivedAt ? new Date(packet.receivedAt).toISOString().slice(11, 23) : "時間未記錄")}・{packet.transport || "未知通道"}・總計 {packet.byteCount ?? 0} bytes{(packet.byteCount ?? 0) > 20 ? "（大封包：顯示前 64 bytes Hex）" : packet.truncated ? `（Hex 顯示前 ${packet.previewByteCount ?? 80} bytes）` : ""}</Text>
+                <Text style={styles.helpText}>封包類型：{packetKindLabel(packet.packetKind)}</Text>
                 <Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{packet.hex || "（無 Hex 資料）"}</Text>
-                <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packet.txReplyHex?.trim() || "（本次 RX 無成功 flush 的回覆）"}</Text>
+                <Text style={[styles.helpText, { marginTop: 3 }]}>Tx 已回傳 Hex：{packetTxLabel(packet)}</Text>
               </View>) : <Text style={styles.helpText}>{sortedRawHexPackets.length ? "目前篩選條件下沒有資料封包。" : "清除時間之後尚無新抓包。"}</Text>}
             </ScrollView>
             {copyFallbackText ? <View style={{ marginTop: 8, backgroundColor: "#FFF8E8", borderRadius: 8, padding: 8 }}><Text style={styles.helpText}>剪貼簿寫入未成功；請長按以下內容手動複製：</Text><Text selectable style={[styles.helpText, { fontFamily: "monospace" }]}>{copyFallbackText}</Text></View> : null}

@@ -53,14 +53,19 @@ import java.util.concurrent.atomic.AtomicLong
 
 private data class VirtualNetworkIdentity(val ip: ByteArray, val subnetMask: ByteArray, val gateway: ByteArray, val mac: ByteArray)
 
-/** Scans a continuous printer command stream, retaining partial control sequences across reads. */
+/** Scans one continuous printer stream for both SPP and TCP, retaining partial commands across reads. */
 private class PrinterCommandStreamScanner {
-  data class Result(val printData: ByteArray, val replies: List<ByteArray>, val awaitingRaster: Boolean)
+  data class Result(
+    val printData: ByteArray,
+    val replies: List<ByteArray>,
+    val awaitingContinuation: Boolean,
+    val packetKind: String,
+    val replyExpected: Boolean,
+  )
 
   private var pending = ByteArray(0)
   private var opaquePayloadRemaining = 0L
-  private var flowChannelOpen = false
-  private var awaitingEscJOptional0C = false
+  private var discardOptionalFormFeed = false
   private val channelOpenAck = byteArrayOf(0x16, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10)
 
   @Synchronized
@@ -69,102 +74,24 @@ private class PrinterCommandStreamScanner {
     val printData = ByteArrayOutputStream(data.size)
     val replies = mutableListOf<ByteArray>()
     var index = 0
+    var sawControl = false
+
     while (index < data.size) {
       val remaining = data.size - index
       val first = u8(data[index])
       val second = if (remaining >= 2) u8(data[index + 1]) else -1
 
-      // After channel open, keep print data verbatim while still answering explicit control queries.
-      if (flowChannelOpen) {
-        if (awaitingEscJOptional0C) {
-          awaitingEscJOptional0C = false
-          if (first == 0x0c) {
-            replies += byteArrayOf(0x12)
-            index++
-            continue
-          }
-        }
-        if (opaquePayloadRemaining > 0) {
-          printData.write(data[index].toInt())
-          index++
-          opaquePayloadRemaining--
-          continue
-        }
-        if (first == 0x10 && remaining < 2) break
-        if (first == 0x1d && remaining < 2) break
-        if (first == 0x1b && remaining < 2) break
-        if (first == 0x1d && second == 0x76) {
-          if (remaining < 3) break
-          if (u8(data[index + 2]) == 0x30) {
-            if (remaining < 8) break
-            val widthBytes = u8(data[index + 4]) + (u8(data[index + 5]) shl 8)
-            val height = u8(data[index + 6]) + (u8(data[index + 7]) shl 8)
-            printData.write(data, index, 8)
-            index += 8
-            opaquePayloadRemaining = widthBytes.toLong() * height
-            continue
-          }
-        }
-        if (first == 0x1b && second == 0x2a) {
-          if (remaining < 3) break
-          val mode = u8(data[index + 2])
-          if (mode == 0 || mode == 1 || mode == 32 || mode == 33) {
-            if (remaining < 5) break
-            val width = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
-            printData.write(data, index, 5)
-            index += 5
-            opaquePayloadRemaining = width.toLong() * (if (mode == 0 || mode == 1) 1 else 3)
-            continue
-          }
-        }
-        if (first == 0x1d && second == 0x28) {
-          if (remaining < 3) break
-          if (u8(data[index + 2]) == 0x4c) {
-            if (remaining < 5) break
-            val parameterLength = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
-            printData.write(data, index, 5)
-            index += 5
-            opaquePayloadRemaining = parameterLength.toLong()
-            continue
-          }
-        }
-        if (first == 0x10 && second == 0x04) {
-          if (remaining < 3) break
-          val selector = u8(data[index + 2])
-          val commandLength = if (selector == 0x12) 4 else 3
-          if (remaining < commandLength) break
-          replies += when (selector) {
-            0x12 -> byteArrayOf(0x12, 0x12)
-            else -> byteArrayOf(0x12)
-          }
-          index += commandLength
-          continue
-        }
-        if (first == 0x1b && second == 0x4a) {
-          if (remaining < 3) break
-          val parameter = u8(data[index + 2])
-          replies += HEARTBEAT_STATUS
-          if (parameter == 0x0c) replies += byteArrayOf(0x12)
-          awaitingEscJOptional0C = parameter == 0x00
-          index += 3
-          continue
-        }
-        // Advance bytewise so control sequences later in this same RX chunk are still scanned.
-        printData.write(data[index].toInt())
-        index++
-        continue
-      }
-
-      if (awaitingEscJOptional0C) {
-        awaitingEscJOptional0C = false
+      // ESC J 00 may be followed by an optional 0C in a later transport read.
+      if (discardOptionalFormFeed) {
+        discardOptionalFormFeed = false
         if (first == 0x0c) {
-          replies += byteArrayOf(0x12)
+          sawControl = true
           index++
           continue
         }
       }
 
-      // Raster bytes are opaque; escape sequences inside the image must not be parsed as controls.
+      // Raster data is opaque: command-like bytes inside image payloads must not be parsed.
       if (opaquePayloadRemaining > 0) {
         printData.write(data[index].toInt())
         index++
@@ -172,51 +99,79 @@ private class PrinterCommandStreamScanner {
         continue
       }
 
-      // Epson private channel-open request: consume exactly eight bytes and ACK once.
+      if (remaining == 1 && (first == 0x10 || first == 0x16 || first == 0x1d || first == 0x1b)) break
+
       if (first == 0x16 && second == 0x01) {
         if (remaining < 8) break
         replies += channelOpenAck
-        flowChannelOpen = true
+        sawControl = true
         index += 8
         continue
       }
 
-      // DLE EOT is out-of-band while parsing command bytes, outside opaque raster payloads.
       if (first == 0x10 && second == 0x04) {
         if (remaining < 3) break
         val selector = u8(data[index + 2])
         val commandLength = if (selector == 0x12) 4 else 3
         if (remaining < commandLength) break
-        replies += when (selector) {
-          0x01 -> byteArrayOf(0x12)
-          0x12 -> byteArrayOf(0x12, 0x12)
-          else -> byteArrayOf(0x12)
-        }
+        replies += if (selector == 0x12) byteArrayOf(0x12, 0x12) else byteArrayOf(0x12)
+        sawControl = true
         index += commandLength
         continue
       }
 
-      // ESC J <n> is an out-of-band pre-print confirmation in the observed Uber sequence.
       if (first == 0x1b && second == 0x4a) {
         if (remaining < 3) break
         val parameter = u8(data[index + 2])
-        replies += HEARTBEAT_STATUS
-        if (parameter == 0x0c) replies += byteArrayOf(0x12)
-        awaitingEscJOptional0C = parameter == 0x00
-        index += 3
+        var commandLength = 3
+        if (parameter == 0x00) {
+          if (remaining >= 4 && u8(data[index + 3]) == 0x0c) commandLength = 4
+          else if (remaining == 3) discardOptionalFormFeed = true
+        }
+        replies += ESC_J_READY_REPLY
+        sawControl = true
+        index += commandLength
         continue
+      }
+
+      if (first == 0x10 && second == 0x14) {
+        if (remaining < 3) break
+        val commandLength = when (u8(data[index + 2])) {
+          0x06 -> 12
+          0x08 -> 10
+          else -> 0
+        }
+        if (commandLength > 0) {
+          if (remaining < commandLength) break
+          replies += byteArrayOf(0x37, 0x25, 0x00)
+          sawControl = true
+          index += commandLength
+          continue
+        }
       }
 
       if (first == 0x1d && second == 0x28) {
         if (remaining < 3) break
-        if (u8(data[index + 2]) == 0x4c) {
+        val command = u8(data[index + 2])
+        if (command == 0x45) {
+          if (remaining < 7) {
+            if (matchesPrefix(data, index, GS_E_PREFIX)) break
+          } else if (matchesPrefix(data, index, GS_E_PREFIX)) {
+            val function = data[index + 6]
+            replies += byteArrayOf(0x37, 0x21, function) + "00000000".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+            sawControl = true
+            index += 7
+            continue
+          }
+        }
+        if (command == 0x4c) {
           if (remaining < 5) break
           val parameterLength = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
-          val commandLength = 5L + parameterLength
-          if (remaining.toLong() < commandLength) break
-          normalizeGsLRaster(data, index, parameterLength)?.let { printData.write(it) }
-          // Non-inline graphics functions are printer controls, not receipt text.
-          index += commandLength.toInt()
+          val totalLength = 5L + parameterLength
+          if (remaining.toLong() < totalLength) break
+          val normalizedRaster = normalizeGsLRaster(data, index, parameterLength)
+          if (normalizedRaster != null) printData.write(normalizedRaster) else sawControl = true
+          index += totalLength.toInt()
           continue
         }
       }
@@ -240,97 +195,80 @@ private class PrinterCommandStreamScanner {
         if (mode == 0 || mode == 1 || mode == 32 || mode == 33) {
           if (remaining < 5) break
           val width = u8(data[index + 3]) + (u8(data[index + 4]) shl 8)
-          val bytesPerColumn = if (mode == 0 || mode == 1) 1 else 3
           printData.write(data, index, 5)
           index += 5
-          opaquePayloadRemaining = width.toLong() * bytesPerColumn
+          opaquePayloadRemaining = width.toLong() * (if (mode == 0 || mode == 1) 1 else 3)
           continue
         }
       }
 
-      if (first == 0x10 && second == 0x14) {
+      if (first == 0x1d && second == 0x49) {
         if (remaining < 3) break
-        val commandLength = when (u8(data[index + 2])) {
-          0x06 -> 12
-          0x08 -> 10
-          else -> 0
-        }
-        if (commandLength > 0) {
-          if (remaining < commandLength) break
-          replies += byteArrayOf(0x37, 0x25, 0x00)
-          index += commandLength
-          continue
-        }
-      }
-
-      if (first == 0x1d && second == 0x28) {
-        if (remaining < 3) break
-        if (u8(data[index + 2]) == 0x45 && matchesPrefix(data, index, GS_E_PREFIX)) {
-          if (remaining < 7) break
-          val function = data[index + 6]
-          replies += byteArrayOf(0x37, 0x21, function) + "00000000".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
-          index += 7
-          continue
-        }
-      }
-
-      val incompletePrefix = when {
-        first == 0x10 && remaining < 2 -> true
-        first == 0x10 && second == 0x04 && remaining < 3 -> true
-        first == 0x1d && remaining < 2 -> true
-        first == 0x1d && second in setOf(0x49, 0x61) && remaining < 3 -> true
-        first == 0x1b && remaining < 2 -> true
-        first == 0x1b && second in setOf(0x06, 0x1e, 0x3d) && remaining < 3 -> true
-        else -> false
-      }
-      if (incompletePrefix) break
-
-      if (remaining >= 2 && first == 0x1b && second == 0x40) {
-        index += 2
+        replies += printerIdReply(u8(data[index + 2]))
+        sawControl = true
+        index += 3
         continue
       }
 
-      if (remaining >= 3) {
-        val third = u8(data[index + 2])
-        when {
-          first == 0x1d && second == 0x49 -> {
-            replies += PRINTER_MODEL_REPLY
-            index += 3
-            continue
-          }
-          first == 0x1d && second == 0x61 -> {
-            replies += HEARTBEAT_STATUS
-            index += 3
-            continue
-          }
-          first == 0x1b && second == 0x3d -> {
-            index += 3
-            continue
-          }
-          first == 0x1b && second == 0x1e && third == 0x61 -> {
-            replies += STAR_READY_STATUS
-            index += 3
-            continue
-          }
-          first == 0x1b && second == 0x06 && third == 0x01 -> {
-            replies += STAR_READY_STATUS
-            index += 3
-            continue
-          }
-        }
+      if (first == 0x1d && second == 0x61) {
+        if (remaining < 3) break
+        replies += HEARTBEAT_STATUS
+        sawControl = true
+        index += 3
+        continue
       }
 
-      if (remaining >= 2 && first == 0x1b && second == 0x76) {
+      if (first == 0x1b && second == 0x3d) {
+        if (remaining < 3) break
+        sawControl = true
+        index += 3
+        continue
+      }
+
+      if (first == 0x1b && second == 0x06) {
+        if (remaining < 3) break
+        if (u8(data[index + 2]) == 0x01) replies += STAR_READY_STATUS
+        sawControl = true
+        index += 3
+        continue
+      }
+
+      if (first == 0x1b && second == 0x1e) {
+        if (remaining < 3) break
+        if (u8(data[index + 2]) == 0x61) replies += STAR_READY_STATUS
+        sawControl = true
+        index += 3
+        continue
+      }
+
+      if (first == 0x1b && second == 0x76) {
         replies += byteArrayOf(0x00)
+        sawControl = true
         index += 2
         continue
       }
 
+      if (first == 0x1b && second == 0x40) {
+        sawControl = true
+        index += 2
+        continue
+      }
+
+      // Unknown framed channel bytes (including 16 02/16 03) are preserved verbatim.
       printData.write(data[index].toInt())
       index++
     }
+
     pending = data.copyOfRange(index, data.size)
-    return Result(printData.toByteArray(), replies, opaquePayloadRemaining > 0 || isIncompleteGsL(pending))
+    val output = printData.toByteArray()
+    val packetKind = when {
+      output.isNotEmpty() && sawControl -> "mixed"
+      output.isNotEmpty() -> "candidate_data"
+      sawControl -> "control"
+      pending.isNotEmpty() -> "partial"
+      else -> "empty"
+    }
+    return Result(output, replies, pending.isNotEmpty() || opaquePayloadRemaining > 0, packetKind, replies.isNotEmpty())
   }
 
   @Synchronized
@@ -345,13 +283,6 @@ private class PrinterCommandStreamScanner {
     val count = minOf(data.size - offset, prefix.size)
     for (index in 0 until count) if (data[offset + index] != prefix[index]) return false
     return true
-  }
-
-  private fun isIncompleteGsL(data: ByteArray): Boolean {
-    if (data.size < 3 || u8(data[0]) != 0x1d || u8(data[1]) != 0x28 || u8(data[2]) != 0x4c) return false
-    if (data.size < 5) return true
-    val parameterLength = u8(data[3]) + (u8(data[4]) shl 8)
-    return data.size.toLong() < 5L + parameterLength
   }
 
   /** Converts Epson GS ( L Fn 112 row-packed raster payloads to the existing GS v 0 OCR input. */
@@ -381,6 +312,16 @@ private class PrinterCommandStreamScanner {
 
   private fun u8(value: Byte) = value.toInt() and 0xff
 
+  private fun printerIdReply(identifier: Int): ByteArray = when (identifier) {
+    0x01, 0x31 -> byteArrayOf(0x20)
+    0x02, 0x32 -> byteArrayOf(0x02)
+    0x41, 0x65 -> byteArrayOf(0x5f) + "01.00 ESC/POS".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+    0x42, 0x66 -> byteArrayOf(0x5f) + "EPSON".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+    0x44, 0x68 -> byteArrayOf(0x5f) + "TM-m30-ORANGE".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+    0x45, 0x69 -> byteArrayOf(0x5f) + "20".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
+    else -> PRINTER_MODEL_REPLY
+  }
+
   private companion object {
     const val GS_L_RASTER_HEADER_BYTES = 10
     const val MAX_GS_L_RASTER_SIDE = 4096
@@ -388,6 +329,7 @@ private class PrinterCommandStreamScanner {
     val GS_E_PREFIX = byteArrayOf(0x1d, 0x28, 0x45, 0x02, 0x00, 0x06)
     val PRINTER_MODEL_REPLY = byteArrayOf(0x5f) + "TM-m30".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00)
     val HEARTBEAT_STATUS = byteArrayOf(0x14, 0x00, 0x00, 0x0f)
+    val ESC_J_READY_REPLY = byteArrayOf(0x14, 0x00, 0x00, 0x0f, 0x12)
     val STAR_READY_STATUS = byteArrayOf(0x23, 0x86.toByte(), 0, 0, 0, 0, 0, 0, 0)
   }
 }
@@ -875,21 +817,46 @@ class BluetoothPrinterBridgeService : Service() {
       }
     }, HEARTBEAT_INTERVAL_SECONDS, HEARTBEAT_INTERVAL_SECONDS, TimeUnit.SECONDS)
 
-  /** Stores a bounded diagnostic snapshot of each transport read without changing print data. */
-  private fun recordRawPacket(transport: String, data: ByteArray, repliesSent: List<ByteArray>) {
+  private fun writeScannerReplies(
+    output: java.io.OutputStream,
+    outputLock: Any,
+    replies: List<ByteArray>,
+  ): Pair<List<ByteArray>, Exception?> {
+    val written = mutableListOf<ByteArray>()
+    for (reply in replies) {
+      try {
+        synchronized(outputLock) { output.write(reply); output.flush() }
+        written += reply
+      } catch (error: Exception) {
+        return written to error
+      }
+    }
+    return written to null
+  }
+
+  /** Stores raw RX alongside parser classification and only TX replies whose write and flush succeeded. */
+  private fun recordRawPacket(
+    transport: String,
+    data: ByteArray,
+    scan: PrinterCommandStreamScanner.Result,
+    txResult: Pair<List<ByteArray>, Exception?>,
+  ) {
     if (data.isEmpty()) return
-    val isPrintContent = data.size > LARGE_PACKET_THRESHOLD_BYTES
+    val isPrintContent = scan.packetKind == "candidate_data" || scan.packetKind == "mixed"
     val capturedBytes = minOf(data.size, if (isPrintContent) MAX_LARGE_PACKET_PREVIEW_BYTES else MAX_CAPTURED_HEX_BYTES)
     val receivedAt = System.currentTimeMillis()
     val hex = formatHex(data, capturedBytes)
-    val txReplyHex = repliesSent.joinToString(" | ") { reply -> formatHex(reply, reply.size) }
+    val txReplyHex = txResult.first.joinToString(" | ") { reply -> formatHex(reply, reply.size) }
     val packet = JSONObject()
       .put("transport", transport)
       .put("byteCount", data.size)
       .put("hex", hex)
       .put("isPrintContent", isPrintContent)
+      .put("packetKind", scan.packetKind)
+      .put("replyExpected", scan.replyExpected)
       .put("previewByteCount", capturedBytes)
       .put("txReplyHex", txReplyHex)
+      .put("txError", txResult.second?.let { "${it.javaClass.simpleName}:${it.message.orEmpty()}" } ?: "")
       .put("truncated", data.size > capturedBytes)
       .put("receivedAt", receivedAt.toDouble())
       .put("time", SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date(receivedAt)))
@@ -937,23 +904,20 @@ class BluetoothPrinterBridgeService : Service() {
           if (count == 0) continue
           val receivedBytes = buffer.copyOf(count)
           val filtered = streamScanner.consume(receivedBytes)
-          val repliesSent = mutableListOf<ByteArray>()
-          try {
-            filtered.replies.forEach { reply ->
-              synchronized(outputLock) { output.write(reply); output.flush() }
-              repliesSent += reply
-            }
-          } finally {
-            runCatching { recordRawPacket("TCP 9100", receivedBytes, repliesSent) }
-              .onFailure { Log.w(TAG, "Could not save TCP printer hex diagnostics", it) }
-          }
-          if (filtered.awaitingRaster) {
+          val txResult = writeScannerReplies(output, outputLock, filtered.replies)
+          runCatching { recordRawPacket("TCP 9100", receivedBytes, filtered, txResult) }
+            .onFailure { Log.w(TAG, "Could not save TCP printer hex diagnostics", it) }
+          txResult.second?.let { throw IOException("printer_reply_write_failed:${it.message.orEmpty()}", it) }
+          if (filtered.awaitingContinuation) {
             flushFuture?.cancel(false)
             flushFuture = null
           }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
-            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, "TCP 9100", allowIdleFlush = !filtered.awaitingRaster)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, "TCP 9100", allowIdleFlush = !filtered.awaitingContinuation)
+          } else if (!filtered.awaitingContinuation) {
+            flushFuture?.cancel(false)
+            flushFuture = scheduleBufferedJobFlush(jobBuffer, bufferLock, identity, "TCP 9100")
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -1012,23 +976,20 @@ class BluetoothPrinterBridgeService : Service() {
           if (count == 0) continue
           val receivedBytes = buffer.copyOf(count)
           val filtered = streamScanner.consume(receivedBytes)
-          val repliesSent = mutableListOf<ByteArray>()
-          try {
-            filtered.replies.forEach { reply ->
-              synchronized(outputLock) { output.write(reply); output.flush() }
-              repliesSent += reply
-            }
-          } finally {
-            runCatching { recordRawPacket("Bluetooth SPP", receivedBytes, repliesSent) }
-              .onFailure { Log.w(TAG, "Could not save Bluetooth printer hex diagnostics", it) }
-          }
-          if (filtered.awaitingRaster) {
+          val txResult = writeScannerReplies(output, outputLock, filtered.replies)
+          runCatching { recordRawPacket("Bluetooth SPP", receivedBytes, filtered, txResult) }
+            .onFailure { Log.w(TAG, "Could not save Bluetooth hex diagnostics", it) }
+          txResult.second?.let { throw IOException("printer_reply_write_failed:${it.message.orEmpty()}", it) }
+          if (filtered.awaitingContinuation) {
             flushFuture?.cancel(false)
             flushFuture = null
           }
           if (filtered.printData.isNotEmpty()) {
             flushFuture?.cancel(false)
-            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, "Bluetooth SPP", allowIdleFlush = !filtered.awaitingRaster)
+            flushFuture = bufferPrintBytes(filtered.printData, jobBuffer, bufferLock, identity, "Bluetooth SPP", allowIdleFlush = !filtered.awaitingContinuation)
+          } else if (!filtered.awaitingContinuation) {
+            flushFuture?.cancel(false)
+            flushFuture = scheduleBufferedJobFlush(jobBuffer, bufferLock, identity, "Bluetooth SPP")
           }
           prefs(this).edit().putLong(KEY_LAST_CONNECTION_AT, System.currentTimeMillis()).apply()
         }
@@ -1052,6 +1013,12 @@ class BluetoothPrinterBridgeService : Service() {
       buffer.toByteArray().also { buffer.reset() }
     }
     processJob(raw, identity, transport)
+  }
+
+  private fun scheduleBufferedJobFlush(buffer: ByteArrayOutputStream, lock: Any, identity: String, transport: String): ScheduledFuture<*>? {
+    val hasReceiptContent = synchronized(lock) { BluetoothReceiptDecoder.hasReceiptContent(buffer.toByteArray()) }
+    if (!hasReceiptContent) return null
+    return scheduler.schedule({ flushJob(buffer, lock, identity, transport) }, JOB_IDLE_FLUSH_MS, TimeUnit.MILLISECONDS)
   }
 
   private data class RasterPreviewStrip(val width: Int, val height: Int, val pixels: IntArray)
