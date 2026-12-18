@@ -143,7 +143,11 @@ private class PrinterCommandStreamScanner {
         }
         if (commandLength > 0) {
           if (remaining < commandLength) break
-          replies += byteArrayOf(0x37, 0x25, 0x00)
+          replies += if (u8(data[index + 2]) == 0x06) {
+            byteArrayOf(0x37, 0x24, 0x00)
+          } else {
+            byteArrayOf(0x37, 0x25, 0x00)
+          }
           sawControl = true
           index += commandLength
           continue
