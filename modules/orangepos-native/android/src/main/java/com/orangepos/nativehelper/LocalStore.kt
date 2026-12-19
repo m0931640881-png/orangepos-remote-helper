@@ -1144,10 +1144,10 @@ internal class LocalStore(private val context: Context) {
   fun engineerConfig(): JSONObject = synchronized(lock) {
     val config = obj("engineer_config")
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
-    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword")
+    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "testEcpayHashKey", "testEcpayHashIV", "testAmegoAppKey", "testMofQrAesKey", "smtpPassword")
     secretFields.forEach { name -> if (encrypted.has(name)) config.put(name, runCatching { SecretVault.decrypt(encrypted.optString(name)) }.getOrDefault("")) else if (!config.has(name)) config.put(name, "") }
-    for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "amegoSellerTaxId", "invoicePrefix", "invoiceNextNumber", "invoiceRemaining", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
-      if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpPort" -> 465; "smtpUseTls" -> true; "invoiceRemaining" -> -1; else -> "" })
+    for (key in listOf("invoiceProvider", "invoiceEnvironment", "ecpayMerchantId", "amegoSellerTaxId", "invoicePrefix", "invoiceNextNumber", "invoiceRemaining", "testEcpayMerchantId", "testAmegoSellerTaxId", "testInvoicePrefix", "testInvoiceNextNumber", "testInvoiceRemaining", "invoiceAutoIssue", "bossEmail", "closingSendTime", "smtpHost", "smtpPort", "smtpUser", "smtpUseTls", "businessLicenseCode")) {
+      if (!config.has(key)) config.put(key, when (key) { "invoiceProvider" -> "amego"; "invoiceEnvironment" -> "test"; "invoiceAutoIssue" -> false; "smtpPort" -> 465; "smtpUseTls" -> true; "invoiceRemaining", "testInvoiceRemaining" -> -1; else -> "" })
     }
     if (!config.has("printerModuleEnabled")) config.put("printerModuleEnabled", true)
     if (!config.has("invoiceModuleEnabled")) config.put("invoiceModuleEnabled", true)
@@ -1160,6 +1160,10 @@ internal class LocalStore(private val context: Context) {
     if (!config.has("autoOpenDeliveryOrderDetails")) config.put("autoOpenDeliveryOrderDetails", true)
     if (!config.has("uberCommissionRate")) config.put("uberCommissionRate", 32.0)
     if (!config.has("foodpandaCommissionRate")) config.put("foodpandaCommissionRate", 32.0)
+    if (!config.has("dualSafOrderEnabled")) config.put("dualSafOrderEnabled", true)
+    if (!config.has("dualWifiOrderEnabled")) config.put("dualWifiOrderEnabled", true)
+    if (!config.has("lanPosHostPort")) config.put("lanPosHostPort", 8899)
+    config.put("lanPosHostPort", config.optInt("lanPosHostPort", 8899).coerceIn(1, 65535))
     val modes = config.optJSONObject("modes") ?: JSONObject()
     if (!modes.has("single") && !modes.has("dual") && !modes.has("uber") && !modes.has("foodpanda")) {
       modes.put("single", config.optString("operationMode") == "single")
@@ -1191,7 +1195,7 @@ internal class LocalStore(private val context: Context) {
     for ((key, defaultValue) in listOf("printerModuleEnabled" to true, "invoiceModuleEnabled" to true, "reconciliationModuleEnabled" to true, "stealthModeEnabled" to false)) {
       if (!saved.has(key)) saved.put(key, currentConfig.optBoolean(key, defaultValue))
     }
-    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "smtpPassword")
+    val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "testEcpayHashKey", "testEcpayHashIV", "testAmegoAppKey", "testMofQrAesKey", "smtpPassword")
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
     secretFields.forEach { name ->
       val value = saved.optString(name, "")
@@ -1202,6 +1206,11 @@ internal class LocalStore(private val context: Context) {
     if (saved.optString("invoiceEnvironment") !in setOf("test", "production")) throw IllegalArgumentException("invoiceEnvironment must be test or production")
     val remaining = saved.optInt("invoiceRemaining", -1)
     if (remaining < -1) throw IllegalArgumentException("invoiceRemaining must be -1 or greater")
+    if (!saved.has("dualSafOrderEnabled")) saved.put("dualSafOrderEnabled", currentConfig.optBoolean("dualSafOrderEnabled", true))
+    if (!saved.has("dualWifiOrderEnabled")) saved.put("dualWifiOrderEnabled", currentConfig.optBoolean("dualWifiOrderEnabled", true))
+    if (!saved.has("lanPosHostPort")) saved.put("lanPosHostPort", currentConfig.optInt("lanPosHostPort", 8899))
+    val hostPort = saved.optInt("lanPosHostPort", 8899)
+    if (hostPort !in 1..65535) throw IllegalArgumentException("lanPosHostPort must be between 1 and 65535")
     if (saved.optString("redirectServerUrl").isBlank()) saved.put("redirectServerUrl", "https://orangepos.m0931640881.workers.dev")
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")

@@ -37,6 +37,7 @@ internal object LanPosSync {
 
   private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
   fun enabled(context: Context): Boolean = LocalStore(context.applicationContext).engineerConfig().optBoolean("lanPosEnabled", false)
+  fun hostPort(context: Context): Int = LocalStore(context.applicationContext).engineerConfig().optInt("lanPosHostPort", 8899).coerceIn(1, 65535)
   fun rememberedHost(context: Context): String = prefs(context).getString(HOST_KEY, "")?.takeIf(::isPrivateIpv4).orEmpty()
   fun setHost(context: Context, host: String): Boolean {
     val value = host.trim()
@@ -51,6 +52,9 @@ internal object LanPosSync {
     return mapOf(
       "enabled" to enabled(context),
       "hostIp" to rememberedHost(context),
+      "hostPort" to hostPort(context),
+      "safAccess" to SafSync.hasAccess(context),
+      "wifiOrderEnabled" to LocalStore(context.applicationContext).engineerConfig().optBoolean("dualWifiOrderEnabled", true),
       "status" to (p.getString(STATUS_KEY, "not_configured") ?: "not_configured"),
       "lastSyncAt" to (p.getString(LAST_SYNC_KEY, "") ?: ""),
       "scanning" to scanning.get(),
@@ -72,7 +76,8 @@ internal object LanPosSync {
         val executor = Executors.newFixedThreadPool(96)
         try {
           val completion: CompletionService<Pair<String, JSONObject?>> = ExecutorCompletionService(executor)
-          ips.forEach { ip -> completion.submit(Callable { ip to readMenu(ip, 350, 350) }) }
+          val port = hostPort(app)
+          ips.forEach { ip -> completion.submit(Callable { ip to readMenu(ip, port, 350, 350) }) }
           val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2400)
           var remaining = ips.size
           while (remaining > 0 && System.nanoTime() < deadline) {
@@ -112,7 +117,7 @@ internal object LanPosSync {
         startScan(app)
         return false
       }
-      val menu = readMenu(host, 650, 750)
+      val menu = readMenu(host, hostPort(app), 650, 750)
       if (menu == null) {
         val count = prefs(app).getInt(FAILURES_KEY, 0) + 1
         prefs(app).edit().putInt(FAILURES_KEY, count).putString(STATUS_KEY, "connection_failed").apply()
@@ -138,7 +143,7 @@ internal object LanPosSync {
     return dispatchIncomingOrder(context, order)
   }
 
-  /** Dispatch through loopback, the remembered LAN host, and the SAF inbox in parallel. */
+  /** Dispatch only through the independently enabled Wi-Fi HTTP and/or SAF order channels. */
   fun dispatchIncomingOrder(context: Context, order: JSONObject): Boolean {
     val app = context.applicationContext
     if (!LocalStore(app).dualModeEnabled()) return false
@@ -152,19 +157,31 @@ internal object LanPosSync {
     val copy = runCatching { JSONObject(order.toString()) }.getOrNull() ?: return
     orderQueueExecutor.execute {
       if (!dispatchIncomingOrder(app, copy)) {
-        Log.e(TAG, "Queued unified order ${copy.optString("id")} failed on both HTTP and SAF channels")
+        Log.e(TAG, "Queued unified order ${copy.optString("id")} failed on all enabled order channels")
       }
     }
   }
 
   private fun dispatchCanonicalOrder(context: Context, canonical: JSONObject): Boolean {
     val app = context.applicationContext
-    val targets = linkedSetOf("127.0.0.1")
-    rememberedHost(app).takeIf { it.isNotBlank() }?.let(targets::add)
+    val config = LocalStore(app).engineerConfig()
+    val safEnabled = config.optBoolean("dualSafOrderEnabled", true)
+    val wifiEnabled = config.optBoolean("dualWifiOrderEnabled", true)
+    if (!safEnabled && !wifiEnabled) {
+      Log.i(TAG, "Unified order ${canonical.optString("id")} dispatch skipped: both order channels are disabled")
+      return false
+    }
+    val targets = if (wifiEnabled) linkedSetOf("127.0.0.1").apply {
+      rememberedHost(app).takeIf { it.isNotBlank() }?.let(::add)
+    } else linkedSetOf()
     val completion: CompletionService<Pair<String, Boolean>> = ExecutorCompletionService(orderIoExecutor)
-    var remaining = 1 + targets.size
-    completion.submit(Callable { "SAF" to SafSync.writeIncomingOrder(app, canonical) })
+    var remaining = 0
+    if (safEnabled) {
+      remaining++
+      completion.submit(Callable { "SAF" to SafSync.writeIncomingOrder(app, canonical) })
+    }
     targets.forEach { host ->
+      remaining++
       completion.submit(Callable {
         host to postJson(app, host, ORDER_PATH, canonical, includeOrderAuth = true, allowLoopback = host == "127.0.0.1", connectMs = 600, readMs = 1000)
       })
@@ -205,9 +222,9 @@ internal object LanPosSync {
     LocalStore(context).saveMenu(canonical)
   }
 
-  private fun readMenu(host: String, connectMs: Int, readMs: Int): JSONObject? {
+  private fun readMenu(host: String, port: Int, connectMs: Int, readMs: Int): JSONObject? {
     if (!isPrivateIpv4(host)) return null
-    val connection = (URL("http://$host:8899/api/lan/menu-sync").openConnection() as HttpURLConnection).apply {
+    val connection = (URL("http://$host:$port/api/lan/menu-sync").openConnection() as HttpURLConnection).apply {
       requestMethod = "GET"
       connectTimeout = connectMs
       readTimeout = readMs
@@ -241,13 +258,14 @@ internal object LanPosSync {
     host: String,
     path: String,
     body: JSONObject,
+    port: Int = hostPort(context),
     includeOrderAuth: Boolean = false,
     allowLoopback: Boolean = false,
     connectMs: Int = 1200,
     readMs: Int = 1800,
   ): Boolean {
     if (!isPrivateIpv4(host) && !(allowLoopback && host == "127.0.0.1")) return false
-    val connection = (URL("http://$host:8899$path").openConnection() as HttpURLConnection).apply {
+    val connection = (URL("http://$host:$port$path").openConnection() as HttpURLConnection).apply {
       requestMethod = "POST"
       connectTimeout = connectMs
       readTimeout = readMs

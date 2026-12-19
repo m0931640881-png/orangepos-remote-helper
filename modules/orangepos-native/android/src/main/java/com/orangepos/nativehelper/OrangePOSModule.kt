@@ -192,6 +192,9 @@ class OrangePOSModule : Module() {
       if (!json.has("stealthModeEnabled")) json.put("stealthModeEnabled", safeStealthModeEnabled(context))
       val configuredHost = json.optString("lanPosHostIp", "").trim()
       if (configuredHost.isNotBlank() && !LanPosSync.setHost(context, configuredHost)) throw IllegalArgumentException("lan_pos_ip_must_be_private_ipv4")
+      val hostPort = json.optInt("lanPosHostPort", 8899)
+      if (hostPort !in 1..65535) throw IllegalArgumentException("lan_pos_port_must_be_between_1_and_65535")
+      json.put("lanPosHostPort", hostPort)
       LocalStore(context).saveEngineerConfig(json)
       val stealthModeEnabled = runCatching { json.optBoolean("stealthModeEnabled", false) }.getOrDefault(false)
       applyLauncherIconVisibility(context, stealthModeEnabled)
@@ -212,6 +215,7 @@ class OrangePOSModule : Module() {
       result["folderUri"] = SafSync.folderUri(context)?.toString() ?: ""
       result["backupFolderUri"] = UsbBackupRestore.folderUri(context)?.toString() ?: ""
       result["lanPosHostIp"] = LanPosSync.rememberedHost(context)
+      result["lanPosHostPort"] = LanPosSync.hostPort(context)
       result["lanPosStatus"] = LanPosSync.status(context)
       result["latestTunnelUrl"] = OrangePOSServerService.latestTunnelUrl
       result["tunnelReportStatus"] = OrangePOSServerService.tunnelReportStatus

@@ -21,6 +21,20 @@ internal object EInvoiceService {
   private const val PREFS = "orangepos_remote_helper"
   private const val LEDGER = "invoice_issue_ledger"
 
+  private fun configForEnvironment(config: JSONObject, env: String): JSONObject {
+    val active = JSONObject(config.toString())
+    if (env == "test") {
+      listOf(
+        "ecpayMerchantId" to "testEcpayMerchantId", "ecpayHashKey" to "testEcpayHashKey", "ecpayHashIV" to "testEcpayHashIV",
+        "amegoSellerTaxId" to "testAmegoSellerTaxId", "amegoAppKey" to "testAmegoAppKey", "mofQrAesKey" to "testMofQrAesKey",
+        "invoicePrefix" to "testInvoicePrefix", "invoiceNextNumber" to "testInvoiceNextNumber",
+      ).forEach { (activeKey, testKey) -> active.put(activeKey, config.optString(testKey, "")) }
+      active.put("invoiceRemaining", config.optInt("testInvoiceRemaining", -1))
+    }
+    active.put("invoiceEnvironment", env)
+    return active
+  }
+
   fun issueIfEnabled(context: Context, order: JSONObject): JSONObject {
     if (order.optBoolean("reprintFlag") || order.optBoolean("historicalReprint") || order.optBoolean("isHistoricalOrder")) {
       return JSONObject(order.toString()).put("invoiceStatus", "skipped_historical_reprint")
@@ -32,6 +46,7 @@ internal object EInvoiceService {
     if (!config.optBoolean("invoiceModuleEnabled", true) || !config.optBoolean("invoiceAutoIssue", false)) return JSONObject(order.toString())
     val provider = config.optString("invoiceProvider", "amego")
     val env = config.optString("invoiceEnvironment", "test")
+    val activeConfig = configForEnvironment(config, env)
     val ledger = readLedger(prefs)
     val id = order.optString("id")
     val previous = ledger.optJSONObject(id)
@@ -40,8 +55,8 @@ internal object EInvoiceService {
         .put("invoiceError", previous.optString("message", ""))
         .put("invoice", previous.optJSONObject("invoice") ?: JSONObject.NULL)
     }
-    val credsOk = if (provider == "ecpay") listOf("ecpayMerchantId", "ecpayHashKey", "ecpayHashIV").all { config.optString(it).isNotBlank() }
-      else listOf("amegoSellerTaxId", "amegoAppKey").all { config.optString(it).isNotBlank() }
+    val credsOk = if (provider == "ecpay") listOf("ecpayMerchantId", "ecpayHashKey", "ecpayHashIV").all { activeConfig.optString(it).isNotBlank() }
+      else listOf("amegoSellerTaxId", "amegoAppKey").all { activeConfig.optString(it).isNotBlank() }
     if (!credsOk) return JSONObject(order.toString()).put("invoiceStatus", "disabled").put("invoiceError", "電子發票憑證未完整設定；未呼叫供應商。")
     val deliveryOrder = order.optString("serviceMode") == "delivery"
     val amountAvailable = order.optBoolean("amountAvailable", !order.optBoolean("totalEstimated", false))
@@ -49,29 +64,34 @@ internal object EInvoiceService {
       return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送畫面未提供可用總額，未開立電子發票。")
     }
     if (order.optDouble("total", 0.0) <= 0 || order.optJSONArray("items")?.length() == 0) return ledgerResult(order, ledger, id, "rejected", "訂單沒有有效品項或金額。", null, prefs)
-    ledger.put(id, JSONObject().put("status", "processing").put("startedAt", Instant.now().toString()).put("provider", provider))
+    ledger.put(id, JSONObject().put("status", "processing").put("startedAt", Instant.now().toString()).put("provider", provider).put("environment", env))
     prefs.edit().putString(LEDGER, ledger.toString()).commit()
     return try {
-      val response = if (provider == "ecpay") issueEcpay(order, config, env) else issueAmego(order, config)
+      val response = if (provider == "ecpay") issueEcpay(order, activeConfig, env) else issueAmego(order, activeConfig)
       val invoice = JSONObject(response.toString()).put("provider", provider).put("issuedAt", response.optString("issuedAt", Instant.now().toString()))
-      val remaining = response.optInt("remainingInvoiceCount", config.optInt("invoiceRemaining", -1))
-      if (remaining >= 0) { invoice.put("remainingInvoiceCount", remaining); config.put("invoiceRemaining", remaining) }
+      val remaining = response.optInt("remainingInvoiceCount", activeConfig.optInt("invoiceRemaining", -1))
+      if (remaining >= 0) {
+        invoice.put("remainingInvoiceCount", remaining)
+        config.put(if (env == "test") "testInvoiceRemaining" else "invoiceRemaining", remaining)
+      }
       val invoiceNumber = invoice.optString("invoiceNumber")
       val numberMatch = Regex("^([A-Za-z]{2})(\\d+)$").matchEntire(invoiceNumber)
       if (numberMatch != null) {
-        config.put("invoicePrefix", numberMatch.groupValues[1].uppercase(java.util.Locale.ROOT))
-        config.put("invoiceNextNumber", (numberMatch.groupValues[2].toLongOrNull()?.plus(1L) ?: 0L).toString().takeIf { it != "0" } ?: numberMatch.groupValues[2])
+        val prefixKey = if (env == "test") "testInvoicePrefix" else "invoicePrefix"
+        val nextNumberKey = if (env == "test") "testInvoiceNextNumber" else "invoiceNextNumber"
+        config.put(prefixKey, numberMatch.groupValues[1].uppercase(java.util.Locale.ROOT))
+        config.put(nextNumberKey, (numberMatch.groupValues[2].toLongOrNull()?.plus(1L) ?: 0L).toString().takeIf { it != "0" } ?: numberMatch.groupValues[2])
       }
       if (remaining >= 0 || numberMatch != null) store.saveEngineerConfig(config)
-      ledger.put(id, JSONObject().put("status", "issued").put("provider", provider).put("invoice", invoice).put("issuedAt", Instant.now().toString()))
+      ledger.put(id, JSONObject().put("status", "issued").put("provider", provider).put("environment", env).put("invoice", invoice).put("issuedAt", Instant.now().toString()))
       prefs.edit().putString(LEDGER, ledger.toString()).commit()
       JSONObject(order.toString()).put("invoiceStatus", "issued").put("invoice", invoice)
     } catch (e: ProviderRejected) {
-      ledger.put(id, JSONObject().put("status", "rejected").put("provider", provider).put("message", e.message ?: "服務商拒絕").put("updatedAt", Instant.now().toString()))
+      ledger.put(id, JSONObject().put("status", "rejected").put("provider", provider).put("environment", env).put("message", e.message ?: "服務商拒絕").put("updatedAt", Instant.now().toString()))
       prefs.edit().putString(LEDGER, ledger.toString()).commit()
       JSONObject(order.toString()).put("invoiceStatus", "rejected").put("invoiceError", e.message ?: "服務商拒絕")
     } catch (e: Exception) {
-      ledger.put(id, JSONObject().put("status", "unknown").put("provider", provider).put("message", "開票結果不明；請先向服務商查詢，不得盲目重送。 ${e.message ?: ""}").put("updatedAt", Instant.now().toString()))
+      ledger.put(id, JSONObject().put("status", "unknown").put("provider", provider).put("environment", env).put("message", "開票結果不明；請先向服務商查詢，不得盲目重送。 ${e.message ?: ""}").put("updatedAt", Instant.now().toString()))
       prefs.edit().putString(LEDGER, ledger.toString()).commit()
       JSONObject(order.toString()).put("invoiceStatus", "unknown").put("invoiceError", "開票結果不明；請先向服務商查詢，不得盲目重送。")
     }
@@ -87,8 +107,10 @@ internal object EInvoiceService {
     record.put("status", "voiding"); prefs.edit().putString(LEDGER, ledger.toString()).commit()
     return try {
       val provider = record.optString("provider", config.optString("invoiceProvider", "amego"))
-      if (provider == "ecpay") voidEcpay(invoice, config, config.optString("invoiceEnvironment", "test"), reason)
-      else voidAmego(invoice, config, reason)
+      val env = record.optString("environment", config.optString("invoiceEnvironment", "test"))
+      val activeConfig = configForEnvironment(config, env)
+      if (provider == "ecpay") voidEcpay(invoice, activeConfig, env, reason)
+      else voidAmego(invoice, activeConfig, reason)
       record.put("status", "voided").put("voidedAt", Instant.now().toString()); prefs.edit().putString(LEDGER, ledger.toString()).commit()
       JSONObject().put("ok", true).put("invoiceStatus", "voided")
     } catch (e: Exception) {
@@ -100,7 +122,7 @@ internal object EInvoiceService {
 
   fun quotaWarnings(context: Context): JSONObject {
     val config = LocalStore(context).engineerConfig()
-    val remaining = config.optInt("invoiceRemaining", -1)
+    val remaining = if (config.optString("invoiceEnvironment", "test") == "test") config.optInt("testInvoiceRemaining", -1) else config.optInt("invoiceRemaining", -1)
     val month = java.time.LocalDate.now(ZoneId.of("Asia/Taipei")).monthValue
     val day = java.time.LocalDate.now(ZoneId.of("Asia/Taipei")).dayOfMonth
     val biMonthEnd = month % 2 == 0 && day in 25..30

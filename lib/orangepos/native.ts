@@ -108,12 +108,16 @@ export type EngineerConfig = {
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;
   ecpayMerchantId?: string; ecpayHashKey?: string; ecpayHashIV?: string; amegoSellerTaxId?: string; amegoAppKey?: string;
+  testEcpayMerchantId?: string; testEcpayHashKey?: string; testEcpayHashIV?: string; testAmegoSellerTaxId?: string; testAmegoAppKey?: string;
+  testMofQrAesKey?: string; testInvoicePrefix?: string; testInvoiceNextNumber?: string; testInvoiceRemaining?: number;
   mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
   bossEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
   businessLicenseCode?: string;
   operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; activated?: boolean;
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
-  lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosStatus?: { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
+  lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosHostPort?: number;
+  dualSafOrderEnabled?: boolean; dualWifiOrderEnabled?: boolean;
+  lanPosStatus?: { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
 };
 export type LicenseStatus = { machineCode: string; trialStartedAt: string; trialEndsAt: string; trialDaysRemaining: number; licensed: boolean; valid: boolean };
 export type DeliveryReportRow = {
@@ -180,8 +184,8 @@ type NativeOrangePOS = {
   exportBackupToUsb(): BackupResult;
   restoreBackupFromUsb(): BackupResult;
   testSharedFolder(): FolderTestResult;
-  scanLanPosHost(): { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
-  getLanPosStatus(): { enabled?: boolean; hostIp?: string; status?: string; lastSyncAt?: string; scanning?: boolean };
+  scanLanPosHost(): { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
+  getLanPosStatus(): { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
   saveEngineerConfig(config: EngineerConfig): { saved: boolean; hasTunnelToken: boolean };
   previewOrderSound(sound: string): boolean;
   previewDeliveryTestAlert(): boolean;
