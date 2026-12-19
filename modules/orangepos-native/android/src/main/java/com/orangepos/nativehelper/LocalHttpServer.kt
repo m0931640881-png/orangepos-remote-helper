@@ -268,7 +268,10 @@ internal class LocalHttpServer(private val context: Context) {
   }
 
   private fun staticAsset(path: String): Pair<String, String>? {
-    val asset = when (path) { "/", "/index.html" -> "index.html"; "/hq-orangepos", "/hq-orangepos/" -> "hq-orangepos.html"; "/hq-monitor.html" -> "hq-monitor.html"; else -> return null }
+    val storeId = store.engineerConfig().optString("storeId").trim()
+    val isConfiguredStoreRoot = storeId.matches(Regex("[A-Za-z0-9_-]{1,80}")) && path in setOf("/$storeId", "/$storeId/")
+    val assetPath = if (isConfiguredStoreRoot) "/" else path
+    val asset = when (assetPath) { "/", "/index.html" -> "index.html"; "/hq-orangepos", "/hq-orangepos/" -> "hq-orangepos.html"; "/hq-monitor.html" -> "hq-monitor.html"; else -> return null }
     return try { context.assets.open("web/$asset").bufferedReader().use { ("text/html; charset=utf-8" to it.readText()) } } catch (_: Exception) { "text/html; charset=utf-8" to fallbackPage(asset) }
   }
   private fun fallbackPage(file: String) = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><title>OrangePOS</title><body><h1>OrangePOS Remote Helper</h1><p>Missing bundled page: ${file.replace("<", "")}</p></body></html>"

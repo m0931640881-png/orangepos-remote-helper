@@ -487,6 +487,18 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   }
 
   private fun persistCompleteOrder(platform: String, candidate: Parsed, lines: List<ScreenLine>, forceReprint: Boolean = false) {
+    if (platform == "uber") {
+      val expectedCount = expectedItemCounts[candidate.orderId.uppercase(Locale.ROOT)]
+        ?: findExpectedItemCountInDetail(lines, candidate.orderId)
+      val capturedCount = totalItemUnits(candidate.items)
+      if (expectedCount == null || expectedCount <= 0 || capturedCount != expectedCount) {
+        val message = "單號 ${candidate.orderId.takeLast(5)}：商品數量校驗失敗（讀到 $capturedCount 件／表頭 ${expectedCount ?: 0} 件），為避免錯單已阻止列印。"
+        Log.w(TAG, "Refusing to print Uber order ${candidate.orderId}: captured $capturedCount units; expected ${expectedCount ?: 0}")
+        if (forceReprint || manualCaptureActive) finishManualCapture(message, fallbackToHistory = false)
+        else Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        return
+      }
+    }
     val rawNodes = JSONArray()
     val historicalReprint = forceReprint || candidate.historicalReprint
     if (historicalReprint) {
@@ -1505,8 +1517,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
   private fun findOrderId(platform: String, lines: List<ScreenLine>): String? {
     val searchableLines = if (platform == "uber") lines.filterNot { isUberCaptureNoise(it.text) } else lines
-    val hashPattern = if (platform == "uber") Regex("#\\s*([A-Z0-9]{4,6})\\b", RegexOption.IGNORE_CASE) else Regex("#\\s*([0-9]{4,6})\\b")
-    val bulletPattern = Regex("[•·]\\s*([A-Z0-9]{4,6})\\b", RegexOption.IGNORE_CASE)
+    val hashPattern = if (platform == "uber") Regex("#\\s*([A-Z0-9]{5})\\b", RegexOption.IGNORE_CASE) else Regex("#\\s*([0-9]{4,6})\\b")
+    val bulletPattern = if (platform == "uber") Regex("[•·]\\s*([A-Z0-9]{5})\\b", RegexOption.IGNORE_CASE)
+      else Regex("[•·]\\s*([A-Z0-9]{4,6})\\b", RegexOption.IGNORE_CASE)
+    val standaloneIdPattern = if (platform == "uber") Regex("[A-Z0-9]{5}") else Regex("[A-Z0-9]{4,6}")
     for (line in searchableLines) {
       bulletPattern.find(line.text)?.groupValues?.getOrNull(1)?.let { return it.uppercase(Locale.ROOT) }
     }
@@ -1516,7 +1530,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val topLimit = (searchableLines.minOfOrNull { it.top } ?: return null) + STANDALONE_ID_TOP_BAND_PX
     return searchableLines.asSequence().filter { it.top <= topLimit }
       .map { it.text.trim().uppercase(Locale.ROOT) }
-      .firstOrNull { it.matches(Regex("[A-Z0-9]{4,6}")) && it !in RESERVED_TOP_LABELS }
+      .firstOrNull { standaloneIdPattern.matches(it) && it !in RESERVED_TOP_LABELS }
   }
 
   private fun rawTextSnippet(lines: List<ScreenLine>): String {
@@ -1768,6 +1782,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val combined = lines.joinToString("\n") { it.text }
     val orderId = findOrderId(platform, lines) ?: activeScanOrderId
     if (orderId.isBlank()) return null
+    if (platform == "uber" && !orderId.uppercase(Locale.ROOT).matches(Regex("[A-Z0-9]{5}"))) return null
     if (isNonOrderScreen(combined)) return null
     val historicalReprint = HISTORICAL_STATUS_PATTERN.containsMatchIn(combined)
     val cutleryRequired = detectCutleryRequirement(combined)
@@ -1779,6 +1794,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val trailingItemPrice = Regex("""\s+(?:NT\s*)?\$\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*$""", RegexOption.IGNORE_CASE)
     val items = JSONArray()
     var lastItem: JSONObject? = null
+    var lastItemContentTop: Int? = null
     var pendingModifierGroup: String? = null
     var noteParts = mutableListOf<String>()
     var awaitingNoteText = false
@@ -1786,7 +1802,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     var splitQuantityPending: Int? = null
     var splitQuantityPendingTop: Int? = null
 
-    fun appendItem(quantity: Int, name: String, left: Int): Boolean {
+    fun appendItem(quantity: Int, name: String, left: Int, top: Int): Boolean {
       val normalizedName = name.replace(trailingItemPrice, "").trim()
       if (quantity <= 0 || normalizedName.isBlank() || normalizedName.length > 120 || isDeliveryUiNoise(normalizedName)) return false
       val item = JSONObject().put("id", "delivery-${items.length()}").put("productId", "delivery-${items.length()}")
@@ -1794,6 +1810,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         .put("customizations", JSONArray()).put("choices", JSONArray()).put("modifiers", JSONArray())
       items.put(item)
       lastItem = item
+      lastItemContentTop = top
       pendingModifierGroup = null
       awaitingNoteText = false
       awaitingNoteGroup = ""
@@ -1816,6 +1833,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       item.getJSONArray("choices").put(JSONObject(customization.toString()))
       item.getJSONArray("modifiers").put(JSONObject().put("group", normalizedGroup).put("name", normalizedName)
         .put("left", line.left).put("top", line.top))
+      lastItemContentTop = line.top
     }
 
     lines.forEach { line ->
@@ -1848,7 +1866,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         val isStructuralText = feeTerms.any { lower.contains(it) } ||
           listOf("備註", "note", "special request", "餐具", "cutlery", "utensil", "🍴").any { lower.contains(it) }
         if (!isStructuralText && !normalized.matches(Regex("[#•·\\d\\s.,:/-]+"))) {
-          appendItem(splitQuantityPending!!, normalized, line.left)
+          appendItem(splitQuantityPending!!, normalized, line.left, line.top)
           splitQuantityPending = null
           splitQuantityPendingTop = null
           return@forEach
@@ -1890,7 +1908,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         val match = prefix ?: suffix!!
         val quantity = (if (prefix != null) match.groupValues[1] else match.groupValues[2]).toIntOrNull() ?: return@forEach
         val name = (if (prefix != null) match.groupValues[2] else match.groupValues[1]).trim()
-        appendItem(quantity, name, line.left)
+        appendItem(quantity, name, line.left, line.top)
         return@forEach
       }
       val quotedNote = extractQuotedDeliveryNote(normalized)
@@ -1911,15 +1929,24 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         appendModifier(pendingModifierGroup!!, normalized, line)
         return@forEach
       }
-      if (lastItem != null && looksLikeModifier(normalized)) {
+      val isNearbyStandaloneUberNote = platform == "uber" && lastItem != null &&
+        lastItemContentTop?.let { line.top >= it && line.top - it <= ITEM_COUNT_NEARBY_PX } == true &&
+        normalized.length <= 1500 && !ITEM_COUNT_PATTERN.containsMatchIn(normalized) &&
+        !ORDER_LEVEL_NOTE_PATTERN.containsMatchIn(normalized) && !isMoneyOnlyLine(normalized) &&
+        !isDeliveryCountMetadata(normalized) && !feeTerms.any { lower.contains(it) } &&
+        !Regex("(?:NT\\s*)?\\$\\s*[0-9]", RegexOption.IGNORE_CASE).containsMatchIn(normalized) &&
+        !itemPrefix.matches(normalized) && !itemSuffix.matches(normalized) && !quantityOnly.matches(normalized) &&
+        !isModifierGroupHeader(normalized) && !normalized.matches(Regex("[#•·\\d\\s.,:/-]+"))
+      if (lastItem != null && (looksLikeModifier(normalized) || isNearbyStandaloneUberNote)) {
         val labelValue = normalized.split(Regex("[:：]"), limit = 2)
-        if (labelValue.size == 2) appendModifier(labelValue[0], labelValue[1], line)
+        if (isNearbyStandaloneUberNote && !looksLikeModifier(normalized)) appendModifier("商品備註", normalized, line)
+        else if (labelValue.size == 2) appendModifier(labelValue[0], labelValue[1], line)
         else appendModifier("", normalized, line)
       }
     }
     if (items.length() == 0) return null
 
-    val displayedTotal = extractBottomAmount(lines)
+    val displayedTotal = extractBottomAmount(lines, allowSubtotalFallback = platform != "uber")
     val amountAvailable = displayedTotal != null
     val total = displayedTotal ?: 0.0
     val totalEstimated = !amountAvailable
@@ -1935,8 +1962,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     return Parsed(orderId, total, items, json, totalEstimated, amountAvailable, historicalReprint)
   }
 
-  /** Prefer the last visible grand-total row; only use subtotal when no total row is exposed. */
-  private fun extractBottomAmount(lines: List<ScreenLine>): Double? {
+  /** Prefer the last visible grand-total row; subtotal fallback is caller-controlled. */
+  private fun extractBottomAmount(lines: List<ScreenLine>, allowSubtotalFallback: Boolean = true): Double? {
     val grandTotal = Regex("訂單總額|訂單金額|總計|應收|order\\s*total|(?<!sub)\\btotal\\b", RegexOption.IGNORE_CASE)
     val subtotal = Regex("訂單小計|小計|sub\\s*total|\\bsubtotal\\b", RegexOption.IGNORE_CASE)
     val amount = Regex("(?:NT\\s*)?\\$?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
@@ -1969,7 +1996,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       return rows
     }
 
-    return findRows(grandTotal).lastOrNull()?.second ?: findRows(subtotal).lastOrNull()?.second
+    val total = findRows(grandTotal).lastOrNull()?.second
+    return total ?: if (allowSubtotalFallback) findRows(subtotal).lastOrNull()?.second else null
   }
 
   private fun isNonOrderScreen(text: String): Boolean {
@@ -1978,7 +2006,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   }
 
   private fun isDeliveryUiNoise(text: String): Boolean =
-    Regex("取得協助|get\\s+help|help\\s+center|評分期限已過|取餐後|(?:外送員|配送員).{0,12}(?:評分|評價)|\\d+\\s*筆\\s*訂單|rate\\s+(?:your\\s+)?(?:courier|delivery)|leave\\s+(?:a\\s+)?rating|how\\s+was\\s+(?:your\\s+)?order", RegexOption.IGNORE_CASE)
+    Regex("未接受|您並未接受此訂單|不會獲得這筆訂單的費用|過去曾訂購|取得協助|get\\s+help|help\\s+center|評分期限已過|取餐後|(?:外送員|配送員).{0,12}(?:評分|評價)|\\d+\\s*筆\\s*訂單|rate\\s+(?:your\\s+)?(?:courier|delivery)|leave\\s+(?:a\\s+)?rating|how\\s+was\\s+(?:your\\s+)?order", RegexOption.IGNORE_CASE)
       .containsMatchIn(text.trim())
 
   private fun isUberCourierMapNoise(text: String): Boolean =
