@@ -1,0 +1,9 @@
+name = "orangepos"
+main = "worker.js"
+account_id = "016e372a316075efb3db950d84582e1b"
+compatibility_date = "2026-12-12"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "ROUTES_KV"
+id = "4400699653e8427a8fe28947d3c39fb1"
