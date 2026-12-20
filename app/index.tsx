@@ -29,7 +29,10 @@ import { MenuManagementModal } from "@/app/menu-management-modal";
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
 const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
-const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev";
+const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.7";
+const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
+const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
 type EngineerModuleKey = "single" | "dual" | "uber" | "foodpanda" | "printer" | "invoice" | "reconciliation" | "stealth";
 type EngineerModuleSelection = Record<EngineerModuleKey, boolean>;
@@ -1518,7 +1521,7 @@ export default function HomeScreen() {
         <FixedLinksCard status={tunnelReportStatus} message={tunnelReportMessage} reconnecting={tunnelReconnectBusy} onReconnect={() => void reconnectTunnel()} />
         <View style={styles.sectionHeading}><Text style={styles.sectionTitle}>{operationMode === "dual" ? "已轉發至主機・今日訂單明細" : "今日訂單明細"}</Text>{pendingCount ? <View style={styles.badge}><Text style={styles.badgeText}>待確認 {pendingCount}</Text></View> : null}</View>
         {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onNotify={() => void changeOrderStatus(order.id, "ready")} onDelete={() => deleteOrder(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
-        <Text style={styles.footer}>橘點遠端接單助手・本機資料模式</Text>
+        <Text style={styles.footer}>橘點遠端接單助手 v{APP_VERSION}・Build {APP_BUILD_NUMBER}・編譯 {APP_BUILD_TIME_TAIPEI}（台北）</Text>
       </ScrollView>
       <Modal visible={showEngineerAuth} transparent animationType="fade" onRequestClose={() => setShowEngineerAuth(false)}>
         <View style={styles.modalShade}><View style={styles.modalCard}><Text style={styles.modalTitle}>工程師驗證</Text><Text style={styles.modalText}>請輸入工程師密碼以繼續。</Text><TextInput value={engineerPassword} onChangeText={setEngineerPassword} secureTextEntry keyboardType="number-pad" style={styles.input} placeholder="工程師密碼" /><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => setShowEngineerAuth(false)}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={authorizeEngineer}><Text style={styles.primaryButtonText}>驗證</Text></Pressable></View></View></View>

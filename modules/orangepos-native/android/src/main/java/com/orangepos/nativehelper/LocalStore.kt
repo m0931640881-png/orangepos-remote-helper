@@ -16,6 +16,7 @@ internal class LocalStore(private val context: Context) {
   companion object {
     private val processLock = Any()
     private const val MAX_DELIVERY_NOTE_CHARS = 20_000
+    private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
   }
   private val weekKeys = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
   private val prefs = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
@@ -29,6 +30,13 @@ internal class LocalStore(private val context: Context) {
   private fun arr(key: String): JSONArray = try { JSONArray(prefs.getString(key, "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
   private fun putObj(key: String, value: JSONObject) { prefs.edit().putString(key, value.toString()).apply() }
   private fun putArr(key: String, value: JSONArray) { prefs.edit().putString(key, value.toString()).apply() }
+  private fun normalizedRedirectServerUrl(value: String?): String {
+    val raw = value?.trim().orEmpty()
+    if (raw.isBlank()) return DEFAULT_REDIRECT_SERVER_URL
+    val legacyHost = listOf("orangepos", "m0931640881", "workers", "dev").joinToString(".")
+    val host = runCatching { java.net.URI(raw).host }.getOrNull()
+    return if (host.equals(legacyHost, ignoreCase = true)) DEFAULT_REDIRECT_SERVER_URL else raw
+  }
   private fun cleanText(value: String?, limit: Int = 50): String = (value ?: "")
     .replace(Regex("[\\u0000-\\u001f\\u007f]"), " ").replace(Regex("\\s+"), " ").trim().take(limit.coerceIn(0, 50))
 
@@ -1225,7 +1233,7 @@ internal class LocalStore(private val context: Context) {
     if (!config.has("invoiceModuleEnabled")) config.put("invoiceModuleEnabled", true)
     if (!config.has("reconciliationModuleEnabled")) config.put("reconciliationModuleEnabled", true)
     if (!config.has("stealthModeEnabled")) config.put("stealthModeEnabled", false)
-    if (config.optString("redirectServerUrl").isBlank()) config.put("redirectServerUrl", "https://orangepos.m0931640881.workers.dev")
+    config.put("redirectServerUrl", normalizedRedirectServerUrl(config.optString("redirectServerUrl")))
     if (config.optString("storeId").isBlank()) config.put("storeId", "store01")
     if (config.optString("operationMode") !in setOf("dual", "single")) config.put("operationMode", "dual")
     if (!config.has("autoAcceptOrders")) config.put("autoAcceptOrders", true)
@@ -1284,7 +1292,7 @@ internal class LocalStore(private val context: Context) {
     if (!saved.has("lanPosHostPort")) saved.put("lanPosHostPort", currentConfig.optInt("lanPosHostPort", 8899))
     val hostPort = saved.optInt("lanPosHostPort", 8899)
     if (hostPort !in 1..65535) throw IllegalArgumentException("lanPosHostPort must be between 1 and 65535")
-    if (saved.optString("redirectServerUrl").isBlank()) saved.put("redirectServerUrl", "https://orangepos.m0931640881.workers.dev")
+    saved.put("redirectServerUrl", normalizedRedirectServerUrl(saved.optString("redirectServerUrl")))
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")
     if (!saved.has("autoAcceptOrders")) saved.put("autoAcceptOrders", true)

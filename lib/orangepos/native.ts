@@ -254,7 +254,7 @@ export const OrangePOSNative = {
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },
   async previewOrderSound(sound: string): Promise<boolean> { return getNative()?.previewOrderSound(sound) ?? false; },
   async previewDeliveryTestAlert(): Promise<boolean> { return getNative()?.previewDeliveryTestAlert() ?? false; },
-  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.m0931640881.workers.dev", storeId: "store01" }; },
+  async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.orangepos-tw.workers.dev", storeId: "store01" }; },
   async getServerStatus(): Promise<boolean> { return getNative()?.getServerStatus() ?? false; },
   async getLanBaseUrl(): Promise<string> { return getNative()?.getLanBaseUrl() ?? ""; },
   async getLocalOperations(): Promise<LocalOperations> { return getNative()?.getLocalOperations() ?? { temporaryClosed: false, weeklyOpenDays: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], businessHours: { open: "09:00", close: "21:00" }, todaySalesAmount: 0 }; },

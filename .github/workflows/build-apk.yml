@@ -38,6 +38,42 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Set dynamic release build metadata
+        run: |
+          set -euo pipefail
+          app_version="$(grep -E '^[[:space:]]*version:[[:space:]]*"' app.config.ts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          test -n "$app_version"
+          build_number="$((26 + GITHUB_RUN_NUMBER))"
+          version_code="$((1000 + GITHUB_RUN_NUMBER))"
+          build_time_taipei="$(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M')"
+          {
+            echo "ORANGEPOS_ANDROID_VERSION_CODE=$version_code"
+            echo "EXPO_PUBLIC_APP_VERSION=$app_version"
+            echo "EXPO_PUBLIC_APP_BUILD_NUMBER=$build_number"
+            echo "EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI=$build_time_taipei"
+          } >> "$GITHUB_ENV"
+          APP_VERSION="$app_version" BUILD_NUMBER="$build_number" BUILD_TIME_TAIPEI="$build_time_taipei" python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          values = {
+              "__ORANGEPOS_APP_VERSION__": os.environ["APP_VERSION"],
+              "__ORANGEPOS_BUILD_NUMBER__": os.environ["BUILD_NUMBER"],
+              "__ORANGEPOS_BUILD_TIME_TAIPEI__": os.environ["BUILD_TIME_TAIPEI"],
+          }
+          files = [
+              Path("modules/orangepos-native/android/src/main/assets/web/index.html"),
+              Path("web/customer.html"),
+          ]
+          for path in files:
+              content = path.read_text(encoding="utf-8")
+              for token, value in values.items():
+                  if token not in content:
+                      raise SystemExit(f"Missing build metadata placeholder {token} in {path}")
+                  content = content.replace(token, value)
+              path.write_text(content, encoding="utf-8")
+          PY
+
       - name: Generate Android project
         run: CI=1 pnpm exec expo prebuild --platform android --clean
 

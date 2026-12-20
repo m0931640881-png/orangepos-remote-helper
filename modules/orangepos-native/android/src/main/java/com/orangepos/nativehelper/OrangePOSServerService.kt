@@ -38,7 +38,7 @@ class OrangePOSServerService : Service() {
     const val ACTION_RECONNECT_TUNNEL = "com.orangepos.nativehelper.RECONNECT_TUNNEL"
     private const val CHANNEL_ID = "orangepos_remote_helper_server"
     private const val NOTIFICATION_ID = 8080
-    private const val DEFAULT_WORKER_URL = "https://orangepos.m0931640881.workers.dev"
+    private const val DEFAULT_WORKER_URL = "https://orangepos.orangepos-tw.workers.dev"
 
     @Volatile var latestTunnelUrl: String = ""
       private set
@@ -197,6 +197,7 @@ class OrangePOSServerService : Service() {
   private val watchdogScheduler = Executors.newSingleThreadScheduledExecutor()
   private val tunnelPingFailures = AtomicInteger(0)
   private val watchdogRestartInProgress = AtomicBoolean(false)
+  private val tunnelReportInProgress = AtomicBoolean(false)
 
   override fun onCreate() {
     super.onCreate()
@@ -230,11 +231,16 @@ class OrangePOSServerService : Service() {
       if (LocalStore(applicationContext).shouldRunNetworkServer()) {
         runCatching { ensureHttpServer() }.onFailure { Log.w("OrangePOSSvc", "HTTP health check failed", it) }
         runCatching { ensureCloudflareTunnel() }.onFailure { Log.w("OrangePOSSvc", "Tunnel health check failed", it) }
-        runCatching { reportTunnelStatus() }.onFailure { setReportState("error", "背景上報失敗", it.message ?: "network_error") }
       } else {
         server?.stop(); server = null; stopCloudflareTunnel()
       }
     }, 5, 60, TimeUnit.SECONDS)
+    // The fixed Worker is read once per hour. A POST is made only when its redirect target differs.
+    scheduler.scheduleWithFixedDelay({
+      if (LocalStore(applicationContext).shouldRunNetworkServer()) {
+        runCatching { pollWorkerRedirectStatus() }.onFailure { setReportState("error", "Worker 唯讀檢查失敗", it.javaClass.simpleName) }
+      }
+    }, 1, 1, TimeUnit.HOURS)
     watchdogScheduler.scheduleAtFixedRate({
       runCatching { selfPingTunnel() }.onFailure { Log.w("OrangePOSSvc", "Tunnel self-ping failed", it) }
     }, 30, 30, TimeUnit.SECONDS)
@@ -496,7 +502,54 @@ class OrangePOSServerService : Service() {
     }
   }
 
-  private fun reportTunnelStatus() {
+  private fun pollWorkerRedirectStatus() {
+    val config = LocalStore(applicationContext).engineerConfig()
+    val workerBase = normalizeBaseUrl(config.optString("redirectServerUrl").ifBlank { DEFAULT_WORKER_URL })
+    val storeId = config.optString("storeId").trim().take(80)
+    val localTunnelUrl = normalizeTunnelUrl(latestTunnelUrl)
+    if (workerBase.isBlank()) { setReportState("error", "固定 Worker 網址格式無效，略過唯讀檢查", "invalid_worker_url"); return }
+    if (!storeId.matches(Regex("[A-Za-z0-9_-]{1,80}"))) { setReportState("error", "分店代號格式無效，略過唯讀檢查", "invalid_store_id"); return }
+    if (localTunnelUrl.isBlank()) { setReportState("waiting_url", "尚未取得本機 Tunnel 網址，略過唯讀檢查", "tunnel_url_unavailable"); return }
+
+    var connection: HttpURLConnection? = null
+    var changedTarget = false
+    try {
+      val endpoint = URL("${workerBase.trimEnd('/')}/$storeId/hq-orangepos")
+      connection = (endpoint.openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        connectTimeout = 10000
+        readTimeout = 10000
+        useCaches = false
+        setRequestProperty("Cache-Control", "no-store, no-cache")
+        setRequestProperty("Accept", "text/html")
+      }
+      val status = connection.responseCode
+      val location = connection.getHeaderField("Location")
+      if (status !in 300..399 || location.isNullOrBlank()) {
+        setReportState("error", "Worker 唯讀檢查未回傳 Tunnel 轉址（HTTP $status）", "HTTP_$status")
+        return
+      }
+      val absoluteLocation = runCatching { URL(endpoint, location).toString() }.getOrDefault(location)
+      val workerTunnelUrl = normalizeTunnelUrl(absoluteLocation)
+      if (workerTunnelUrl.isBlank()) {
+        setReportState("error", "Worker 唯讀檢查回傳的轉址格式無效", "invalid_redirect")
+        return
+      }
+      changedTarget = workerTunnelUrl != localTunnelUrl
+      if (!changedTarget) setReportState("success", "每小時唯讀檢查完成；Worker 轉址未變更，未寫入", "redirect_unchanged")
+    } catch (error: Exception) {
+      setReportState("error", "固定 Worker 唯讀檢查連線失敗", error.javaClass.simpleName)
+    } finally {
+      connection?.disconnect()
+    }
+    if (changedTarget) {
+      setReportState("pending", "偵測到 Tunnel 網址變更，正在同步一次", "redirect_changed")
+      reportTunnelStatus(forceWrite = true)
+    }
+  }
+
+  private fun reportTunnelStatus(forceWrite: Boolean = false) {
     val store = LocalStore(applicationContext)
     val config = store.engineerConfig()
     val workerBase = normalizeBaseUrl(config.optString("redirectServerUrl").ifBlank { DEFAULT_WORKER_URL })
@@ -508,9 +561,16 @@ class OrangePOSServerService : Service() {
       setReportState("waiting_url", "尚未從 Quick Tunnel 輸出取得 trycloudflare.com 網址", "tunnel_url_unavailable")
       return
     }
+    if (!tunnelReportInProgress.compareAndSet(false, true)) return
 
     var connection: HttpURLConnection? = null
     try {
+      val registrationFingerprint = "$workerBase|$storeId|$tunnelUrl"
+      val reportPrefs = getSharedPreferences("orangepos_worker_tunnel_report", Context.MODE_PRIVATE)
+      if (!forceWrite && reportPrefs.getString("registered_fingerprint", "") == registrationFingerprint) {
+        setReportState("success", "Tunnel 網址未變更，已略過重複寫入", "unchanged")
+        return
+      }
       val endpoint = URL("${workerBase.trimEnd('/')}/api/update-tunnel")
       connection = (endpoint.openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
@@ -530,6 +590,7 @@ class OrangePOSServerService : Service() {
       if (status in 200..299) {
         connection.inputStream?.use { input -> while (input.read() != -1) Unit }
         latestTunnelUrl = tunnelUrl
+        reportPrefs.edit().putString("registered_fingerprint", registrationFingerprint).apply()
         setReportState("success", "已成功取得通道並上報總部：$tunnelUrl", "HTTP_$status")
       } else {
         connection.errorStream?.use { input -> while (input.read() != -1) Unit }
@@ -539,6 +600,7 @@ class OrangePOSServerService : Service() {
       setReportState("error", "固定 Worker 上報連線失敗", e.javaClass.simpleName)
     } finally {
       connection?.disconnect()
+      tunnelReportInProgress.set(false)
     }
   }
 
