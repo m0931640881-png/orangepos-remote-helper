@@ -56,6 +56,58 @@ class OrangePOSModule : Module() {
       jsonArrayToList(LocalStore(context).history())
     }
 
+    Function("getMenuEditorState") {
+      val store = LocalStore(context)
+      val menu = SafSync.canonicalMenu(store.menu(), "hq", store.menu())
+        ?: JSONObject().put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")
+          .put("tables", org.json.JSONArray()).put("kitchenPrinters", org.json.JSONArray())
+          .put("categories", org.json.JSONArray()).put("items", org.json.JSONArray())
+          .put("modifierGroups", org.json.JSONArray()).put("addons", org.json.JSONArray())
+      JSONObject().put("ok", true).put("menu", menu).put("syncInfo", store.menuSyncInfo()).toString()
+    }
+
+    Function("saveMenuFromHelper") { rawJson: String ->
+      if (rawJson.toByteArray(Charsets.UTF_8).size > 1_000_000) {
+        return@Function JSONObject().put("ok", false).put("error", "menu_too_large").toString()
+      }
+      val input = try { JSONObject(rawJson) } catch (_: Exception) {
+        return@Function JSONObject().put("ok", false).put("error", "invalid_json").toString()
+      }
+      val store = LocalStore(context)
+      val canonical = SafSync.canonicalMenu(input, "hq", store.menu())
+        ?: return@Function JSONObject().put("ok", false).put("error", "invalid_menu").toString()
+      val now = System.currentTimeMillis()
+      canonical.put("updatedAt", now).put("updatedBy", "hq")
+      if (!store.saveMenuVersioned(canonical, "helper_local", "local_only", "本機")) {
+        return@Function JSONObject().put("ok", false).put("error", "stale_menu_version").toString()
+      }
+      var status = "local_only"
+      var target = "本機"
+      var message = "菜單已儲存於小助手本機。"
+      var error = ""
+      if (store.dualModeEnabled()) {
+        val lanEnabled = LanPosSync.enabled(context)
+        if (lanEnabled && LanPosSync.sendMenu(context, canonical)) {
+          status = "pending_host_confirmation"; target = "POS 主機 LAN"; message = "已送交 POS 主機菜單確認佇列；HTTP ACK 不代表已套用。"
+        } else if (SafSync.hasAccess(context)) {
+          val safError = SafSync.writeMenuUpdate(context, canonical)
+          if (safError == null) {
+            status = "pending_host_confirmation"; target = "Download/OrangePOS SAF"; message = "已寫入主機菜單確認檔與固定快照；待主機確認套用。"
+          } else {
+            status = "error"; target = if (lanEnabled) "LAN／SAF" else "SAF"; error = safError
+            message = "本機已儲存，但送往主機失敗：$safError"
+          }
+        } else {
+          status = "sync_unavailable"; target = if (lanEnabled) "LAN／SAF" else "SAF"
+          error = if (lanEnabled) "LAN 主機未確認，且尚未授權共同資料夾。" else "尚未設定可用的 LAN 主機或共同資料夾。"
+          message = "本機已儲存；遠端同步通道不可用。"
+        }
+      }
+      store.recordMenuSyncState(status, target, error.ifBlank { null }, if (status == "pending_host_confirmation") now else null)
+      JSONObject().put("ok", true).put("menu", canonical).put("syncInfo", store.menuSyncInfo())
+        .put("message", message).toString()
+    }
+
     Function("recordPrintedTestOrder") { order: Map<String, Any?> ->
       LocalStore(context).recordPrintedTestOrder(mapToJsonObject(order))
     }

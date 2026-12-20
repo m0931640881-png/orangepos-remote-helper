@@ -323,7 +323,7 @@ internal class LocalHttpServer(private val context: Context) {
     val exported = SafSync.menuSyncPayload(body, store.settings(), store.menu())
       ?: return error(400, "invalid_menu")
     if (store.operationMode() == "single") {
-      store.saveMenu(exported)
+      if (!store.saveMenuVersioned(exported, "hq_lan", "local_only", "HQ 本機")) return error(409, "stale_menu_version")
       return json(200, JSONObject().put("ok", true).put("saved", true).put("menu", exported))
     }
     var sentByLan = false
@@ -335,7 +335,8 @@ internal class LocalHttpServer(private val context: Context) {
       savedFile = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
         .getString("last_hq_menu_update_file", "")
     }
-    store.saveMenu(exported)
+    if (!store.saveMenuVersioned(exported, if (sentByLan) "hq_lan" else "hq_saf", "pending_host_confirmation",
+        if (sentByLan) "LAN" else "SAF", syncedAtMs = System.currentTimeMillis())) return error(409, "stale_menu_version")
     return json(200, JSONObject().put("saved", true).put("lanSent", sentByLan)
       .put("sharedFolderSaved", savedFile != null).put("sharedFolderFile", savedFile ?: "")
       .put("menuVersion", exported.optLong("updatedAt")).put("menu", exported))

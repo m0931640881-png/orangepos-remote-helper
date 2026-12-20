@@ -24,6 +24,7 @@ import { summarizeTodayOrders, type DailyOperationsSummary } from "@/lib/orangep
 import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
 import { emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
+import { MenuManagementModal } from "@/app/menu-management-modal";
 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
@@ -92,6 +93,7 @@ function engineerModuleSelectionFromConfig(config: EngineerConfig): EngineerModu
 export default function HomeScreen() {
   const [showAssistant, setShowAssistant] = useState(true);
   const [showGeneralSettings, setShowGeneralSettings] = useState(false);
+  const [showMenuManagement, setShowMenuManagement] = useState(false);
   const [autoAcceptOrders, setAutoAcceptOrders] = useState(true);
   const [deliveryAccessibilityEnabled, setDeliveryAccessibilityEnabled] = useState(false);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(false);
@@ -1487,6 +1489,7 @@ export default function HomeScreen() {
             <Pressable accessibilityRole="button" accessibilityState={{ selected: autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(true)} style={[styles.acceptModeButton, autoAcceptOrders && styles.acceptModeButtonActive]}><Text style={[styles.acceptModeText, autoAcceptOrders && styles.acceptModeTextActive]}>自動接單</Text></Pressable>
             <Pressable accessibilityRole="button" accessibilityState={{ selected: !autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(false)} style={[styles.acceptModeButton, !autoAcceptOrders && styles.acceptModeButtonManual]}><Text style={[styles.acceptModeText, !autoAcceptOrders && styles.acceptModeTextManual]}>手動接單{pendingCount ? `（${pendingCount}）` : ""}</Text></Pressable>
           </View></View>
+          <Pressable accessibilityRole="button" style={[styles.settingsButton, { backgroundColor: "#EF6A24", borderColor: "#EF6A24" }]} onPress={() => setShowMenuManagement(true)}><Text style={[styles.settingsButtonText, { color: "#FFFFFF" }]}>菜單設定</Text></Pressable>
           <Pressable accessibilityRole="button" style={styles.settingsButton} onPress={() => setShowGeneralSettings(true)}><Text style={styles.settingsButtonText}>一般設定</Text></Pressable>
         </View>
         <Pressable style={styles.qrButton} onPress={() => setShowSupportQr(true)}><Text style={styles.qrButtonText}>▦　查看顧客點餐 QR Code</Text></Pressable>
@@ -1523,6 +1526,7 @@ export default function HomeScreen() {
       <EngineerModal {...engineerModalProps} />
       <DeliveryReportModal {...deliveryReportModalProps} />
       <GeneralSettingsModal {...generalSettingsModalProps} />
+      <MenuManagementModal visible={showMenuManagement} onClose={() => setShowMenuManagement(false)} />
       <Modal visible={showSupportQr} transparent animationType="fade" onRequestClose={() => setShowSupportQr(false)}>
         <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>以下 QR Code 統一使用分店永久固定網址；遠端預約需驗證，內用桌邊與現場外帶免填電話及驗證碼。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
           {customerQrUrls.map((item) => <View key={item.id} style={styles.customerQrItem}><Text style={styles.customerQrTitle}>{item.title}</Text><Text style={styles.helpText}>{item.description}</Text>{QRCodeView ? <View style={styles.qrFrame}><QRCodeView value={item.url} size={136} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.emptyText}>QR Code 元件載入中…</Text>}<Text selectable style={styles.qrUrl}>{item.url}</Text></View>)}

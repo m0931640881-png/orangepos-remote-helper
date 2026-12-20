@@ -27,6 +27,7 @@ internal object LanPosSync {
   private const val LAST_SYNC_KEY = "lan_pos_last_sync_at"
   private const val FAILURES_KEY = "lan_pos_failures"
   private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+  private const val MAX_REQUEST_BYTES = 96 * 1024
   private const val ORDER_API_KEY = "88996688"
   private const val ORDER_PATH = "/api/lan/incoming-order"
   private val scanning = AtomicBoolean(false)
@@ -87,8 +88,9 @@ internal object LanPosSync {
             val (ip, menu) = result
             if (menu != null) {
               if (setHost(app, ip)) {
-                applyMenu(app, menu)
-                prefs(app).edit().putString(STATUS_KEY, "connected").putString(LAST_SYNC_KEY, java.time.Instant.now().toString()).apply()
+                val applied = applyMenu(app, menu)
+                prefs(app).edit().putString(STATUS_KEY, if (applied) "connected" else "stale_ignored")
+                  .putString(LAST_SYNC_KEY, java.time.Instant.now().toString()).apply()
               }
               return@execute
             }
@@ -127,10 +129,10 @@ internal object LanPosSync {
         }
         return false
       }
-      applyMenu(app, menu)
-      prefs(app).edit().putInt(FAILURES_KEY, 0).putString(STATUS_KEY, "connected")
+      val applied = applyMenu(app, menu)
+      prefs(app).edit().putInt(FAILURES_KEY, 0).putString(STATUS_KEY, if (applied) "connected" else "stale_ignored")
         .putString(LAST_SYNC_KEY, java.time.Instant.now().toString()).apply()
-      return true
+      return applied
     } catch (error: Exception) {
       Log.w(TAG, "LAN menu refresh failed", error)
       return false
@@ -213,13 +215,24 @@ internal object LanPosSync {
     val host = rememberedHost(context)
     if (host.isBlank()) { startScan(context); return false }
     val canonical = SafSync.canonicalMenu(menu, "hq", LocalStore(context).menu()) ?: return false
-    return postJson(context.applicationContext, host, "/api/lan/incoming-menu", canonical)
+    if (canonical.toString().toByteArray(StandardCharsets.UTF_8).size > MAX_REQUEST_BYTES) return false
+    val accepted = postJson(context.applicationContext, host, "/api/lan/incoming-menu", canonical, includeOrderAuth = true)
+    if (accepted) LocalStore(context.applicationContext).recordMenuSyncState(
+      "pending_host_confirmation", "LAN", syncedAtMs = System.currentTimeMillis(),
+    )
+    return accepted
   }
 
-  private fun applyMenu(context: Context, source: JSONObject) {
-    val canonical = SafSync.canonicalMenu(source, "pos", LocalStore(context).menu()) ?: return
+  private fun applyMenu(context: Context, source: JSONObject): Boolean {
+    val canonical = SafSync.canonicalMenu(source, "pos", LocalStore(context).menu()) ?: return false
     // Import is deliberately one-way; saving the canonical menu does not create an HQ event.
-    LocalStore(context).saveMenu(canonical)
+    val now = System.currentTimeMillis()
+    val store = LocalStore(context)
+    val saved = store.saveMenuVersioned(canonical, "pos_lan", if (canonical.optLong("updatedAt") < store.menuUpdatedAt()) "stale_ignored" else "synced", "LAN", syncedAtMs = now)
+    if (!saved) {
+      store.recordMenuSyncState("stale_ignored", "LAN", "較舊 LAN 菜單版本已略過。")
+    }
+    return saved
   }
 
   private fun readMenu(host: String, port: Int, connectMs: Int, readMs: Int): JSONObject? {
@@ -280,7 +293,7 @@ internal object LanPosSync {
     }
     return try {
       val bytes = body.toString().toByteArray(StandardCharsets.UTF_8)
-      if (bytes.size > MAX_RESPONSE_BYTES) return false
+      if (bytes.size > MAX_REQUEST_BYTES) return false
       connection.outputStream.use { it.write(bytes) }
       val ok = connection.responseCode in 200..299
       if (ok) prefs(context).edit().putInt(FAILURES_KEY, 0).apply() else notePostFailure(context)

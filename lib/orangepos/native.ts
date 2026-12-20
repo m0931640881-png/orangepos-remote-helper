@@ -173,6 +173,8 @@ type NativeOrangePOS = {
   reconnectTunnel(): boolean;
   getPendingOrders(): RemoteOrder[];
   getOrderHistory(): RemoteOrder[];
+  getMenuEditorState(): string;
+  saveMenuFromHelper(rawJson: string): string;
   importDeliveryOrder(rawJson: string): DeliveryImportResult;
   recordPrintedTestOrder(order: RemoteOrder): boolean;
   recordPrintedDeliveryOrder(order: RemoteOrder): RemoteOrder | null;
@@ -233,6 +235,8 @@ export const OrangePOSNative = {
   async reconnectTunnel(): Promise<boolean> { return getNative()?.reconnectTunnel() ?? false; },
   async getOrders(): Promise<RemoteOrder[]> { return getNative()?.getOrderHistory() ?? []; },
   async getPendingOrders(): Promise<RemoteOrder[]> { return getNative()?.getPendingOrders() ?? []; },
+  async getMenuEditorState(): Promise<string> { return getNative()?.getMenuEditorState() ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
+  async saveMenuFromHelper(rawJson: string): Promise<string> { return getNative()?.saveMenuFromHelper(rawJson) ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
   async importDeliveryOrder(rawJson: string): Promise<DeliveryImportResult> { return getNative()?.importDeliveryOrder(rawJson) ?? { ok: false, error: "native_module_unavailable" }; },
   async recordPrintedTestOrder(order: RemoteOrder): Promise<boolean> { return getNative()?.recordPrintedTestOrder(order) ?? false; },
   async recordPrintedDeliveryOrder(order: RemoteOrder): Promise<RemoteOrder | null> { return getNative()?.recordPrintedDeliveryOrder(order) ?? null; },

@@ -98,6 +98,77 @@ internal class LocalStore(private val context: Context) {
     saved
   }
   fun saveMenu(menu: JSONObject) = synchronized(lock) { putObj("menu", menu) }
+  fun menuSyncInfo(): JSONObject = synchronized(lock) { obj("menu_sync_metadata") }
+  fun menuUpdatedAt(): Long = synchronized(lock) {
+    prefs.getLong("menu_updated_at_ms", obj("menu").optLong("updatedAt", 0L))
+  }
+  fun saveMenuVersioned(
+    menu: JSONObject,
+    source: String,
+    status: String,
+    target: String,
+    error: String? = null,
+    syncedAtMs: Long? = null,
+  ): Boolean = synchronized(lock) {
+    val updatedAt = menu.optLong("updatedAt", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+    val currentVersion = prefs.getLong("menu_updated_at_ms", obj("menu").optLong("updatedAt", 0L))
+    if (updatedAt < currentVersion) return@synchronized false
+    val hash = MessageDigest.getInstance("SHA-256").digest(menu.toString().toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+    if (updatedAt == currentVersion && currentVersion > 0L) {
+      val currentHash = prefs.getString("menu_content_sha256", null)
+        ?: MessageDigest.getInstance("SHA-256").digest(obj("menu").toString().toByteArray(Charsets.UTF_8))
+          .joinToString("") { "%02x".format(it) }
+      if (currentHash != hash) return@synchronized false
+    }
+    val previous = obj("menu_sync_metadata")
+    val effectiveSyncedAt = syncedAtMs ?: previous.optLong("syncedAtMs", 0L).takeIf { it > 0L }
+    val metadata = JSONObject()
+      .put("source", source)
+      .put("sourceLabel", menuSourceLabel(source))
+      .put("updatedAtMs", updatedAt)
+      .put("updatedAt", taipeiDateTime(updatedAt))
+      .put("status", status)
+      .put("statusLabel", menuStatusLabel(status))
+      .put("target", target)
+      .put("contentHash", hash)
+    if (effectiveSyncedAt != null) metadata.put("syncedAtMs", effectiveSyncedAt).put("syncedAt", taipeiDateTime(effectiveSyncedAt))
+    if (!error.isNullOrBlank()) metadata.put("error", error.take(500))
+    prefs.edit().putString("menu", menu.toString()).putLong("menu_updated_at_ms", updatedAt)
+      .putString("menu_content_sha256", hash).putString("menu_sync_metadata", metadata.toString()).commit()
+  }
+  fun recordMenuSyncState(status: String, target: String, error: String? = null, syncedAtMs: Long? = null) = synchronized(lock) {
+    val metadata = obj("menu_sync_metadata")
+    if (!metadata.has("updatedAtMs")) {
+      val updatedAt = menuUpdatedAt().takeIf { it > 0L } ?: System.currentTimeMillis()
+      metadata.put("updatedAtMs", updatedAt).put("updatedAt", taipeiDateTime(updatedAt))
+    }
+    metadata.put("status", status).put("statusLabel", menuStatusLabel(status)).put("target", target)
+    metadata.remove("error")
+    if (!error.isNullOrBlank()) metadata.put("error", error.take(500))
+    if (syncedAtMs != null) metadata.put("syncedAtMs", syncedAtMs).put("syncedAt", taipeiDateTime(syncedAtMs))
+    putObj("menu_sync_metadata", metadata)
+  }
+  private fun taipeiDateTime(epochMs: Long): String = java.time.Instant.ofEpochMilli(epochMs)
+    .atZone(java.time.ZoneId.of("Asia/Taipei"))
+    .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z", Locale.TAIWAN))
+  private fun menuSourceLabel(source: String): String = when (source) {
+    "helper_local" -> "小助手本機"
+    "pos_lan" -> "POS 主機（Wi-Fi）"
+    "pos_saf" -> "POS 主機（共同資料夾）"
+    "hq_lan" -> "總部／分店（Wi-Fi）"
+    "hq_saf" -> "總部／分店（共同資料夾）"
+    else -> source
+  }
+  private fun menuStatusLabel(status: String): String = when (status) {
+    "synced" -> "已同步"
+    "pending_host_confirmation" -> "已送交主機，待確認套用"
+    "local_only" -> "已儲存本機（未連線）"
+    "sync_unavailable" -> "同步通道不可用"
+    "stale_ignored" -> "已略過較舊版本"
+    "error" -> "同步錯誤，來源檔保留"
+    else -> status
+  }
   fun saveSettings(settings: JSONObject) = synchronized(lock) { putObj("settings", settings) }
   fun orders(): JSONArray = synchronized(lock) { arr("orders") }
   fun deliverySnapshots(): JSONArray = synchronized(lock) {
