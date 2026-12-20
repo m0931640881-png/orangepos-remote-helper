@@ -156,7 +156,8 @@ internal object SafSync {
     return true
   }
 
-  private fun helperSnapshotFromCanonical(menu: JSONObject): JSONObject? = try {
+  private fun helperSnapshotFromCanonical(menu: JSONObject): JSONObject? {
+    return try {
     val categories = menu.optJSONArray("categories") ?: return null
     val sourceGroups = menu.optJSONArray("modifierGroups") ?: return null
     val sourceItems = menu.optJSONArray("items") ?: return null
@@ -232,8 +233,10 @@ internal object SafSync {
     Log.w(TAG, "Could not build strict HelperMenuSnapshot", error)
     null
   }
+  }
 
-  private fun canonicalFromHelperSnapshot(source: JSONObject, previous: JSONObject): JSONObject? = try {
+  private fun canonicalFromHelperSnapshot(source: JSONObject, previous: JSONObject): JSONObject? {
+    return try {
     val schemaVersion = source.opt("schemaVersion")
     val generatedAt = source.opt("generatedAt") as? String ?: return null
     if (source.optString("format") != "orangepos.remote-menu" || schemaVersion !is Number || schemaVersion.toDouble() != 1.0 || source.optString("updatedBy") != "helper") return null
@@ -316,6 +319,7 @@ internal object SafSync {
   } catch (error: Exception) {
     Log.w(TAG, "Invalid HelperMenuSnapshot", error)
     null
+  }
   }
 
   /** Project any supported legacy/editor input onto the POS-owned canonical menu dictionary. */
