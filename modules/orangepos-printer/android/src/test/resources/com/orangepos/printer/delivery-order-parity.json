@@ -1,0 +1,105 @@
+{
+  "source": "lib/orangepos/printing.ts receiptText()/labelText() executed via TypeScript transpileModule; fixture output generated, not manually authored",
+  "order": {
+    "id": "store-order-aa91c7",
+    "phone": "",
+    "pickupTime": "",
+    "status": "pending",
+    "source": "uber",
+    "sourceLabel": "Uber Eats 外送",
+    "serviceMode": "delivery",
+    "platformOrderId": "TW-外送-482719",
+    "createdAt": "2026-12-19T10:08:00+08:00",
+    "reprintFlag": true,
+    "total": 385,
+    "amountAvailable": false,
+    "note": "少冰；請放門口，get help center",
+    "cutleryRequired": true,
+    "items": [
+      {
+        "name": "珍珠奶茶（大杯）",
+        "quantity": 2,
+        "unitPrice": 85,
+        "printLabel": true,
+        "isOrderExtra": false,
+        "customizations": [
+          {
+            "group": "甜度",
+            "name": "客製化：半糖",
+            "price": 0
+          },
+          {
+            "group": "加料",
+            "name": "珍珠",
+            "price": 10
+          }
+        ],
+        "choices": [
+          {
+            "group": "冰量",
+            "label": "少冰"
+          },
+          "去冰"
+        ],
+        "options": [
+          "珍珠"
+        ],
+        "modifiers": [
+          {
+            "name": "加椰果"
+          }
+        ]
+      },
+      {
+        "name": "外送費",
+        "quantity": 1,
+        "unitPrice": 45,
+        "printLabel": false,
+        "isOrderExtra": true,
+        "customizations": [],
+        "choices": [],
+        "options": [],
+        "modifiers": []
+      }
+    ]
+  },
+  "receiptSettings58": {
+    "paperWidth": 58,
+    "receiptHeader": "門市標頭",
+    "receiptFooter": "感謝您的訂購\n請確認品項"
+  },
+  "receiptSettings80": {
+    "paperWidth": 80,
+    "receiptHeader": "門市標頭",
+    "receiptFooter": "感謝您的訂購\n請確認品項"
+  },
+  "labelSettings40": {
+    "widthMm": 40,
+    "heightMm": 30
+  },
+  "labelSettings50": {
+    "widthMm": 50,
+    "heightMm": 40
+  },
+  "storeName": "橘點台北門市",
+  "labelItemIndex": 0,
+  "labelSequence": 1,
+  "labelTotal": 2,
+  "expected": {
+    "receipt58": {
+      "utf8Base64": "G0AKHUwYAAobYQEKGyEwClViZXIgRWF0cwrllq7omZ/vvJpUVy3lpJbpgIEtNAo4MjcxOQobIQAKG2EACuaZgumWk++8mjEyLzE54oCJMTA6MDgK44CQ6KOc5Y2w77yP5q235Y+y6KOc5Zau44CRCi0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQrllYblk4HlkI3nqLEgICAgICAgICAgICDmlbjph48KLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tCh0hERtFAeePjeePoOWltuiMtu+8iHgyCuWkp+adr++8iRtFAB0hAAodIQEgIOWNiuezlh0hAAodIQEgIOePjeePoB0hAAodIQEgIOWwkeWGsB0hAAodIQEgIOWOu+WGsB0hAAodIQEgIOePjeePoB0hAAodIQEgIOWKoOaksOaenB0hAAodIREbRQHlpJbpgIHosrsgICAgeDEbRQAdIQAKLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tChtFAQrmh4nmlLbph5HpoY3vvJrmnKrpoa/npLogICDllYblk4HnuL3mlbjvvJozChtFAAotLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0KHSERG0UBCuWCmeiou++8muWwkeWGsO+8m+iriwrmlL7ploDlj6PvvIwgY2VudGVyChtFAB0hAAodIREbRQEK44CQ6KaB6ZmE6aSQ5YW344CRChtFAB0hAArmhJ/orJ3mgqjnmoToqILos7wK6KuL56K66KqN5ZOB6aCFCgoKCgo="
+    },
+    "receipt58Available": {
+      "utf8Base64": "G0AKHUwYAAobYQEKGyEwClViZXIgRWF0cwrllq7omZ/vvJpUVy3lpJbpgIEtNAo4MjcxOQobIQAKG2EACuaZgumWk++8mjEyLzE54oCJMTA6MDgK44CQ6KOc5Y2w77yP5q235Y+y6KOc5Zau44CRCi0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQrllYblk4HlkI3nqLEgICAgICAgICAgICDmlbjph48KLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tCh0hERtFAeePjeePoOWltuiMtu+8iHgyCuWkp+adr++8iRtFAB0hAAodIQEgIOWNiuezlh0hAAodIQEgIOePjeePoB0hAAodIQEgIOWwkeWGsB0hAAodIQEgIOWOu+WGsB0hAAodIQEgIOePjeePoB0hAAodIQEgIOWKoOaksOaenB0hAAodIREbRQHlpJbpgIHosrsgICAgeDEbRQAdIQAKLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tChtFAQrmh4nmlLbph5HpoY3vvJokMzg1ICAgICDllYblk4HnuL3mlbjvvJozChtFAAotLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0KHSERG0UBCuWCmeiou++8muWwkeWGsO+8m+iriwrmlL7ploDlj6PvvIwgY2VudGVyChtFAB0hAAodIREbRQEK44CQ6KaB6ZmE6aSQ5YW344CRChtFAB0hAArmhJ/orJ3mgqjnmoToqILos7wK6KuL56K66KqN5ZOB6aCFCgoKCgo="
+    },
+    "receipt80": {
+      "utf8Base64": "G0AKHUwYAAobYQEKGyEwClViZXIgRWF0cwrllq7omZ/vvJpUVy3lpJbpgIEtNDgyNzE5ChshAAobYQAK5pmC6ZaT77yaMTIvMTnigIkxMDowOArjgJDoo5zljbDvvI/mrbflj7Loo5zllq7jgJEKLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQrllYblk4HlkI3nqLEgICAgICAgICAgICAgICAgICAgICAgICDmlbjph48KLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQodIREbRQHnj43nj6DlpbbojLbvvIjlpKfmna/vvIl4MhtFAB0hAAodIQEgIOWNiuezlh0hAAodIQEgIOePjeePoB0hAAodIQEgIOWwkeWGsB0hAAodIQEgIOWOu+WGsB0hAAodIQEgIOePjeePoB0hAAodIQEgIOWKoOaksOaenB0hAAodIREbRQHlpJbpgIHosrsgICAgICAgICAgeDEbRQAdIQAKLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQobRQEK5oeJ5pS26YeR6aGN77ya5pyq6aGv56S6ICAgICAgICAgICAgICAgICAgIOWVhuWTgee4veaVuO+8mjMKG0UACi0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0KHSERG0UBCuWCmeiou++8muWwkeWGsO+8m+iri+aUvumWgOWPo++8jCAKY2VudGVyChtFAB0hAAodIREbRQEK44CQ6KaB6ZmE6aSQ5YW344CRChtFAB0hAArmhJ/orJ3mgqjnmoToqILos7wK6KuL56K66KqN5ZOB6aCFCgoKCgo="
+    },
+    "label40": {
+      "utf8Base64": "U0laRSA0MCBtbSwzMCBtbQ0KR0FQIDIgbW0sMCBtbQ0KRElSRUNUSU9OIDENCkRFTlNJVFkgMTANClNQRUVEIDQNCkNMUw0KVEVYVCAyMCw4LCJUU1QyNC5CRjIiLDAsMSwxLCLoo5zljbAgVWJlciBFYXRzIg0KVEVYVCAyMDAsOCwiVFNUMjQuQkYyIiwwLDEsMSwi5Zau6JmfOjI3MTkiDQpURVhUIDIwLDM0LCJUU1QyNC5CRjIiLDAsMSwxLCItLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLSINClRFWFQgMjAsNTYsIlRTVDI0LkJGMiIsMCwxLDIsIuePjeePoOWltuiMtu+8iOWkp+adr++8iSINClRFWFQgMjEsNTYsIlRTVDI0LkJGMiIsMCwxLDIsIuePjeePoOWltuiMtu+8iOWkp+adr++8iSINClRFWFQgMjAsMTEwLCJUU1QyNC5CRjIiLDAsMSwxLCLlrqLoo73ljJbvvJrljYrns5Yv54+N54+gL+WwkeWGsC8iDQpURVhUIDIxLDExMCwiVFNUMjQuQkYyIiwwLDEsMSwi5a6i6KO95YyW77ya5Y2K57OWL+ePjeePoC/lsJHlhrAvIg0KVEVYVCAyMCwxMzQsIlRTVDI0LkJGMiIsMCwxLDEsIuWOu+WGsC/nj43nj6Av5Yqg5qSw5p6cIg0KVEVYVCAyMSwxMzQsIlRTVDI0LkJGMiIsMCwxLDEsIuWOu+WGsC/nj43nj6Av5Yqg5qSw5p6cIg0KVEVYVCAyMCwxNzAsIlRTVDI0LkJGMiIsMCwxLDEsIi0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIg0KVEVYVCAyMCwyMDIsIlRTVDI0LkJGMiIsMCwxLDEsIuapmOm7nuWPsOWMl+mWgOW4giINClRFWFQgMjQwLDIwMiwiVFNUMjQuQkYyIiwwLDEsMSwiKDEvMikiDQpQUklOVCAxLDENCg=="
+    },
+    "label50": {
+      "utf8Base64": "U0laRSA1MCBtbSw0MCBtbQ0KR0FQIDIgbW0sMCBtbQ0KRElSRUNUSU9OIDENCkRFTlNJVFkgMTANClNQRUVEIDQNCkNMUw0KVEVYVCAyMCw4LCJUU1QyNC5CRjIiLDAsMSwxLCLoo5zljbAgVWJlciBFYXRzIg0KVEVYVCAyODAsOCwiVFNUMjQuQkYyIiwwLDEsMSwi5Zau6JmfOjI3MTkiDQpURVhUIDIwLDM0LCJUU1QyNC5CRjIiLDAsMSwxLCItLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLSINClRFWFQgMjAsNTYsIlRTVDI0LkJGMiIsMCwxLDIsIuePjeePoOWltuiMtu+8iOWkp+adr++8iSINClRFWFQgMjEsNTYsIlRTVDI0LkJGMiIsMCwxLDIsIuePjeePoOWltuiMtu+8iOWkp+adr++8iSINClRFWFQgMjAsMTEwLCJUU1QyNC5CRjIiLDAsMSwxLCLlrqLoo73ljJbvvJrljYrns5Yv54+N54+gL+WwkeWGsC/ljrvlhrAv54+NIg0KVEVYVCAyMSwxMTAsIlRTVDI0LkJGMiIsMCwxLDEsIuWuouijveWMlu+8muWNiuezli/nj43nj6Av5bCR5YawL+WOu+WGsC/nj40iDQpURVhUIDIwLDEzNCwiVFNUMjQuQkYyIiwwLDEsMSwi54+gL+WKoOaksOaenCINClRFWFQgMjEsMTM0LCJUU1QyNC5CRjIiLDAsMSwxLCLnj6Av5Yqg5qSw5p6cIg0KVEVYVCAyMCwyNTAsIlRTVDI0LkJGMiIsMCwxLDEsIi0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIg0KVEVYVCAyMCwyODIsIlRTVDI0LkJGMiIsMCwxLDEsIuapmOm7nuWPsOWMl+mWgOW4giINClRFWFQgMzIwLDI4MiwiVFNUMjQuQkYyIiwwLDEsMSwiKDEvMikiDQpQUklOVCAxLDENCg=="
+    }
+  }
+}

@@ -51,7 +51,6 @@ class OrangePosPrinterModule : Module() {
   private val usbPermissionAction: String get() = "${appContext.reactContext?.packageName}.ORANGEPOS_USB_PERMISSION"
   private val maxPayload = 4 * 1024 * 1024
   private val big5 = Charset.forName("Big5")
-  private val endpointLocks = ConcurrentHashMap<String, Mutex>()
   private val bluetoothPolicy = BluetoothReliabilityPolicy()
   private val bluetoothSockets = ConcurrentHashMap<String, BluetoothSocket>()
   private val pendingBluetoothSockets = ConcurrentHashMap<BluetoothSocket, Boolean>()
@@ -263,32 +262,17 @@ class OrangePosPrinterModule : Module() {
     return bytes
   }
 
-  private fun printerTargetKey(target: Map<String, Any>): String = when (target["connection"] as? String) {
-    "network" -> {
-      val host = target["host"] as? String ?: throw IllegalArgumentException("缺少印表機 IP。")
-      val normalizedHost = host.trim().split(".").joinToString(".") { it.toIntOrNull()?.toString() ?: it.lowercase() }
-      "network:$normalizedHost:${(target["port"] as? Number)?.toInt() ?: 9100}"
-    }
-    "bluetooth-spp" -> {
-      val address = target["address"] as? String ?: throw IllegalArgumentException("請先選擇已配對藍牙設備。")
-      "bluetooth:${address.trim().replace('-', ':').uppercase()}"
-    }
-    "usb" -> {
-      val deviceId = target["deviceId"] as? String ?: throw IllegalArgumentException("請先選擇 USB 設備。")
-      "usb:${deviceId.trim()}"
-    }
-    else -> throw IllegalArgumentException("不支援的傳輸方式：${target["connection"]}")
-  }
+  private fun printerTargetKey(target: Map<String, Any>): String = PrinterEndpointLocks.keyForTarget(target)
 
   private suspend fun sendQueued(target: Map<String, Any>, bytes: ByteArray): Int {
     val key = printerTargetKey(target)
-    val lock = endpointLocks.computeIfAbsent(key) { Mutex() }
+    val lock = PrinterEndpointLocks.lockForKey(key)
     return sendQueued(target, bytes, SystemClock.elapsedRealtime() + operationTimeoutMs, key, lock)
   }
 
   private suspend fun sendQueuedSequence(target: Map<String, Any>, payloads: List<ByteArray>, deadline: Long): List<Int> {
     val key = printerTargetKey(target)
-    val lock = endpointLocks.computeIfAbsent(key) { Mutex() }
+    val lock = PrinterEndpointLocks.lockForKey(key)
     val remaining = deadline - SystemClock.elapsedRealtime()
     if (remaining <= 0) throw SocketTimeoutException("列印全程逾時（10 秒）；傳輸已中止。")
     try {
@@ -404,7 +388,7 @@ class OrangePosPrinterModule : Module() {
     } finally { usbConnections.remove(key, connection); try { connection.releaseInterface(intf) } catch (_: Exception) {}; connection.close() }
   }
 
-  private suspend fun sendQueued(target: Map<String, Any>, bytes: ByteArray, deadline: Long, key: String = printerTargetKey(target), lock: Mutex = endpointLocks.computeIfAbsent(key) { Mutex() }): Int {
+  private suspend fun sendQueued(target: Map<String, Any>, bytes: ByteArray, deadline: Long, key: String = printerTargetKey(target), lock: Mutex = PrinterEndpointLocks.lockForKey(key)): Int {
     val remaining = deadline - SystemClock.elapsedRealtime()
     if (remaining <= 0) throw SocketTimeoutException("列印全程逾時（10 秒）；傳輸已中止。")
     try {
