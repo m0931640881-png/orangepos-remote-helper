@@ -46,7 +46,7 @@ class NotificationReprintTaskService : HeadlessJsTaskService() {
       "OrangePOSBackgroundReprint",
       data,
       90_000L,
-      false,
+      action == NotificationReprintReceiver.ACTION_PRINT_CAPTURE,
     )
   }
 }
