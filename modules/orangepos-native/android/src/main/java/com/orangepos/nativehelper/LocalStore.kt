@@ -530,6 +530,7 @@ internal class LocalStore(private val context: Context) {
   }
   fun recordDeliveryCapture(platform: String, platformOrderId: String, captured: JSONObject, rawNodes: JSONArray, forceReprint: Boolean = false): JSONObject? = synchronized(lock) {
     if (platform !in setOf("uber", "foodpanda") || (!forceReprint && !deliveryPlatformEnabled(platform))) return@synchronized null
+    val autoPrintEnabled = platform != "uber" || engineerConfig().optBoolean("autoPrint", true)
     val externalId = platformOrderId.trim().take(80)
     if (externalId.isBlank()) return@synchronized null
     val items = captured.optJSONArray("items") ?: return@synchronized null
@@ -568,13 +569,13 @@ internal class LocalStore(private val context: Context) {
         .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
         .put("items", JSONArray(items.toString())).put("note", note)
         .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
-        .put("units", units).put("nativePrintPending", true).put("printDispatchFailed", false)
+        .put("units", units).put("nativePrintPending", autoPrintEnabled).put("printDispatchFailed", false)
         .put("printSubmitted", false)
       retrySnapshot.put("total", total).put("amount", total).put("amountAvailable", amountAvailable)
         .put("totalEstimated", captured.optBoolean("totalEstimated", !amountAvailable))
         .put("items", JSONArray(items.toString())).put("note", note)
         .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
-        .put("nativePrintPending", true).put("printDispatchFailed", false).put("printSubmitted", false)
+        .put("nativePrintPending", autoPrintEnabled).put("printDispatchFailed", false).put("printSubmitted", false)
         .put("capturedAt", java.time.Instant.ofEpochMilli(now).toString()).put("capturedAtEpochMs", now)
       if (!prefs.edit().putString("delivery_snapshots", snapshots.toString()).putString("orders", allOrders.toString()).commit()) return@synchronized null
       return@synchronized JSONObject(retryOrder.toString())
@@ -598,12 +599,12 @@ internal class LocalStore(private val context: Context) {
       .put("total", total).put("amount", total).put("units", units).put("reprintFlag", forceReprint)
       .put("reprintTarget", if (forceReprint && operationMode() == "dual") "host" else "local")
       .put("createdAt", nowIso).put("capturedAt", nowIso).put("deliverySnapshotId", key)
-      .put("nativePrintPending", autoAccept && !forceReprint)
+      .put("nativePrintPending", autoPrintEnabled && autoAccept && !forceReprint)
     val fullSnapshot = JSONObject(captured.toString())
       .put("snapshotId", if (forceReprint) "$key:reprint:$now" else key).put("platform", platform).put("platformOrderId", externalId)
       .put("cutleryRequired", captured.optBoolean("cutleryRequired", false))
       .put("orderId", id).put("capturedAt", nowIso).put("capturedAtEpochMs", now).put("printSubmitted", false)
-      .put("nativePrintPending", autoAccept && !forceReprint)
+      .put("nativePrintPending", autoPrintEnabled && autoAccept && !forceReprint)
       .put("capturedText", "").put("rawAccessibilityNodes", JSONArray()).put("reprintFlag", forceReprint)
     fullSnapshot.remove("customerName")
     val cutoff = now - 180L * 24 * 60 * 60 * 1000
@@ -1158,6 +1159,7 @@ internal class LocalStore(private val context: Context) {
     if (config.optString("operationMode") !in setOf("dual", "single")) config.put("operationMode", "dual")
     if (!config.has("autoAcceptOrders")) config.put("autoAcceptOrders", true)
     if (!config.has("autoOpenDeliveryOrderDetails")) config.put("autoOpenDeliveryOrderDetails", true)
+    if (!config.has("autoPrint")) config.put("autoPrint", true)
     if (!config.has("uberCommissionRate")) config.put("uberCommissionRate", 32.0)
     if (!config.has("foodpandaCommissionRate")) config.put("foodpandaCommissionRate", 32.0)
     if (!config.has("dualSafOrderEnabled")) config.put("dualSafOrderEnabled", true)
@@ -1216,6 +1218,7 @@ internal class LocalStore(private val context: Context) {
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")
     if (!saved.has("autoAcceptOrders")) saved.put("autoAcceptOrders", true)
     if (!saved.has("autoOpenDeliveryOrderDetails")) saved.put("autoOpenDeliveryOrderDetails", true)
+    if (!saved.has("autoPrint")) saved.put("autoPrint", currentConfig.optBoolean("autoPrint", true))
     for (rateKey in listOf("uberCommissionRate", "foodpandaCommissionRate")) {
       if (!saved.has(rateKey)) saved.put(rateKey, 32.0)
       val rate = saved.optDouble(rateKey, 32.0)

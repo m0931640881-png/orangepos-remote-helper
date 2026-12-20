@@ -24,26 +24,6 @@ function withOrangePOSNative(config) {
     const application = manifest.application?.[0];
     if (application) {
       application.$['android:usesCleartextTraffic'] = 'true';
-      const aliases = application['activity-alias'] || (application['activity-alias'] = []);
-      const aliasName = '.LauncherAlias';
-      let alias = aliases.find((item) => item.$?.['android:name'] === aliasName || item.$?.['android:name']?.endsWith('.LauncherAlias'));
-      if (!alias) {
-        alias = { $: { 'android:name': aliasName } };
-        aliases.push(alias);
-      }
-      Object.assign(alias.$, {
-        'android:name': aliasName,
-        'android:targetActivity': '.MainActivity',
-        'android:enabled': 'true',
-        'android:exported': 'true',
-        'android:label': '@string/app_name',
-        'android:icon': '@mipmap/ic_launcher',
-        'android:roundIcon': '@mipmap/ic_launcher_round',
-      });
-      alias['intent-filter'] = [{
-        action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
-        category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
-      }];
     }
     return mod;
   });

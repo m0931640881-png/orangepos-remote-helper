@@ -102,6 +102,7 @@ export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
   autoAcceptOrders?: boolean;
+  autoPrint?: boolean;
   autoOpenDeliveryOrderDetails?: boolean;
   ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;

@@ -265,7 +265,7 @@ export default function HomeScreen() {
         }
         {
           const printCandidates = added.filter((order) => order.status === "preparing" && !order.nativePrintPending && !autoPrintedOrderIds.current.has(order.id) &&
-            (order.reprintFlag ? order.reprintTarget === "local" && !order.reprintPrintSubmitted : autoAcceptOrdersRef.current) && shouldPrintLocally(order));
+            (order.reprintFlag ? order.reprintTarget === "local" && !order.reprintPrintSubmitted : order.source === "uber" ? tunnelConfig.autoPrint !== false : autoAcceptOrdersRef.current) && shouldPrintLocally(order));
           printCandidates.forEach((order) => {
             autoPrintedOrderIds.current.add(order.id);
             const activePrinter = printerSettingsRef.current;
@@ -492,6 +492,19 @@ export default function HomeScreen() {
       const result = await native.saveEngineerConfig({ ...current, autoOpenDeliveryOrderDetails: enabled });
       if (!result.saved) throw new Error("列表自動點開設定未能保存");
       setConfig((value) => ({ ...value, ...current, autoOpenDeliveryOrderDetails: enabled }));
+    } catch (error) {
+      Alert.alert("設定保存失敗", errorText(error));
+    }
+  };
+
+  const changeAutoPrint = async (enabled: boolean) => {
+    try {
+      const native = await loadNativeBridge();
+      const current = await native.getEngineerConfig();
+      const result = await native.saveEngineerConfig({ ...current, autoPrint: enabled });
+      if (!result.saved) throw new Error("新單自動列印設定未能保存");
+      setConfig((value) => ({ ...value, ...current, autoPrint: enabled }));
+      updateStartupStatus(enabled ? "Uber Eats 新單自動列印已開啟。" : "Uber Eats 新單自動列印已關閉。", false);
     } catch (error) {
       Alert.alert("設定保存失敗", errorText(error));
     }
@@ -1294,7 +1307,10 @@ export default function HomeScreen() {
         : key === "invoice" ? { invoiceModuleEnabled: enabled }
         : key === "reconciliation" ? { reconciliationModuleEnabled: enabled }
         : key === "stealth" ? { stealthModeEnabled: enabled } : {};
-      const next: EngineerConfig = { ...current, ...flags, modes, operationMode: modes.dual ? "dual" : "single" };
+      const next: EngineerConfig = {
+        ...current, ...flags, modes, operationMode: modes.dual ? "dual" : "single",
+        ...(key === "uber" && enabled ? { autoPrint: true, autoOpenDeliveryOrderDetails: true } : {}),
+      };
       const result = await native.saveEngineerConfig(next);
       if (!result.saved) throw new Error("模組設定未能寫入原生 SharedPreferences");
       const anyService = modes.single || modes.dual || modes.uber || modes.foodpanda;
@@ -1363,6 +1379,7 @@ export default function HomeScreen() {
     onShowDeliveryReport: () => { setDeliveryReportReturnToEngineer(true); setShowEngineerPanel(false); setShowDeliveryReport(true); }, onSaveDeliveryRates: () => void saveDeliveryRates(),
     onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void saveEngineerModuleSettings(key),
     onChangeAutoOpenDeliveryDetails: changeAutoOpenDeliveryDetails,
+    onChangeAutoPrint: changeAutoPrint,
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
     ticketStartNumber, setTicketStartNumber, orderSoundEnabled, setOrderSoundEnabled, orderSound, setOrderSound,
     onTestSound: async () => { const native = await loadNativeBridge(); if (!(await native.previewOrderSound(orderSound))) throw new Error("音效無法播放，請檢查裝置音量及 Android 通知權限。"); },
@@ -1737,6 +1754,7 @@ function EngineerModal(props: {
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
   onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void;
   onChangeAutoOpenDeliveryDetails: (enabled: boolean) => void;
+  onChangeAutoPrint: (enabled: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   printerDevices: PrinterDevice[]; printerStatus: string; printerBusy: boolean;
   ticketStartNumber: string; setTicketStartNumber: (value: string) => void; orderSoundEnabled: boolean; setOrderSoundEnabled: (value: boolean) => void;
@@ -1846,6 +1864,7 @@ function EngineerModal(props: {
           <Text style={styles.helpText}>Android 13 以上平板請先點此鈕 ➔ 點右上角「︙」➔ 選擇「允許受限制的設定」，再開啟下方無障礙抓單權限</Text>
           <Pressable style={styles.outlineButton} onPress={props.onOpenAccessibility}><Text style={styles.outlineButtonText}>2. 開啟無障礙抓單權限設定</Text></Pressable>
           <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.autoOpenDeliveryOrderDetails !== false }} onPress={() => props.onChangeAutoOpenDeliveryDetails(props.settings.autoOpenDeliveryOrderDetails === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>列表自動點開明細</Text><Text style={styles.outlineButtonText}>{props.settings.autoOpenDeliveryOrderDetails !== false ? "開啟" : "關閉（僅被動捕獲）"}</Text></Pressable>
+          {props.panelModules.uber ? <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.autoPrint !== false }} onPress={() => props.onChangeAutoPrint(props.settings.autoPrint === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>新單自動列印</Text><Text style={styles.outlineButtonText}>{props.settings.autoPrint !== false ? "開啟" : "關閉"}</Text></Pressable> : null}
           <Pressable style={styles.outlineButton} onPress={props.onOpenBatterySettings}><Text style={styles.outlineButtonText}>前往關閉電池省電限制</Text></Pressable>
           <Text style={styles.helpText}>Android 系統權限需由使用者在系統設定頁明確授權；App 不會代替使用者開啟無障礙權限。</Text>
           <Text style={styles.label}>外送大單語音提醒門檻（新台幣）</Text><TextInput style={styles.input} value={props.deliveryBigOrderThreshold} onChangeText={(value) => props.setDeliveryBigOrderThreshold(value.replace(/[^0-9]/g, "").slice(0, 7))} keyboardType="number-pad" maxLength={7} placeholder="1000" />
