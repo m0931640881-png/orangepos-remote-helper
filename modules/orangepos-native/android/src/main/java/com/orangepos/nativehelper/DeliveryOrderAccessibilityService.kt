@@ -55,6 +55,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private var lastDeliveryContentEventUptime = 0L
   private var activeListOrderId = ""
   private val recentAutomaticClicks = mutableMapOf<String, Long>()
+  private val printedOrderIds = mutableSetOf<String>()
   private var preparingListTopSignature = ""
   private var preparingListLastSignature = ""
   private var preparingListIdleSignature = ""
@@ -78,6 +79,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private var pendingAutoReturnPlatform = ""
   private var pendingAutoReturnStartedAt = 0L
   private var pendingAutoReturnPrintNotRequired = false
+  private var pendingManualAcceptMode = false
   private var pendingManualCapturePrint = false
   private var pendingManualCapturePrintResult: Boolean? = null
   private var autoReturnCloseAttemptAt = 0L
@@ -149,11 +151,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val isUserInteraction = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
       event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED || event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
     if (isUserInteraction && now >= automatedInteractionSuppressUntil) {
-      manualOperationPauseUntil = now + MANUAL_INTERACTION_PAUSE_MS
+      val interactionPause = if (packageName == "com.ubercab.eats.merchant") 0L else MANUAL_INTERACTION_PAUSE_MS
+      manualOperationPauseUntil = now + interactionPause
       handler.removeCallbacks(captureRunnable)
       handler.removeCallbacks(autoReturnBackRunnable)
       capturePending.set(true)
-      handler.postDelayed(captureRunnable, MANUAL_INTERACTION_PAUSE_MS)
+      handler.postDelayed(captureRunnable, interactionPause)
       return
     }
     lastDeliveryScreenPackage = packageName
@@ -196,7 +199,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     } catch (error: Exception) {
       Log.w(TAG, "Periodic delivery order inspection failed safely", error)
     } finally {
-      if (activeService === this) handler.postDelayed(periodicDeliveryInspectionRunnable, PERIODIC_DELIVERY_SCAN_INTERVAL_MS)
+      if (activeService === this) handler.postDelayed(periodicDeliveryInspectionRunnable, periodicScanInterval())
     }
   }
 
@@ -215,6 +218,67 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private fun isAutoOpenDeliveryDetailsEnabled(): Boolean = runCatching {
     LocalStore(applicationContext).engineerConfig().optBoolean("autoOpenDeliveryOrderDetails", true)
   }.getOrDefault(false)
+
+  private fun periodicScanInterval(): Long =
+    if (lastDeliveryScreenPackage == "com.ubercab.eats.merchant") UBER_PERIODIC_SCAN_INTERVAL_MS else PERIODIC_DELIVERY_SCAN_INTERVAL_MS
+
+  private fun hasUberAutoAcceptMarker(lines: List<ScreenLine>): Boolean {
+    val topLeftBand = (resources.displayMetrics.density * UBER_AUTO_ACCEPT_MARKER_BAND_DP).toInt()
+    val leftHalf = (screenWidthPx() * UBER_AUTO_ACCEPT_MARKER_LEFT_RATIO).toInt()
+    return lines.any { line ->
+      line.top in 0..topLeftBand && line.left in 0..leftHalf && UBER_AUTO_ACCEPT_MARKER_PATTERN.containsMatchIn(line.text)
+    }
+  }
+
+  private fun hasUberBottomAction(lines: List<ScreenLine>, pattern: Regex): Boolean = lines.any { line ->
+    line.top >= (screenHeightPx() * UBER_BOTTOM_ACTION_TOP_RATIO).toInt() && pattern.containsMatchIn(line.text.trim())
+  }
+
+  private fun isUberAutomaticCaptureFlow(lines: List<ScreenLine>): Boolean =
+    activeAutoOpenKey.substringBefore('|') == "uber" || hasUberAutoAcceptMarker(lines)
+
+  private fun isUberManualAcceptedDetail(lines: List<ScreenLine>): Boolean =
+    !isUberAutomaticCaptureFlow(lines) && hasUberBottomAction(lines, UBER_READY_BUTTON_PATTERN) &&
+      !hasUberBottomAction(lines, UBER_ACCEPT_BUTTON_PATTERN)
+
+  private fun scanSessionTimeout(platform: String): Long =
+    if (platform == "uber") UBER_SCAN_SESSION_TIMEOUT_MS else SCAN_SESSION_TIMEOUT_MS
+
+  private fun detailOpenWatchdogTimeout(platform: String): Long =
+    if (platform == "uber") UBER_DETAIL_OPEN_WATCHDOG_MS else DETAIL_OPEN_WATCHDOG_MS
+
+  private fun autoOpenRetryInterval(platform: String): Long =
+    if (platform == "uber") UBER_AUTO_OPEN_RETRY_INTERVAL_MS else AUTO_OPEN_RETRY_INTERVAL_MS
+
+  private fun detailVerifyPollInterval(platform: String): Long =
+    if (platform == "uber") UBER_DETAIL_VERIFY_POLL_MS else DETAIL_VERIFY_POLL_MS
+
+  private fun clickOpenVerifyTimeout(platform: String): Long =
+    if (platform == "uber") UBER_CLICK_OPEN_VERIFY_TIMEOUT_MS else CLICK_OPEN_VERIFY_TIMEOUT_MS
+
+  private fun autoPrintPollInterval(platform: String): Long =
+    if (platform == "uber") UBER_AUTO_PRINT_POLL_INTERVAL_MS else AUTO_PRINT_POLL_INTERVAL_MS
+
+  private fun autoPrintStatusTimeout(platform: String): Long =
+    if (platform == "uber") UBER_AUTO_PRINT_STATUS_TIMEOUT_MS else AUTO_PRINT_STATUS_TIMEOUT_MS
+
+  private fun autoReturnAfterPrintDelay(platform: String): Long =
+    if (platform == "uber") UBER_AUTO_RETURN_AFTER_PRINT_DELAY_MS else AUTO_RETURN_AFTER_PRINT_DELAY_MS
+
+  private fun autoReturnRetryDelay(platform: String): Long =
+    if (platform == "uber") UBER_AUTO_RETURN_RETRY_DELAY_MS else AUTO_RETURN_RETRY_DELAY_MS
+
+  private fun autoReturnListSettle(platform: String): Long =
+    if (platform == "uber") UBER_LIST_RETURN_SETTLE_MS else AUTO_RETURN_LIST_SETTLE_MS
+
+  private fun listIdlePollInterval(platform: String): Long =
+    if (platform == "uber") UBER_LIST_IDLE_POLL_INTERVAL_MS else LIST_IDLE_POLL_DELAY_MS
+
+  private fun listScrollRenderDelay(platform: String): Long =
+    if (platform == "uber") UBER_LIST_SCROLL_RENDER_DELAY_MS else LIST_SCROLL_RENDER_DELAY_MS
+
+  private fun printedOrderKey(platform: String, orderId: String): String =
+    "${platform.lowercase(Locale.ROOT)}|${orderId.trim().uppercase(Locale.ROOT)}"
 
   private fun isAutoAcceptPreparingList(platform: String, root: AccessibilityNodeInfo, lines: List<ScreenLine>, visibleText: String): Boolean {
     if (platform !in setOf("uber", "foodpanda") || !LocalStore(applicationContext).deliveryPlatformEnabled(platform)) return false
@@ -282,7 +346,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         resetScan(); return
       }
       if (!manual && !LocalStore(applicationContext).deliveryPlatformEnabled(platform)) { resetScan(); return }
-      if (activeScanOrderId.isNotBlank() && android.os.SystemClock.uptimeMillis() - scanLastTouchedAt > SCAN_SESSION_TIMEOUT_MS) {
+      if (activeScanOrderId.isNotBlank() && android.os.SystemClock.uptimeMillis() - scanLastTouchedAt > scanSessionTimeout(platform)) {
         val keepManualCapture = manualCaptureActive
         resetScan()
         manualCaptureActive = keepManualCapture
@@ -298,6 +362,16 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val visibleText = lines.joinToString("\n") { it.text }
       if (platform == "uber" && isAwaitingUberManualAcceptance(lines, visibleText)) {
         if (manual) finishManualCapture("Uber 訂單尚待店員按下接受，尚未擷取；改由歷史訂單補印。")
+        resetScan()
+        return
+      }
+      val automaticUberFlow = platform == "uber" && isUberAutomaticCaptureFlow(lines)
+      val manualAcceptedUberDetail = platform == "uber" && isUberManualAcceptedDetail(lines)
+      if (!manual && platform == "uber" && !automaticUberFlow && !manualAcceptedUberDetail) {
+        resetScan()
+        return
+      }
+      if (!manual && automaticUberFlow && hasUberBottomAction(lines, UBER_ACCEPT_BUTTON_PATTERN)) {
         resetScan()
         return
       }
@@ -328,7 +402,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       }
       if (!manual && activeAutoOpenVerified && !hasDetailTrigger) {
         capturePending.set(true)
-        handler.postDelayed(captureRunnable, DETAIL_VERIFY_POLL_MS)
+        handler.postDelayed(captureRunnable, detailVerifyPollInterval(platform))
         return
       }
       if (activeAutoOpenKey.isNotBlank() && !activeAutoOpenVerified) {
@@ -343,7 +417,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         val readyTabActive = platform == "uber" && (isReadyTabSelected(root) || (readyTabVisible && preparingIds.isEmpty()))
         if (readyTabActive || historicalTab) { resetScan(); return }
         if (preparingTab && !historicalTab && isAutoAcceptPreparingList(platform, root, lines, visibleText)) {
-          if (isAutoOpenDeliveryDetailsEnabled()) handlePreparingOrderList(root, platform, lines)
+          if (platform == "uber" || isAutoOpenDeliveryDetailsEnabled()) handlePreparingOrderList(root, platform, lines)
           else resetScan()
           return
         }
@@ -385,7 +459,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
       val detailStartedAt = if (activeAutoOpenKey.substringBefore('|') == platform && activeAutoOpenStartedAt > 0L)
         activeAutoOpenStartedAt else scanStartedAt
-      val detailTimeoutMs = if (platform == "uber") UBER_DETAIL_CONTENT_LOAD_TIMEOUT_MS else DETAIL_CONTENT_LOAD_TIMEOUT_MS
+      val detailTimeoutMs = detailContentTimeout(platform)
       if (detailStartedAt > 0L && android.os.SystemClock.uptimeMillis() - detailStartedAt >= detailTimeoutMs) {
         val candidate = parse(platform, scanLines, allowEstimatedTotal = true)
         if (candidate != null) {
@@ -395,9 +469,11 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         } else {
           Log.w(TAG, "Order $orderId reached the ${detailTimeoutMs / 1000}-second detail limit without readable product rows; refusing to fabricate a print")
           if (manual) finishManualCapture("明細等待逾時，尚無可辨識商品，未產生假單。", fallbackToHistory = false)
-          automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
-          if (!closeOrderDetailWithX(root)) performGlobalAction(GLOBAL_ACTION_BACK)
-          if (activeAutoOpenKey.isNotBlank()) releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+          if (platform != "uber" || automaticUberFlow) {
+            automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
+            if (!closeOrderDetailWithX(root)) performGlobalAction(GLOBAL_ACTION_BACK)
+            if (activeAutoOpenKey.isNotBlank()) releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
+          }
         }
         resetScan()
         return
@@ -406,8 +482,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val candidate = parse(platform, scanLines)
       val expectedCount = expectedItemCounts[orderId.uppercase(Locale.ROOT)] ?: 0
       val capturedCount = candidate?.let { totalItemUnits(it.items) } ?: 0
-      if (platform == "uber" && expectedCount > 0 && capturedCount == expectedCount && candidate?.amountAvailable == true) {
-        Log.i(TAG, "Order ${orderId.takeLast(5)} matched its header item count and total; immediately dispatching the complete parsed detail")
+      if (platform == "uber" && expectedCount > 0 && capturedCount == expectedCount && candidate != null) {
+        Log.i(TAG, "Order ${orderId.takeLast(5)} matched its header item count; immediately dispatching the complete parsed detail")
         persistCompleteOrder(platform, candidate, scanLines, manual)
         resetScan()
         return
@@ -516,7 +592,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       lastHistoricalPrintAt = now
       candidate.json.put("rawAccessibilityNodes", rawNodes)
         .put("historicalReprint", true).put("reprintFlag", true)
-      val submitted = startManualCapturePrintTask(platform, candidate)
+      val keepDetailAfterManualPrint = platform == "uber" && isUberManualAcceptedDetail(lines)
+      val submitted = startManualCapturePrintTask(platform, candidate, keepDetailAfterManualPrint)
       if (submitted) {
         Toast.makeText(applicationContext, if (forceReprint) "抓到 ${candidate.items.length()} 項商品，正在列印..." else "偵測到已完成歷史訂單，正在補印...", Toast.LENGTH_LONG).show()
         manualCaptureActive = false
@@ -552,6 +629,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (!forceReprint) OrangePOSServerService.announceDeliveryOrder(applicationContext, platform, saved.optDouble("total"))
     if (forceReprint) finishManualCapture("✅ 已送出補印：單號 #${candidate.orderId}")
     if (!forceReprint) {
+      pendingManualAcceptMode = platform == "uber" && isUberManualAcceptedDetail(lines)
       pendingAutoReturnPlatformOrderId = candidate.orderId
       pendingAutoReturnPlatform = platform
       pendingAutoReturnOrderId = saved.optString("id")
@@ -562,8 +640,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       autoReturnListStablePolls = 0
       autoReturnBackFallbackAttempted = false
       handler.removeCallbacks(autoReturnPollRunnable)
-      if (pendingAutoReturnPrintNotRequired) handler.postDelayed(autoReturnBackRunnable, UBER_LIST_RETURN_SETTLE_MS)
-      else handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+      if (pendingManualAcceptMode) {
+        if (autoPrintEnabled) handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(platform))
+      } else if (pendingAutoReturnPrintNotRequired) handler.postDelayed(autoReturnBackRunnable, UBER_LIST_RETURN_SETTLE_MS)
+      else handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(platform))
     }
     Log.i(TAG, "Verified $platform delivery order ${candidate.orderId.takeLast(4)} from $scanPageCount page(s), saved as ${saved.optString("id")}${if (forceReprint) " (manual reprint)" else ""}")
   }
@@ -583,13 +663,14 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun startManualCapturePrintTask(platform: String, candidate: Parsed): Boolean {
+  private fun startManualCapturePrintTask(platform: String, candidate: Parsed, keepDetailOnCompletion: Boolean = false): Boolean {
     return try {
       val orderJson = JSONObject(candidate.json.toString()).put("platform", platform).toString()
       pendingAutoReturnPlatformOrderId = candidate.orderId
       pendingAutoReturnPlatform = platform
       pendingAutoReturnOrderId = ""
       pendingAutoReturnStartedAt = android.os.SystemClock.elapsedRealtime()
+      pendingManualAcceptMode = keepDetailOnCompletion
       pendingManualCapturePrint = true
       pendingManualCapturePrintResult = null
       autoReturnCloseAttemptAt = 0L
@@ -607,7 +688,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         clearPendingAutoReturn()
         false
       } else {
-        handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+        handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(platform))
         true
       }
     } catch (error: Exception) {
@@ -622,10 +703,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       !platformOrderId.trim().equals(pendingAutoReturnPlatformOrderId.trim(), ignoreCase = true) ||
       pendingManualCapturePrintResult != null) return
     pendingManualCapturePrintResult = success
+    if (success) printedOrderIds.add(printedOrderKey(platform, platformOrderId))
     if (!success) Log.w(TAG, "Manual print failed for $platformOrderId; returning to the preparing list after the failure is recorded")
     handler.removeCallbacks(autoReturnPollRunnable)
     handler.removeCallbacks(autoReturnBackRunnable)
-    handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_AFTER_PRINT_DELAY_MS)
+    if (pendingManualAcceptMode) clearPendingAutoReturn()
+    else handler.postDelayed(autoReturnBackRunnable, autoReturnAfterPrintDelay(platform))
   }
 
   private fun startAutomaticCapturePrintTask(platform: String, saved: JSONObject, candidate: Parsed): Boolean {
@@ -1067,8 +1150,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         handler.postDelayed(captureRunnable, 0L)
       } else {
         val elapsed = android.os.SystemClock.uptimeMillis() - activeAutoOpenStartedAt
-        val maxWait = if (stillOnPreparingList) DETAIL_OPEN_WATCHDOG_MS else detailContentTimeout(platform)
-        if (elapsed < maxWait) handler.postDelayed(detailVerifyRunnable, DETAIL_VERIFY_POLL_MS)
+        val maxWait = if (stillOnPreparingList) detailOpenWatchdogTimeout(platform) else detailContentTimeout(platform)
+        if (elapsed < maxWait) handler.postDelayed(detailVerifyRunnable, detailVerifyPollInterval(platform))
       }
     } catch (error: Exception) {
       Log.w(TAG, "Could not verify opened Uber order details", error)
@@ -1144,9 +1227,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     }
 
     val elapsed = android.os.SystemClock.uptimeMillis() - activeAutoOpenStartedAt
-    val maxWait = if (isStillOnList || !detailVisibleOrTransitioning) DETAIL_OPEN_WATCHDOG_MS else detailContentTimeout(platform)
+    val maxWait = if (isStillOnList || !detailVisibleOrTransitioning) detailOpenWatchdogTimeout(platform) else detailContentTimeout(platform)
     if (elapsed < maxWait) {
-      handler.postDelayed(detailWatchdogRunnable, maxOf(DETAIL_VERIFY_POLL_MS, maxWait - elapsed))
+      handler.postDelayed(detailWatchdogRunnable, maxOf(detailVerifyPollInterval(platform), maxWait - elapsed))
       return
     }
 
@@ -1156,12 +1239,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (detailVisibleOrTransitioning) {
       automatedInteractionSuppressUntil = now + AUTO_INTERACTION_SUPPRESSION_MS
       if (!performGlobalAction(GLOBAL_ACTION_BACK)) {
-        handler.postDelayed(detailWatchdogRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+        handler.postDelayed(detailWatchdogRunnable, autoReturnRetryDelay(platform))
         return
       }
-      releaseAutoOpenAttempt(AUTO_RETURN_LIST_SETTLE_MS)
+      releaseAutoOpenAttempt(autoReturnListSettle(platform))
     } else {
-      releaseAutoOpenAttempt(AUTO_OPEN_RETRY_INTERVAL_MS)
+      releaseAutoOpenAttempt(autoOpenRetryInterval(platform))
     }
   }
 
@@ -1189,7 +1272,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val key = stableCardKey(card)
     val attempts = autoOpenAttempts[key] ?: 0
     if (attempts >= AUTO_OPEN_MAX_ATTEMPTS) return false
-    if (now - (autoOpenLastAttemptAt[key] ?: 0L) < AUTO_OPEN_RETRY_INTERVAL_MS) return false
+    if (now - (autoOpenLastAttemptAt[key] ?: 0L) < autoOpenRetryInterval(card.platform)) return false
     autoOpenAttempts[key] = attempts + 1
     autoOpenLastAttemptAt[key] = now
     if (!performPreparingCardTap(root, card)) return false
@@ -1206,7 +1289,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     handler.removeCallbacks(detailVerifyRunnable)
     handler.removeCallbacks(detailWatchdogRunnable)
     handler.postDelayed(detailVerifyRunnable, if (card.platform == "uber") UBER_DETAIL_TRIGGER_DELAY_MS else AUTO_OPEN_DETAIL_VERIFY_DELAY_MS)
-    handler.postDelayed(detailWatchdogRunnable, DETAIL_OPEN_WATCHDOG_MS)
+    handler.postDelayed(detailWatchdogRunnable, detailOpenWatchdogTimeout(card.platform))
     return true
   }
 
@@ -1216,6 +1299,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val signature = pageSignature(lines)
 
     if (pendingAutoReturnPlatformOrderId.isNotBlank()) {
+      if (pendingManualAcceptMode) {
+        handler.removeCallbacks(autoReturnPollRunnable)
+        handler.removeCallbacks(autoReturnBackRunnable)
+        handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(platform))
+        return true
+      }
       if (pendingAutoReturnPrintNotRequired) {
         handler.removeCallbacks(autoReturnPollRunnable)
         handler.removeCallbacks(autoReturnBackRunnable)
@@ -1225,26 +1314,29 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       if (pendingManualCapturePrint) {
         handler.removeCallbacks(autoReturnPollRunnable)
         handler.removeCallbacks(autoReturnBackRunnable)
-        if (pendingManualCapturePrintResult == null) handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
-        else handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_AFTER_PRINT_DELAY_MS)
+        if (pendingManualCapturePrintResult == null) handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(platform))
+        else handler.postDelayed(autoReturnBackRunnable, autoReturnAfterPrintDelay(platform))
         return true
       }
       val snapshot = findUnprintedSnapshot(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId)
       if (snapshot != null) {
         pendingAutoReturnOrderId = snapshot.optString("orderId", pendingAutoReturnOrderId)
         if (snapshot.optBoolean("printSubmitted", false) || snapshot.optBoolean("printDispatchFailed", false)) {
+          if (snapshot.optBoolean("printSubmitted", false)) {
+            printedOrderIds.add(printedOrderKey(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId))
+          }
           handler.removeCallbacks(autoReturnPollRunnable)
           handler.removeCallbacks(autoReturnBackRunnable)
-          handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_AFTER_PRINT_DELAY_MS)
+          handler.postDelayed(autoReturnBackRunnable, autoReturnAfterPrintDelay(platform))
         } else {
           handler.removeCallbacks(autoReturnPollRunnable)
-          handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+          handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(platform))
         }
         return true
       }
-      val clickVerifyWait = CLICK_OPEN_VERIFY_TIMEOUT_MS - (now - pendingAutoReturnStartedAt)
+      val clickVerifyWait = clickOpenVerifyTimeout(platform) - (now - pendingAutoReturnStartedAt)
       if (clickVerifyWait > 0L) {
-        scheduleCapture(minOf(clickVerifyWait, LIST_SCROLL_RENDER_DELAY_MS))
+        scheduleCapture(minOf(clickVerifyWait, listScrollRenderDelay(platform)))
         return true
       }
       clearPendingAutoReturn()
@@ -1256,47 +1348,54 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (returningPreparingListToTop) {
       if (performVerticalScrollBackward(root)) {
         preparingListLastSignature = signature
-        scheduleCapture(LIST_SCROLL_RENDER_DELAY_MS)
+        scheduleCapture(listScrollRenderDelay(platform))
       } else {
         returningPreparingListToTop = false
         preparingListTopSignature = signature
         preparingListIdleSignature = signature
         preparingListNoProgressCount = 0
-        scheduleCapture(LIST_IDLE_POLL_DELAY_MS)
+        scheduleCapture(listIdlePollInterval(platform))
       }
       return true
     }
 
     if (preparingListIdleSignature.isNotBlank() && signature == preparingListIdleSignature) {
-      scheduleCapture(LIST_IDLE_POLL_DELAY_MS)
+      scheduleCapture(listIdlePollInterval(platform))
       return true
     }
     if (signature != preparingListIdleSignature) preparingListIdleSignature = ""
+
+    if (platform == "uber" && !hasUberAutoAcceptMarker(lines)) {
+      scheduleCapture(UBER_PERIODIC_SCAN_INTERVAL_MS)
+      return true
+    }
 
     val visibleCards = findPreparingCards(root, platform)
     updatePreparingCardAlerts(visibleCards, android.os.SystemClock.uptimeMillis())
     val store = LocalStore(applicationContext)
     preparingCardQueue.clear()
     preparingCardQueue.addAll(visibleCards.filter { card ->
-      !store.isDeliveryCaptureKnown(card.platform, card.orderId) ||
-        store.hasRetryableDeliveryCapture(card.platform, card.orderId)
+      printedOrderKey(card.platform, card.orderId) !in printedOrderIds &&
+        (!store.isDeliveryCaptureKnown(card.platform, card.orderId) ||
+          store.hasRetryableDeliveryCapture(card.platform, card.orderId))
     })
     val manualWait = (manualOperationPauseUntil - now).coerceAtLeast(0L)
     if (manualWait > 0L) {
       scheduleCapture(manualWait)
       return true
     }
-    val canOpen = isAutoOpenDeliveryDetailsEnabled() && now >= manualOperationPauseUntil && activeAutoOpenKey.isBlank()
+    val canOpen = (if (platform == "uber") hasUberAutoAcceptMarker(lines) else isAutoOpenDeliveryDetailsEnabled()) &&
+      now >= manualOperationPauseUntil && activeAutoOpenKey.isBlank()
     if (canOpen) {
       val firstCard = preparingCardQueue.firstOrNull { !snapshotPrintedRecently(findSnapshotForCard(it)) }
       if (firstCard != null) {
         val key = stableCardKey(firstCard)
         if ((autoOpenAttempts[key] ?: 0) >= AUTO_OPEN_MAX_ATTEMPTS) {
-          scheduleCapture(LIST_IDLE_POLL_DELAY_MS)
+          scheduleCapture(listIdlePollInterval(platform))
           return true
         }
         val previousClick = autoOpenLastAttemptAt[key] ?: 0L
-        val retryWait = AUTO_OPEN_RETRY_INTERVAL_MS - (now - previousClick)
+        val retryWait = autoOpenRetryInterval(platform) - (now - previousClick)
         if (retryWait > 0L) {
           scheduleCapture(retryWait)
           return true
@@ -1308,7 +1407,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
           handler.removeCallbacks(autoReturnPollRunnable)
           return true
         }
-        scheduleCapture(AUTO_OPEN_RETRY_INTERVAL_MS)
+        scheduleCapture(autoOpenRetryInterval(platform))
         return true
       }
     }
@@ -1320,15 +1419,15 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       returningPreparingListToTop = true
       preparingListNoProgressCount = 0
       if (performVerticalScrollBackward(root)) {
-        scheduleCapture(LIST_SCROLL_RENDER_DELAY_MS)
+        scheduleCapture(listScrollRenderDelay(platform))
       } else {
         returningPreparingListToTop = false
         preparingListTopSignature = signature
         preparingListIdleSignature = signature
-        scheduleCapture(LIST_IDLE_POLL_DELAY_MS)
+        scheduleCapture(listIdlePollInterval(platform))
       }
     } else {
-      scheduleCapture(LIST_SCROLL_RENDER_DELAY_MS)
+      scheduleCapture(listScrollRenderDelay(platform))
     }
     return true
   }
@@ -1336,40 +1435,71 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private fun pollForSuccessfulAutoPrint() {
     if (pendingAutoReturnPlatformOrderId.isBlank() || pendingAutoReturnPlatform !in setOf("uber", "foodpanda")) return
     if (pendingManualCapturePrint) {
+      if (pendingManualAcceptMode) {
+        if (pendingManualCapturePrintResult != null ||
+          android.os.SystemClock.elapsedRealtime() - pendingAutoReturnStartedAt >= autoPrintStatusTimeout(pendingAutoReturnPlatform)) {
+          if (pendingManualCapturePrintResult == true) {
+            printedOrderIds.add(printedOrderKey(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId))
+          }
+          clearPendingAutoReturn()
+        } else {
+          handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(pendingAutoReturnPlatform))
+        }
+        return
+      }
       if (pendingManualCapturePrintResult != null) {
         handler.removeCallbacks(autoReturnBackRunnable)
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_AFTER_PRINT_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnAfterPrintDelay(pendingAutoReturnPlatform))
         return
       }
       val elapsed = android.os.SystemClock.elapsedRealtime() - pendingAutoReturnStartedAt
-      if (elapsed >= AUTO_PRINT_STATUS_TIMEOUT_MS) {
+      if (elapsed >= autoPrintStatusTimeout(pendingAutoReturnPlatform)) {
         pendingManualCapturePrintResult = false
         Log.w(TAG, "Manual delivery print result was not reported before timeout for $pendingAutoReturnPlatformOrderId")
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_AFTER_PRINT_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnAfterPrintDelay(pendingAutoReturnPlatform))
       } else {
-        handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+        handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(pendingAutoReturnPlatform))
       }
+      return
+    }
+    if (pendingManualAcceptMode) {
+      val snapshot = findUnprintedSnapshot(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId)
+      if (snapshot?.optBoolean("printSubmitted", false) == true) {
+        printedOrderIds.add(printedOrderKey(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId))
+        clearPendingAutoReturn()
+        return
+      }
+      val elapsed = android.os.SystemClock.elapsedRealtime() - pendingAutoReturnStartedAt
+      if (snapshot?.optBoolean("printDispatchFailed", false) == true || elapsed >= autoPrintStatusTimeout(pendingAutoReturnPlatform)) {
+        clearPendingAutoReturn()
+        return
+      }
+      handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(pendingAutoReturnPlatform))
       return
     }
     val snapshot = findUnprintedSnapshot(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId)
     if (snapshot != null) {
       pendingAutoReturnOrderId = snapshot.optString("orderId", pendingAutoReturnOrderId)
       if (snapshot.optBoolean("printSubmitted", false) || snapshot.optBoolean("printDispatchFailed", false)) {
+        if (snapshot.optBoolean("printSubmitted", false)) {
+          printedOrderIds.add(printedOrderKey(pendingAutoReturnPlatform, pendingAutoReturnPlatformOrderId))
+        }
         handler.removeCallbacks(autoReturnBackRunnable)
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_AFTER_PRINT_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnAfterPrintDelay(pendingAutoReturnPlatform))
         return
       }
     }
-    handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+    handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(pendingAutoReturnPlatform))
   }
 
   private fun returnToPreparingListAfterPrint() {
     if (pendingAutoReturnPlatformOrderId.isBlank() || pendingAutoReturnPlatform !in setOf("uber", "foodpanda")) return
+    if (pendingManualAcceptMode) return
     if (!pendingAutoReturnPrintNotRequired) {
       if (pendingManualCapturePrint && pendingManualCapturePrintResult == null) {
         val elapsed = android.os.SystemClock.elapsedRealtime() - pendingAutoReturnStartedAt
-        if (elapsed < AUTO_PRINT_STATUS_TIMEOUT_MS) {
-          handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+        if (elapsed < autoPrintStatusTimeout(pendingAutoReturnPlatform)) {
+          handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(pendingAutoReturnPlatform))
           return
         }
         pendingManualCapturePrintResult = false
@@ -1380,9 +1510,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val printSubmitted = if (pendingManualCapturePrint) manualResult == true else snapshot?.optBoolean("printSubmitted", false) == true
       val printFailed = if (pendingManualCapturePrint) manualResult == false else snapshot?.optBoolean("printDispatchFailed", false) == true
       val statusTimedOut = !pendingManualCapturePrint && pendingAutoReturnStartedAt > 0L &&
-        android.os.SystemClock.elapsedRealtime() - pendingAutoReturnStartedAt >= AUTO_PRINT_STATUS_TIMEOUT_MS
+        android.os.SystemClock.elapsedRealtime() - pendingAutoReturnStartedAt >= autoPrintStatusTimeout(pendingAutoReturnPlatform)
       if (!printSubmitted && !printFailed && !statusTimedOut) {
-        handler.postDelayed(autoReturnPollRunnable, AUTO_PRINT_POLL_INTERVAL_MS)
+        handler.postDelayed(autoReturnPollRunnable, autoPrintPollInterval(pendingAutoReturnPlatform))
         return
       }
       if (statusTimedOut && !printSubmitted && !printFailed) {
@@ -1397,24 +1527,24 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     }
     val root = deliveryWindowRoot()
     if (root == null) {
-      if (pendingAutoReturnPlatform == "uber") handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
-      else releaseAutoOpenAttempt(AUTO_RETURN_LIST_SETTLE_MS)
+      if (pendingAutoReturnPlatform == "uber") handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
+      else releaseAutoOpenAttempt(autoReturnListSettle(pendingAutoReturnPlatform))
       return
     }
     val visiblePlatform = platformForPackage(root.packageName?.toString().orEmpty())
     if (visiblePlatform != pendingAutoReturnPlatform) {
       runCatching { root.recycle() }
-      releaseAutoOpenAttempt(AUTO_RETURN_LIST_SETTLE_MS)
+      releaseAutoOpenAttempt(autoReturnListSettle(pendingAutoReturnPlatform))
       return
     }
     automatedInteractionSuppressUntil = now + AUTO_INTERACTION_SUPPRESSION_MS
     if (pendingAutoReturnPlatform != "uber") {
       runCatching { root.recycle() }
       if (!performGlobalAction(GLOBAL_ACTION_BACK)) {
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
         return
       }
-      releaseAutoOpenAttempt(AUTO_RETURN_LIST_SETTLE_MS)
+      releaseAutoOpenAttempt(autoReturnListSettle(pendingAutoReturnPlatform))
       return
     }
 
@@ -1440,7 +1570,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         if (autoReturnListStablePolls >= 1) {
           releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
         } else {
-          handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+          handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
         }
         return
       }
@@ -1454,20 +1584,20 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         if (!closed) {
           autoReturnBackFallbackAttempted = performGlobalAction(GLOBAL_ACTION_BACK)
           if (!autoReturnBackFallbackAttempted) {
-            handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+            handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
             return
           }
         }
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
       } else if (attemptAge >= UBER_X_CLOSE_VERIFY_MS && !autoReturnBackFallbackAttempted) {
         autoReturnBackFallbackAttempted = performGlobalAction(GLOBAL_ACTION_BACK)
         autoReturnCloseAttemptAt = now
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
       } else if (autoReturnBackFallbackAttempted && attemptAge >= UBER_BACK_VERIFY_TIMEOUT_MS) {
         Toast.makeText(applicationContext, "已送印，但未能確認返回 Uber「準備中」列表；請手動回到接單等待區。", Toast.LENGTH_LONG).show()
         releaseAutoOpenAttempt(UBER_LIST_RETURN_SETTLE_MS)
       } else {
-        handler.postDelayed(autoReturnBackRunnable, AUTO_RETURN_RETRY_DELAY_MS)
+        handler.postDelayed(autoReturnBackRunnable, autoReturnRetryDelay(pendingAutoReturnPlatform))
       }
     } finally {
       runCatching { root.recycle() }
@@ -2106,7 +2236,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val MAX_SCAN_LINES = 12000
     private const val MAX_DELIVERY_NOTE_CHARS = 20_000
     private const val MAX_PAGE_OVERLAP = 24
-    private const val MIN_SCREEN_DWELL_MS = 800L
+    private const val MIN_SCREEN_DWELL_MS = 200L
     private const val SCROLL_RENDER_DELAY_MS = 2000L
     private const val NOTIFICATION_CAPTURE_DELAY_MS = 800L
     private const val SCAN_SESSION_TIMEOUT_MS = 15000L
@@ -2118,7 +2248,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val PERIODIC_DELIVERY_SCAN_INTERVAL_MS = 800L
     private const val MANUAL_INTERACTION_PAUSE_MS = 5000L
     private const val AUTO_INTERACTION_SUPPRESSION_MS = 1500L
-    private const val AUTO_CLICK_DEDUPE_MS = 15_000L
+    private const val AUTO_CLICK_DEDUPE_MS = 1500L
     private const val AUTO_CLICK_HISTORY_MS = 60_000L
     private const val CLICK_OPEN_VERIFY_TIMEOUT_MS = 2500L
     private const val AUTO_PRINT_POLL_INTERVAL_MS = 500L
@@ -2126,10 +2256,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val AUTO_RETURN_AFTER_PRINT_DELAY_MS = 500L
     private const val AUTO_RETURN_RETRY_DELAY_MS = 500L
     private const val AUTO_RETURN_LIST_SETTLE_MS = 2000L
-    private const val INITIAL_UBER_CAPTURE_DELAY_MS = 800L
-    private const val UBER_DETAIL_TRIGGER_DELAY_MS = 800L
-    private const val UBER_DETAIL_SCROLL_DELAY_MS = 800L
-    private const val UBER_LIST_RETURN_SETTLE_MS = 800L
+    private const val INITIAL_UBER_CAPTURE_DELAY_MS = 200L
+    private const val UBER_DETAIL_TRIGGER_DELAY_MS = 200L
+    private const val UBER_DETAIL_SCROLL_DELAY_MS = 200L
+    private const val UBER_LIST_RETURN_SETTLE_MS = 200L
     private const val UBER_X_CLOSE_VERIFY_MS = 1000L
     private const val UBER_BACK_VERIFY_TIMEOUT_MS = 2000L
     private const val AUTO_OPEN_DETAIL_VERIFY_DELAY_MS = 2000L
@@ -2137,7 +2267,22 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val DETAIL_STABLE_POLL_COUNT = 2
     private const val DETAIL_OPEN_WATCHDOG_MS = 8_000L
     private const val DETAIL_CONTENT_LOAD_TIMEOUT_MS = 120_000L
-    private const val UBER_DETAIL_CONTENT_LOAD_TIMEOUT_MS = 10_000L
+    private const val UBER_DETAIL_CONTENT_LOAD_TIMEOUT_MS = 2000L
+    private const val UBER_DETAIL_OPEN_WATCHDOG_MS = 2000L
+    private const val UBER_SCAN_SESSION_TIMEOUT_MS = 2000L
+    private const val UBER_PERIODIC_SCAN_INTERVAL_MS = 200L
+    private const val UBER_AUTO_OPEN_RETRY_INTERVAL_MS = 1500L
+    private const val UBER_DETAIL_VERIFY_POLL_MS = 200L
+    private const val UBER_CLICK_OPEN_VERIFY_TIMEOUT_MS = 2000L
+    private const val UBER_AUTO_PRINT_POLL_INTERVAL_MS = 200L
+    private const val UBER_AUTO_PRINT_STATUS_TIMEOUT_MS = 2000L
+    private const val UBER_AUTO_RETURN_AFTER_PRINT_DELAY_MS = 200L
+    private const val UBER_AUTO_RETURN_RETRY_DELAY_MS = 200L
+    private const val UBER_LIST_SCROLL_RENDER_DELAY_MS = 200L
+    private const val UBER_LIST_IDLE_POLL_INTERVAL_MS = 200L
+    private const val UBER_AUTO_ACCEPT_MARKER_BAND_DP = 420
+    private const val UBER_AUTO_ACCEPT_MARKER_LEFT_RATIO = 0.55f
+    private const val UBER_BOTTOM_ACTION_TOP_RATIO = 0.62f
     private const val AUTO_OPEN_MAX_ATTEMPTS = 3
     private const val AUTO_OPEN_RETRY_INTERVAL_MS = 15_000L
     private const val READINESS_ALERT_DELAY_MS = 20_000L
@@ -2161,6 +2306,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private val READY_TAB_PATTERN = Regex("已備妥|\\bready\\b", RegexOption.IGNORE_CASE)
     private val PREPARING_READY_PATTERN = Regex("即將\\s*(?:備妥|備好|完成)|預計\\s*(?:備妥|備好)|備妥時間|\\bready\\s*soon\\b", RegexOption.IGNORE_CASE)
     private val UBER_UPCOMING_READY_PATTERN = Regex("即將\\s*備妥", RegexOption.IGNORE_CASE)
+    private val UBER_AUTO_ACCEPT_MARKER_PATTERN = Regex("自動接受|自動接單|auto\\s*[- ]?accept(?:ance|ing)?", RegexOption.IGNORE_CASE)
+    private val UBER_ACCEPT_BUTTON_PATTERN = Regex("^(?:接受(?:訂單)?|接單|accept(?:\\s+order)?)$", RegexOption.IGNORE_CASE)
+    private val UBER_READY_BUTTON_PATTERN = Regex("^(?:已備妥|已備好|mark\\s+as\\s+ready|ready)$", RegexOption.IGNORE_CASE)
     private val GREEN_NEW_ORDER_PATTERN = Regex("(?:\\d+\\s*)?個新訂單|新訂單|請在[\\s\\S]{0,40}?分鐘內接受|^\\s*新\\s*$", RegexOption.IGNORE_CASE)
     private val PREPARING_COUNT_PATTERN = Regex("(?:準備中|備餐中|preparing)\\s*[（(]?\\s*(\\d{1,2})\\s*[）)]?", RegexOption.IGNORE_CASE)
     private val ITEM_COUNT_PATTERN = Regex("(\\d{1,3})\\s*(?:件\\s*(?:商品|品項|個商品)|items?\\b)", RegexOption.IGNORE_CASE)
