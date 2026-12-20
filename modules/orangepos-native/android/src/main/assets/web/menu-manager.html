@@ -169,7 +169,7 @@
   async function saveMenu() {
     if(!state.editable){setStatus('雙機版菜單由橘點 POS 主機管理，無法從此處儲存。','error');return;}
     setBusy(true);setStatus('正在儲存菜單…');
-    try{const menu=exportPayload();const result=await request('/api/menu-manager/save',{method:'POST',body:JSON.stringify({menu})});state.menu=normalizeMenu(result.menu||menu);render();setStatus('菜單已儲存並立即生效。','success');}
+    try{const menu=exportPayload();const result=await request('/api/menu-manager/save',{method:'POST',body:JSON.stringify({menu})});state.menu=normalizeMenu(result.menu||menu);render();setStatus('菜單已儲存並立即生效。','success');window.ReactNativeWebView?.postMessage(JSON.stringify({type:'menu-saved'}));}
     catch(error){setStatus('儲存失敗：'+(error.message||'未知錯誤'),'error');}
     finally{setBusy(false);}
   }

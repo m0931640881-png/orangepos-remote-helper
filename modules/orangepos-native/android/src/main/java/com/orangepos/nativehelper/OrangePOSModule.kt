@@ -228,6 +228,55 @@ class OrangePOSModule : Module() {
       jsonArrayToList(LocalStore(context).history())
     }
 
+    Function("getMenuEditorState") {
+      val store = LocalStore(context)
+      val menu = SafSync.canonicalMenu(store.menu(), "hq", store.menu())
+        ?: JSONObject().put("updatedAt", 0L).put("updatedBy", "hq")
+          .put("tables", JSONArray()).put("categories", JSONArray()).put("items", JSONArray())
+          .put("modifierGroups", JSONArray()).put("addons", JSONArray())
+      JSONObject().put("ok", true).put("menu", menu).toString()
+    }
+
+    val saveMenuFromHelper: suspend (String) -> String = { rawJson ->
+      withContext(Dispatchers.IO) {
+        if (rawJson.toByteArray(Charsets.UTF_8).size > 1_000_000) {
+          JSONObject().put("ok", false).put("error", "menu_too_large").toString()
+        } else {
+          val input = runCatching { JSONObject(rawJson) }.getOrNull()
+          if (input == null) {
+            JSONObject().put("ok", false).put("error", "invalid_json").toString()
+          } else {
+            val store = LocalStore(context)
+            val currentMenu = store.menu()
+            val canonical = SafSync.canonicalMenu(input, "hq", currentMenu)
+            val updatedAt = input.optLong("updatedAt", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+            when {
+              canonical == null -> JSONObject().put("ok", false).put("error", "invalid_menu").toString()
+              currentMenu.optLong("updatedAt", 0L) > updatedAt -> JSONObject().put("ok", false).put("error", "stale_menu_version").toString()
+              else -> {
+                canonical.put("updatedAt", updatedAt).put("updatedBy", "hq")
+                store.saveMenu(canonical)
+                var syncMessage = "菜單已更新至小助手本機快取。"
+                if (store.operationMode() != "single") {
+                  val lanEnabled = LanPosSync.enabled(context)
+                  if (lanEnabled && LanPosSync.sendMenu(context, canonical)) {
+                    syncMessage = "本機菜單已更新，並已送交 POS 主機 LAN 菜單同步路徑。"
+                  } else if (SafSync.hasAccess(context)) {
+                    val safError = SafSync.writeMenuUpdate(context, canonical)
+                    syncMessage = if (safError == null) "本機菜單已更新，並已寫入既有 SAF menu_sync.json 待主機套用。" else "本機菜單已更新，但 LAN／SAF 同步失敗：$safError"
+                  } else {
+                    syncMessage = "本機菜單已更新；LAN 未確認且沒有可用 SAF 共享資料夾。"
+                  }
+                }
+                JSONObject().put("ok", true).put("menu", canonical).put("message", syncMessage).toString()
+              }
+            }
+          }
+        }
+      }
+    }
+    AsyncFunction("saveMenuFromHelper") Coroutine saveMenuFromHelper
+
     Function("recordPrintedTestOrder") { order: Map<String, Any?> ->
       LocalStore(context).recordPrintedTestOrder(mapToJsonObject(order))
     }

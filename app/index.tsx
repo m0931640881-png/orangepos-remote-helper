@@ -30,6 +30,7 @@ import { emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/pr
 import { invoicePrintFailure, sendInvoiceProof } from "@/lib/orangepos/invoice-proof";
 import { WebView } from "react-native-webview";
 import { base64ToBytes, menuFromCsv, menuFromXlsx } from "@/lib/orangepos/menu-import";
+import { MENU_CLOUD_SYNC_INTERVAL_MS, MENU_WORKER_URL, postMenuToWorker, readMenuTimestamp, readWorkerMenuResponse } from "@/lib/orangepos/menu-cloud-sync";
 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
@@ -83,6 +84,15 @@ async function loadNativeBridge() {
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error ?? "未知錯誤");
+}
+
+async function publishLocalMenuToWorker(storeIdValue: string) {
+  const storeId = storeIdValue.trim() || DEFAULT_STORE_ID;
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(storeId)) throw new Error("分店代號格式不正確，無法同步菜單。");
+  const native = await loadNativeBridge();
+  const localState = JSON.parse(await native.getMenuEditorState()) as { ok?: boolean; menu?: Record<string, unknown> };
+  if (localState.ok === false || !localState.menu) throw new Error("無法讀取本機菜單，雲端同步已略過。");
+  return postMenuToWorker(storeId, localState.menu);
 }
 
 type VirtualPrintEvent = { id: string; orderId: string; kind: "auto" | "reprint"; at: number };
@@ -866,6 +876,50 @@ export default function HomeScreen() {
     });
     return () => subscription.remove();
   }, [ready, reportFailure]);
+
+  useEffect(() => {
+    if (!ready || !routingSettingsLoaded) return;
+    let cancelled = false;
+    let syncing = false;
+    const syncMenu = async () => {
+      if (cancelled || syncing) return;
+      const boundStoreId = storeId.trim() || DEFAULT_STORE_ID;
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(boundStoreId)) return;
+      syncing = true;
+      try {
+        const native = await loadNativeBridge();
+        const localState = JSON.parse(await native.getMenuEditorState()) as { ok?: boolean; menu?: Record<string, unknown> };
+        if (localState.ok === false || !localState.menu) throw new Error("無法讀取本機菜單");
+        const localMenu = localState.menu;
+        const localUpdatedAt = readMenuTimestamp(localMenu.updatedAt);
+        const response = await fetch(`${MENU_WORKER_URL}/api/menu?storeId=${encodeURIComponent(boundStoreId)}`, {
+          method: "GET", cache: "no-store", headers: { Accept: "application/json" },
+        });
+        if (cancelled) return;
+        if (response.status === 404 && localUpdatedAt > 0) {
+          void postMenuToWorker(boundStoreId, localMenu);
+          return;
+        }
+        if (!response.ok) throw new Error(`Worker 菜單查詢失敗（${response.status}）`);
+        const cloud = readWorkerMenuResponse(await response.json());
+        if (cancelled) return;
+        if (!cloud.updatedAt) throw new Error("Worker 菜單回應缺少有效 updatedAt");
+        if (cloud.updatedAt > localUpdatedAt) {
+          const result = JSON.parse(await native.saveMenuFromHelper(JSON.stringify({ ...cloud.menu, updatedAt: cloud.updatedAt }))) as { ok?: boolean; error?: string; message?: string };
+          if (!result.ok && result.error !== "stale_menu_version") throw new Error(result.error || result.message || "無法套用較新的雲端菜單");
+        } else if (localUpdatedAt > cloud.updatedAt) {
+          void postMenuToWorker(boundStoreId, localMenu);
+        }
+      } catch (error) {
+        console.warn("OrangePOS menu cloud sync failed", error);
+      } finally {
+        syncing = false;
+      }
+    };
+    void syncMenu();
+    const timer = setInterval(() => { void syncMenu(); }, MENU_CLOUD_SYNC_INTERVAL_MS);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [ready, routingSettingsLoaded, storeId]);
 
   useEffect(() => {
     const locked = !ready || !licenseStatus.valid;
@@ -1822,6 +1876,10 @@ export default function HomeScreen() {
     let message: { type?: string; filename?: string; text?: string; base64?: string };
     try { message = JSON.parse(event.nativeEvent.data); }
     catch { return; }
+    if (message.type === "menu-saved") {
+      void publishLocalMenuToWorker(storeId).catch((error) => console.warn("Could not publish saved menu to Worker", error));
+      return;
+    }
     if (message.type !== "import-menu-csv" && message.type !== "import-menu-xlsx") return;
     menuImportBusy.current = true;
     const sendResult = (ok: boolean, resultMessage: string) => {
@@ -1840,6 +1898,7 @@ export default function HomeScreen() {
       });
       const savedBody = await saveResponse.json() as { message?: string; error?: string };
       if (!saveResponse.ok) throw new Error(savedBody.message || savedBody.error || `菜單儲存失敗（${saveResponse.status}）`);
+      void publishLocalMenuToWorker(storeId).catch((error) => console.warn("Could not publish imported menu to Worker", error));
       sendResult(true, `「${message.filename || "菜單檔案"}」已合併匯入並立即生效。`);
     } catch (error) {
       sendResult(false, `匯入失敗：${errorText(error)}`);
@@ -2575,7 +2634,7 @@ function EngineerModal(props: {
         <Text style={styles.label}>門市名稱</Text><TextInput style={styles.input} value={props.storeName} onChangeText={props.setStoreName} placeholder="例如：橘點台北店" />
         <Text style={styles.label}>總部固定轉址伺服器網址</Text><TextInput style={styles.input} value={props.redirectServerUrl} onChangeText={props.setRedirectServerUrl} autoCapitalize="none" keyboardType="url" placeholder={DEFAULT_REDIRECT_SERVER_URL} />
         <Text style={styles.label}>分店代號（Store ID）</Text><TextInput style={styles.input} value={props.storeId} onChangeText={(value) => props.setStoreId(value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80))} autoCapitalize="none" autoCorrect={false} placeholder="store01" />
-        <Text style={styles.helpText}>以上兩項會自動保存。分店代號只可使用英文字母、數字、底線或連字號。</Text>
+        <Text style={styles.helpText}>菜單同步正式網域：{MENU_WORKER_URL}</Text><Text style={styles.helpText}>目前菜單綁定分店代號：{props.storeId.trim() || DEFAULT_STORE_ID}。以上設定會自動保存；分店代號只可使用英文字母、數字、底線或連字號。</Text>
         {(props.panelModules.uber || props.panelModules.foodpanda) ? <>
           <Pressable style={styles.outlineButton} onPress={props.onOpenBatterySettings}><Text style={styles.outlineButtonText}>前往關閉電池省電限制</Text></Pressable>
           <Text style={styles.helpText}>電池背景限制由使用者在 Android 系統設定頁自行確認；App 不會修改系統權限。</Text>
