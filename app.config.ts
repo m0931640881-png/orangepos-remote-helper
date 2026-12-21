@@ -32,6 +32,7 @@ const config: ExpoConfig = {
   plugins: [
     "expo-router",
     "expo-status-bar",
+    "expo-sharing",
     ["expo-build-properties", {
       android: {
         minSdkVersion: 30,

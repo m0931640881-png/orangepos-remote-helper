@@ -28,8 +28,13 @@ export type RemoteOrder = {
   createdAt?: number | string;
   updatedAt?: string;
   source?: string;
+  sourceType?: string;
   sourceLabel?: string;
   serviceMode?: "remote" | "instore_dinein" | "instore_takeout" | "delivery";
+  clientRequestId?: string;
+  orderNumber?: string;
+  shortOrderId?: string;
+  queueNumber?: string;
   platformOrderId?: string;
   cutleryRequired?: boolean;
   historicalReprint?: boolean;

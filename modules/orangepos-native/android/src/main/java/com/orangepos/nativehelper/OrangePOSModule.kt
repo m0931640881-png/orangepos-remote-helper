@@ -236,6 +236,7 @@ class OrangePOSModule : Module() {
     Function("saveEngineerConfig") { config: Map<String, Any?> ->
       // The tunnel token remains in app-private storage and is never written to the POS host folder.
       val json = mapToJsonObject(config)
+      val previousToken = LocalStore(context).engineerConfig().optString("cloudflareTunnelToken").trim()
       val token = json.optString("cloudflareToken", json.optString("cloudflareTunnelToken"))
       json.remove("cloudflareToken")
       json.put("cloudflareTunnelToken", token)
@@ -248,6 +249,9 @@ class OrangePOSModule : Module() {
       if (hostPort !in 1..65535) throw IllegalArgumentException("lan_pos_port_must_be_between_1_and_65535")
       json.put("lanPosHostPort", hostPort)
       LocalStore(context).saveEngineerConfig(json)
+      if (previousToken != token.trim() && LocalStore(context).shouldRunNetworkServer()) {
+        OrangePOSServerService.requestTunnelReconnect(context)
+      }
       val stealthModeEnabled = runCatching { json.optBoolean("stealthModeEnabled", false) }.getOrDefault(false)
       applyLauncherIconVisibility(context, stealthModeEnabled)
       OrangePOSServerService.reconcileNetworkService(context)

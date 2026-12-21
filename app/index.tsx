@@ -30,6 +30,7 @@ const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
 const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
+const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
 const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.7";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
@@ -995,6 +996,26 @@ export default function HomeScreen() {
       const native = await loadNativeBridge();
       const result = await native.setOrderStatus(id, status);
       if (!result.ok) throw new Error(result.error || "狀態更新失敗");
+      const order = orders.find((item) => item.id === id);
+      if (status === "ready" && order && (order.serviceMode === "remote" || order.clientRequestId?.startsWith("qro_"))) {
+        const cloudOrderId = order.clientRequestId?.trim() || (order.id.startsWith("qro_") ? order.id : order.orderNumber?.trim() || order.id);
+        void (async () => {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const response = await fetch(WORKER_ORDER_STATUS_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ storeId: storeId.trim() || DEFAULT_STORE_ID, orderId: cloudOrderId, status: "ready" }),
+              });
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
+              return;
+            } catch (error) {
+              if (attempt === 1) setPrinterStatus(`本機已標記可取餐，但雲端同步失敗：${errorText(error)}`);
+              else await new Promise((resolve) => setTimeout(resolve, 300));
+            }
+          }
+        })();
+      }
       await refresh();
     } catch (error) { reportFailure("單機訂單狀態更新", error); }
   };
@@ -1481,7 +1502,7 @@ export default function HomeScreen() {
         </Pressable>
         <View style={styles.headerRow}>
           <View style={styles.statusWrap}><View style={[styles.led, serverOnline ? styles.ledOn : styles.ledOff]} /><Text style={styles.statusText}>{serverOnline ? "接單服務正常" : "接單服務未連線"}</Text></View>
-          <Text style={styles.countText}>今日線上訂單 <Text style={styles.countNumber}>{todayCount}</Text></Text>
+          {moduleModes.single ? <Text style={styles.countText}>今日線上訂單 <Text style={styles.countNumber}>{todayCount}</Text></Text> : null}
         </View>
         {(moduleModes.uber || moduleModes.foodpanda) ? <View style={styles.deliveryStatusColumn}>
           {moduleModes.uber ? <Pressable accessibilityRole="button" onPress={() => void openSystemSetting("accessibility")} style={styles.deliveryStatusRow}><View style={[styles.led, deliveryAccessibilityEnabled ? styles.ledOn : styles.ledOff]} /><Text style={[styles.deliveryStatusText, deliveryAccessibilityEnabled ? styles.deliveryStatusSuccess : styles.deliveryStatusError]}>{deliveryAccessibilityEnabled ? "Uber Eats 正常接單中" : "Uber Eats 異常（請檢查）・點此開啟設定"}</Text></Pressable> : null}
@@ -1492,13 +1513,13 @@ export default function HomeScreen() {
             <Pressable accessibilityRole="button" accessibilityState={{ selected: autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(true)} style={[styles.acceptModeButton, autoAcceptOrders && styles.acceptModeButtonActive]}><Text style={[styles.acceptModeText, autoAcceptOrders && styles.acceptModeTextActive]}>自動接單</Text></Pressable>
             <Pressable accessibilityRole="button" accessibilityState={{ selected: !autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(false)} style={[styles.acceptModeButton, !autoAcceptOrders && styles.acceptModeButtonManual]}><Text style={[styles.acceptModeText, !autoAcceptOrders && styles.acceptModeTextManual]}>手動接單{pendingCount ? `（${pendingCount}）` : ""}</Text></Pressable>
           </View></View>
-          <Pressable accessibilityRole="button" style={[styles.settingsButton, { backgroundColor: "#EF6A24", borderColor: "#EF6A24" }]} onPress={() => setShowMenuManagement(true)}><Text style={[styles.settingsButtonText, { color: "#FFFFFF" }]}>菜單設定</Text></Pressable>
+          {moduleModes.single ? <Pressable accessibilityRole="button" style={[styles.settingsButton, { backgroundColor: "#EF6A24", borderColor: "#EF6A24" }]} onPress={() => setShowMenuManagement(true)}><Text style={[styles.settingsButtonText, { color: "#FFFFFF" }]}>菜單設定</Text></Pressable> : null}
           <Pressable accessibilityRole="button" style={styles.settingsButton} onPress={() => setShowGeneralSettings(true)}><Text style={styles.settingsButtonText}>一般設定</Text></Pressable>
         </View>
         <Pressable style={styles.qrButton} onPress={() => setShowSupportQr(true)}><Text style={styles.qrButtonText}>▦　查看顧客點餐 QR Code</Text></Pressable>
       </View>
       <ScrollView contentContainerStyle={styles.board}>
-        <OperationsPanel operations={localOperations} dailySummary={dailySummary} dailyReportBusy={dailyReportBusy} showReconciliation={engineerModuleSelection.reconciliation} onPrintDailyReport={() => void printDailyReport()} onShowDeliveryReport={() => { setDeliveryReportReturnToEngineer(false); setShowDeliveryReport(true); }} busy={operationsSaving} savedHint={operationsSavedHint} onBusinessHoursFocus={() => { businessHoursFocusCount.current += 1; }} onBusinessHoursChange={(field, value) => {
+        <OperationsPanel operations={localOperations} dailySummary={dailySummary} dailyReportBusy={dailyReportBusy} showDailyStats={moduleModes.single} showReconciliation={engineerModuleSelection.reconciliation} onPrintDailyReport={() => void printDailyReport()} onShowDeliveryReport={() => { setDeliveryReportReturnToEngineer(false); setShowDeliveryReport(true); }} busy={operationsSaving} savedHint={operationsSavedHint} onBusinessHoursFocus={() => { businessHoursFocusCount.current += 1; }} onBusinessHoursChange={(field, value) => {
           const businessHours = { ...localOperations.businessHours, [field]: value };
           setLocalOperations((current) => ({ ...current, businessHours }));
         }} onBusinessHoursBlur={(field, value) => {
@@ -1529,7 +1550,7 @@ export default function HomeScreen() {
       <EngineerModal {...engineerModalProps} />
       <DeliveryReportModal {...deliveryReportModalProps} />
       <GeneralSettingsModal {...generalSettingsModalProps} />
-      <MenuManagementModal visible={showMenuManagement} onClose={() => setShowMenuManagement(false)} />
+      <MenuManagementModal visible={showMenuManagement && moduleModes.single} onClose={() => setShowMenuManagement(false)} />
       <Modal visible={showSupportQr} transparent animationType="fade" onRequestClose={() => setShowSupportQr(false)}>
         <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>以下 QR Code 統一使用分店永久固定網址；遠端預約需驗證，內用桌邊與現場外帶免填電話及驗證碼。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
           {customerQrUrls.map((item) => <View key={item.id} style={styles.customerQrItem}><Text style={styles.customerQrTitle}>{item.title}</Text><Text style={styles.helpText}>{item.description}</Text>{QRCodeView ? <View style={styles.qrFrame}><QRCodeView value={item.url} size={136} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.emptyText}>QR Code 元件載入中…</Text>}<Text selectable style={styles.qrUrl}>{item.url}</Text></View>)}
@@ -1548,6 +1569,7 @@ function OperationsPanel(props: {
   operations: LocalOperations;
   dailySummary: DailyOperationsSummary;
   dailyReportBusy: boolean;
+  showDailyStats: boolean;
   showReconciliation: boolean;
   onPrintDailyReport: () => void;
   onShowDeliveryReport: () => void;
@@ -1622,6 +1644,7 @@ function OperationsPanel(props: {
         <Text style={[styles.weekdayText, open && styles.weekdayTextOpen]}>週{day.label}{open ? "・營業" : "・公休"}</Text>
       </Pressable>;
     })}</View>
+    {props.showDailyStats ? <>
     <View style={styles.salesSummary}><View><Text style={styles.operationHint}>今日銷售金額</Text><Text style={styles.salesAmount}>{money(operations.todaySalesAmount)}</Text></View><Text style={styles.operationHint}>{props.busy ? "儲存中…" : "依台北時間統計，排除取消／拒絕訂單"}</Text></View>
     <View style={extraStyles.dailyOpsCard}>
       <Text style={styles.operationTitle}>今日即時營運參考</Text>
@@ -1636,6 +1659,7 @@ function OperationsPanel(props: {
       </View>
       <Text style={extraStyles.dailyOpsDisclaimer}>※ 本數據僅供門市即時營運參考，實際應收撥款金額（扣除抽成、優惠與調整項）請以外送平台官方結算帳單為準。</Text>
     </View>
+    </> : null}
   </View>
   <Modal visible={timePickerField !== null} transparent animationType="fade" onRequestClose={() => closeTimePicker(false)}>
     <View style={styles.modalShade}><View style={extraStyles.timePickerModal}>
@@ -1697,7 +1721,7 @@ function HistoryOrder(props: {
         <Pressable accessibilityRole="button" style={extraStyles.rejectPendingButton} onPress={props.onReject}><Text style={extraStyles.rejectPendingText}>拒絕／取消</Text></Pressable>
       </View> : null}
       {props.singleMode && !pending ? <View style={extraStyles.orderActionRow}>
-        {!cancelled ? <Pressable style={extraStyles.orderActionPrimary} onPress={props.onNotify}><Text style={extraStyles.orderActionPrimaryText}>通知客人</Text></Pressable> : null}
+        {!cancelled ? <Pressable style={extraStyles.orderActionPrimary} onPress={props.onNotify}><Text style={extraStyles.orderActionPrimaryText}>通知客人取餐</Text></Pressable> : null}
         {!cancelled ? <Pressable style={extraStyles.orderActionSecondary} onPress={props.onReprint}><Text style={extraStyles.orderActionText}>補單</Text></Pressable> : null}
         {!cancelled ? <Pressable style={extraStyles.orderActionDanger} onPress={props.onDelete}><Text style={extraStyles.orderActionDangerText}>刪除</Text></Pressable> : null}
       </View> : null}

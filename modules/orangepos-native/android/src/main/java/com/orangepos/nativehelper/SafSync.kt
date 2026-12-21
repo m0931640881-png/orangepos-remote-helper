@@ -423,7 +423,7 @@ internal object SafSync {
           if (optionName.isBlank()) return false
           val optionId = choice.optString("id", choice.optString("optionId", "$id-option-$oi")).ifBlank { "$id-option-$oi" }
           val optionPrice = choice.optDouble("price", choice.optDouble("extraPrice", 0.0))
-          if (!optionPrice.isFinite() || optionPrice < 0 || optionPrice > 100_000_000 || optionPrice % 1.0 != 0.0 || !optionIds.add(optionId)) return false
+          if (!optionPrice.isFinite() || optionPrice < -100_000_000 || optionPrice > 100_000_000 || optionPrice % 1.0 != 0.0 || !optionIds.add(optionId)) return false
           options.put(JSONObject().put("id", optionId).put("name", optionName).put("price", optionPrice.toLong()))
         }
         groupMap[id] = JSONObject().put("id", id).put("name", name)
@@ -828,7 +828,9 @@ internal object SafSync {
         val json = JSONObject(body)
         val id = json.optString("id", json.optString("orderId")).takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,80}")) }
           ?: file.name?.removePrefix("ready_")?.removeSuffix(".json")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,80}")) } ?: continue
-        if (LocalStore(context).updateStatus(id, "ready") != null) {
+        val store = LocalStore(context)
+        if (store.updateStatus(id, "ready") != null) {
+          CloudOrderStatusSync.enqueueReady(context, id)
           changed++
           file.delete()
         }

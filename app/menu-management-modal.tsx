@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import * as DocumentPicker from "expo-document-picker";
+import * as FileSystem from "expo-file-system/legacy";
+import * as Sharing from "expo-sharing";
 import { OrangePOSNative } from "@/lib/orangepos/native";
+import { excelCsvToMenu, menuToExcelCsv } from "@/lib/orangepos/menu-excel";
 
 type Category = { id: string; name: string; sortOrder: number };
 type MenuOption = { id: string; name: string; price: number };
@@ -93,7 +97,7 @@ export function MenuManagementModal({ visible, onClose }: { visible: boolean; on
   function beginEditItem(item: MenuItem) {
     const firstGroupId = item.modifierGroupIds[0] ?? "";
     const group = menu.modifierGroups.find((candidate) => candidate.id === firstGroupId);
-    setDraft({ id: item.id, name: item.name, price: String(item.price), categoryId: item.categoryId, available: item.available, groupId: firstGroupId, groupName: group?.name ?? "客製化選項", optionsText: group?.options.map((option) => option.price > 0 ? `${option.name}：${option.price}` : option.name).join("、") ?? "" });
+    setDraft({ id: item.id, name: item.name, price: String(item.price), categoryId: item.categoryId, available: item.available, groupId: firstGroupId, groupName: group?.name ?? "客製化選項", optionsText: group?.options.map((option) => option.price !== 0 ? `${option.name}：${option.price > 0 ? "+" : ""}${option.price}` : option.name).join("、") ?? "" });
   }
 
   function saveItem() {
@@ -104,11 +108,11 @@ export function MenuManagementModal({ visible, onClose }: { visible: boolean; on
       setNotice("商品名稱不可空白；價格須為 0 以上整數，且分類必須有效。"); return;
     }
     const options = [...new Map(draft.optionsText.split(/[、,，\n]/).map((value) => {
-      const match = /^(.*?)(?:\s*[:：]\s*(\d+))?$/.exec(value.trim());
+      const match = /^(.*?)(?:\s*[:：]\s*([+-]?\d+))?$/.exec(value.trim());
       const name = match?.[1]?.trim() ?? "";
       const price = match?.[2] ? Number(match[2]) : 0;
       return [name, { name, price } as const] as const;
-    }).filter(([name, option]) => name && Number.isSafeInteger(option.price) && option.price >= 0))].map(([, option]) => option);
+    }).filter(([name, option]) => name && Number.isSafeInteger(option.price) && Math.abs(option.price) <= 100_000))].map(([, option]) => option);
     const itemId = draft.id ?? id("item");
     const next = JSON.parse(JSON.stringify(menu)) as MenuDocument;
     const old = next.items.find((item) => item.id === itemId);
@@ -166,6 +170,42 @@ export function MenuManagementModal({ visible, onClose }: { visible: boolean; on
     } finally { setSaving(false); }
   }
 
+  async function importMenuCsv() {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({ type: ["text/csv", "text/comma-separated-values", "application/vnd.ms-excel", "text/plain"], copyToCacheDirectory: true, multiple: false });
+      if (picked.canceled || !picked.assets[0]) return;
+      const csv = await FileSystem.readAsStringAsync(picked.assets[0].uri, { encoding: FileSystem.EncodingType.UTF8 });
+      const imported = excelCsvToMenu(csv) as Partial<MenuDocument>;
+      const next: MenuDocument = {
+        updatedAt: menu.updatedAt,
+        updatedBy: menu.updatedBy,
+        categories: imported.categories as Category[] ?? [],
+        items: imported.items as MenuItem[] ?? [],
+        modifierGroups: imported.modifierGroups as ModifierGroup[] ?? [],
+        addons: imported.addons as MenuDocument["addons"] ?? [],
+        tables: imported.tables as string[] ?? [],
+        kitchenPrinters: imported.kitchenPrinters as string[] ?? [],
+      };
+      setMenu(next);
+      setActiveCategoryId(next.categories[0]?.id ?? "");
+      setDraft(null);
+      setNotice("CSV 已匯入本機草稿，取代目前草稿；請核對後按「儲存並同步」套用。成本與庫存欄位不在共用格式內。");
+    } catch (error) { setNotice(`Excel 菜單匯入失敗：${error instanceof Error ? error.message : String(error)}`); }
+  }
+
+  async function exportMenuCsv() {
+    try {
+      if (!FileSystem.cacheDirectory) throw new Error("此裝置無法使用暫存目錄。");
+      const csv = menuToExcelCsv(menu as unknown as Record<string, unknown>);
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+      const uri = `${FileSystem.cacheDirectory}OrangePOS-menu-${stamp}.csv`;
+      await FileSystem.writeAsStringAsync(uri, csv, { encoding: FileSystem.EncodingType.UTF8 });
+      if (!(await Sharing.isAvailableAsync())) throw new Error("此裝置目前沒有可用的分享／儲存目標。");
+      await Sharing.shareAsync(uri, { mimeType: "text/csv", UTI: "public.comma-separated-values-text", dialogTitle: "匯出 OrangePOS 共用菜單 CSV" });
+      setNotice("已開啟系統分享／儲存選單；請選擇 Excel 或檔案位置。");
+    } catch (error) { setNotice(`Excel 菜單匯出失敗：${error instanceof Error ? error.message : String(error)}`); }
+  }
+
   const statusColor = syncInfo.status === "synced" || syncInfo.status === "pending_host_confirmation" || syncInfo.status === "local_only" ? "#146c43" : syncInfo.status === "sync_unavailable" || syncInfo.status === "error" ? "#b42318" : "#667085";
 
   return <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
@@ -182,7 +222,7 @@ export function MenuManagementModal({ visible, onClose }: { visible: boolean; on
         </View>
         {draft ? <View style={s.card}><Text style={s.sectionTitle}>{draft.id ? "編輯商品" : "新增商品"}</Text><Text style={s.label}>商品名稱</Text><TextInput value={draft.name} onChangeText={(name) => setDraft((current) => current ? { ...current, name } : current)} style={s.input} placeholder="商品名稱" maxLength={120} /><Text style={s.label}>價格（元，非負整數）</Text><TextInput value={draft.price} onChangeText={(price) => setDraft((current) => current ? { ...current, price: price.replace(/[^0-9]/g, "") } : current)} style={s.input} keyboardType="number-pad" placeholder="0" /><Text style={s.label}>分類</Text><View style={s.chips}>{menu.categories.map((category) => <Pressable key={category.id} onPress={() => setDraft((current) => current ? { ...current, categoryId: category.id } : current)} style={[s.chip, draft.categoryId === category.id && s.chipSelected]}><Text style={[s.chipText, draft.categoryId === category.id && s.chipTextSelected]}>{category.name}</Text></Pressable>)}</View><Pressable style={s.toggleRow} onPress={() => setDraft((current) => current ? { ...current, available: !current.available } : current)}><View style={[s.checkbox, draft.available && s.checkboxOn]} /><Text style={s.toggleLabel}>{draft.available ? "上架中" : "已下架"}</Text></Pressable><Text style={s.label}>客製化選項群組名稱</Text><TextInput value={draft.groupName} onChangeText={(groupName) => setDraft((current) => current ? { ...current, groupName } : current)} style={s.input} placeholder="例如：甜度／冰量" maxLength={100} /><Text style={s.label}>選項（以頓號或逗號分隔，可輸入名稱：加價）</Text><TextInput value={draft.optionsText} onChangeText={(optionsText) => setDraft((current) => current ? { ...current, optionsText } : current)} style={[s.input, s.multiline]} multiline placeholder="例如：正常冰、少冰、加珍珠：10" /><Text style={s.help}>如商品已有多個客製化群組，本畫面只編輯第一組；其他群組會保留不變。</Text><View style={s.row}><Pressable style={s.smallPrimary} onPress={saveItem}><Text style={s.smallPrimaryText}>儲存商品草稿</Text></Pressable><Pressable style={s.smallButton} onPress={() => setDraft(null)}><Text style={s.smallText}>取消</Text></Pressable></View></View> : null}
       </ScrollView>
-      <View style={s.footer}><Pressable style={[s.saveButton, (saving || loading) && s.disabled]} disabled={saving || loading} onPress={() => void persistMenu()}><Text style={s.saveText}>{loading ? "載入中…" : saving ? "同步中…" : "儲存並同步菜單"}</Text></Pressable></View>
+      <View style={s.footer}><View style={s.csvRow}><Pressable style={s.csvButton} disabled={saving || loading} onPress={() => void exportMenuCsv()}><Text style={s.csvText}>匯出 Excel</Text></Pressable><Pressable style={s.csvButton} disabled={saving || loading} onPress={() => void importMenuCsv()}><Text style={s.csvText}>匯入 Excel</Text></Pressable></View><Pressable style={[s.saveButton, (saving || loading) && s.disabled]} disabled={saving || loading} onPress={() => void persistMenu()}><Text style={s.saveText}>{loading ? "載入中…" : saving ? "同步中…" : "儲存並同步菜單"}</Text></Pressable></View>
     </View>
   </Modal>;
 }
@@ -228,6 +268,9 @@ const s = StyleSheet.create({
   checkboxOn: { backgroundColor: "#12b76a", borderColor: "#12b76a" },
   toggleLabel: { fontSize: 13, fontWeight: "800", color: "#344054" },
   footer: { padding: 12, backgroundColor: "#fff", borderTopWidth: 1, borderTopColor: "#e4e7ec" },
+  csvRow: { flexDirection: "row", gap: 8, marginBottom: 8 },
+  csvButton: { flex: 1, minHeight: 38, borderRadius: 9, borderWidth: 1, borderColor: "#ef6a24", alignItems: "center", justifyContent: "center", backgroundColor: "#fff" },
+  csvText: { color: "#99420f", fontWeight: "800", fontSize: 13 },
   saveButton: { minHeight: 48, borderRadius: 11, backgroundColor: "#ef6a24", alignItems: "center", justifyContent: "center" },
   saveText: { color: "#fff", fontWeight: "900", fontSize: 15 },
   disabled: { opacity: 0.55 },
