@@ -30,6 +30,7 @@ const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
 const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
+const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
 const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.7";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
@@ -729,13 +730,25 @@ export default function HomeScreen() {
       return `${DEFAULT_REDIRECT_SERVER_URL}/${encodeURIComponent(storeId.trim() || DEFAULT_STORE_ID)}`;
     }
   }, [redirectServerUrl, storeId]);
-  const fixedOrderUrl = `${customerBaseUrl}/`;
+  const customerQrBaseUrl = useMemo(() => {
+    const storePath = encodeURIComponent(storeId.trim() || DEFAULT_STORE_ID);
+    try {
+      const configuredUrl = redirectServerUrl.trim();
+      const parsedConfigured = new URL(configuredUrl ? (configuredUrl.includes("://") ? configuredUrl : `https://${configuredUrl}`) : DEFAULT_CUSTOMER_QR_BASE_URL);
+      const legacyDefaultOrigin = new URL(DEFAULT_REDIRECT_SERVER_URL).origin;
+      const parsed = parsedConfigured.origin === legacyDefaultOrigin ? new URL(DEFAULT_CUSTOMER_QR_BASE_URL) : parsedConfigured;
+      return `${parsed.protocol}//${parsed.host}/${storePath}`;
+    } catch {
+      return `${DEFAULT_CUSTOMER_QR_BASE_URL}/${storePath}`;
+    }
+  }, [redirectServerUrl, storeId]);
+  const fixedOrderUrl = `${customerQrBaseUrl}/?mode=remote`;
+  const onsiteOrderUrl = `${customerQrBaseUrl}/`;
   const fixedHqUrl = `${customerBaseUrl}/hq-orangepos`;
   const customerQrUrls = useMemo(() => [
     { id: "remote", title: "遠端線上點餐 QR Code", description: "遠端預約：需填聯絡電話、預計取餐時間與驗證碼。", url: fixedOrderUrl },
-    { id: "dinein", title: "現場內用點餐 QR Code（全店共用，客人自選桌號）", description: "內用掃碼後在結帳區選擇桌號；免填電話、取餐時間與驗證碼。", url: `${customerBaseUrl}/?type=dinein` },
-    { id: "takeout", title: "現場外帶點餐 QR Code", description: "現場外帶：免填電話、取餐時間與驗證碼。", url: `${customerBaseUrl}/?type=takeout` },
-  ], [customerBaseUrl, fixedOrderUrl]);
+    { id: "instore", title: "現場掃碼點餐 QR Code（內用選桌號／現場外帶）", description: "掃碼後選擇內用或現場外帶；免填電話、取餐時間與驗證碼。", url: onsiteOrderUrl },
+  ], [fixedOrderUrl, onsiteOrderUrl]);
   const hqQrUrl = fixedHqUrl;
 
   if (!showAssistant) return (
