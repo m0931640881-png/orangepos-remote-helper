@@ -1,6 +1,7 @@
 package com.orangepos.nativehelper
 
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.ContentValues
 import android.os.Build
@@ -292,7 +293,18 @@ class OrangePOSModule : Module() {
 
     Function("getLanBaseUrl") {
       runCatching {
-        val address = Collections.list(NetworkInterface.getNetworkInterfaces())
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val wifiAddress = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+          connectivity.activeNetwork?.let { network ->
+            connectivity.getNetworkCapabilities(network)
+              ?.takeIf { it.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) }
+              ?.let { connectivity.getLinkProperties(network)?.linkAddresses?.asSequence() }
+              ?.mapNotNull { it.address as? Inet4Address }
+              ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress && it.isSiteLocalAddress }
+              ?.hostAddress
+          }
+        } else null
+        val address = wifiAddress ?: Collections.list(NetworkInterface.getNetworkInterfaces())
           .asSequence()
           .filter { it.isUp && !it.isLoopback }
           .flatMap { Collections.list(it.inetAddresses).asSequence() }

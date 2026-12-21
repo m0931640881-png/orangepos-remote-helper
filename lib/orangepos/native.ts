@@ -20,6 +20,9 @@ export type OrderLine = {
 export type RemoteOrder = {
   id: string;
   phone: string;
+  customerName?: string;
+  pickupName?: string;
+  name?: string;
   deviceId?: string;
   pickupTime: string;
   status: OrderStatus;
@@ -109,6 +112,7 @@ export type EngineerConfig = {
   autoAcceptOrders?: boolean;
   autoPrint?: boolean;
   autoOpenDeliveryOrderDetails?: boolean;
+  receiptCopies?: 1 | 2 | 3;
   ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;

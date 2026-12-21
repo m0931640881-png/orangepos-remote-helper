@@ -62,6 +62,10 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error ?? "未知錯誤");
 }
 
+function receiptCopiesFromConfig(value: unknown): 1 | 2 | 3 {
+  return value === 2 || value === 3 ? value : 1;
+}
+
 export function ErrorBoundary(props: ErrorBoundaryProps) {
   return <RouterErrorFallback {...props} />;
 }
@@ -119,6 +123,7 @@ export default function HomeScreen() {
   const [moduleModes, setModuleModes] = useState<ModuleModes>({ single: false, dual: true, uber: false, foodpanda: false });
   const [deliveryBigOrderThreshold, setDeliveryBigOrderThreshold] = useState("1000");
   const [printerSettings, setPrinterSettings] = useState<PrinterSettings>(DEFAULT_PRINTER);
+  const [receiptCopies, setReceiptCopies] = useState<1 | 2 | 3>(1);
   const [printerModuleEnabled, setPrinterModuleEnabled] = useState(true);
   const [notificationActionRequest, setNotificationActionRequest] = useState<{ action: string; nonce: string } | null>(null);
   const [ticketStartNumber, setTicketStartNumber] = useState("1");
@@ -169,6 +174,8 @@ export default function HomeScreen() {
   const [startupStatus, setStartupStatus] = useState("畫面已就緒；原生服務將於 800ms 後安全初始化。");
   const [startupError, setStartupError] = useState(false);
   const [qrCodeComponent, setQrCodeComponent] = useState<ComponentType<QrCodeProps> | null>(null);
+  const [localOrderQrUrl, setLocalOrderQrUrl] = useState("");
+  const [localOrderQrLoading, setLocalOrderQrLoading] = useState(false);
   const titleTaps = useRef(0);
   const titleTapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const orderBaselineReady = useRef(false);
@@ -280,8 +287,9 @@ export default function HomeScreen() {
               try {
                 const nativeBridge = await loadNativeBridge();
                 if (orderSoundEnabledRef.current) await nativeBridge.previewOrderSound(orderSoundRef.current);
-                const receiptCopies = order.reprintFlag ? Math.max(1, activePrinter.copies) : activePrinter.copies;
-                const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", receiptCopies);
+                const singleLocalAutoReceipt = !dualMode && !order.reprintFlag && order.serviceMode !== "delivery" && order.source !== "uber" && order.source !== "foodpanda";
+                const copyCount = singleLocalAutoReceipt ? receiptCopiesFromConfig(tunnelConfig.receiptCopies) : order.reprintFlag ? Math.max(1, activePrinter.copies) : activePrinter.copies;
+                const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", copyCount, undefined, singleLocalAutoReceipt);
                 const receiptResult = results.receiptResults;
                 const labelResult = results.labelResults;
                 const failed = results.allResults.find((item) => !item.success);
@@ -574,11 +582,13 @@ export default function HomeScreen() {
           const isConfigured = (await storageModule.default.getItem(SETUP_KEY)) === "yes";
           const saved = await native.getEngineerConfig();
           if (cancelled) return;
+          const savedReceiptCopies = receiptCopiesFromConfig(saved.receiptCopies);
           const restoredModuleSelection = engineerModuleSelectionFromConfig(saved);
           setEngineerModuleSelection(restoredModuleSelection);
           setEngineerModuleSelectionLoaded(true);
           setPrinterModuleEnabled(restoredModuleSelection.printer);
-          setConfig(saved);
+          setConfig({ ...saved, receiptCopies: savedReceiptCopies });
+          setReceiptCopies(savedReceiptCopies);
           setLicenseStatus(await native.getLicenseStatus());
           setAutoAcceptOrders(saved.autoAcceptOrders !== false);
           const rawRestoredModes: ModuleModes = saved.modes || { single: saved.operationMode === "single", dual: saved.operationMode !== "single", uber: false, foodpanda: false };
@@ -711,6 +721,22 @@ export default function HomeScreen() {
       });
     return () => { cancelled = true; };
   }, [configured, showSupportQr, showHqQr, qrCodeComponent, reportFailure]);
+
+  useEffect(() => {
+    if (!showSupportQr) return;
+    let cancelled = false;
+    setLocalOrderQrLoading(true);
+    void loadNativeBridge().then((native) => native.getLanBaseUrl()).then((baseUrl) => {
+      if (cancelled) return;
+      const normalized = baseUrl.trim().replace(/\/+$/, "");
+      setLocalOrderQrUrl(normalized ? `${normalized}/local-order` : "");
+    }).catch(() => {
+      if (!cancelled) setLocalOrderQrUrl("");
+    }).finally(() => {
+      if (!cancelled) setLocalOrderQrLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [showSupportQr]);
 
   const history = useMemo(() => orders.filter((order) => {
     if (!["pending", "preparing", "ready", "cancelled", "canceled"].includes(order.status)) return false;
@@ -1096,7 +1122,7 @@ export default function HomeScreen() {
   const saveGeneralPrinterSettings = async () => {
     const native = await loadNativeBridge();
     const current = await native.getEngineerConfig();
-    const result = await native.saveEngineerConfig({ ...current, autoAcceptOrders, printerModuleEnabled, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } } });
+    const result = await native.saveEngineerConfig({ ...current, autoAcceptOrders, printerModuleEnabled, receiptCopies, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } } });
     if (!result.saved) throw new Error("印表機設定未能保存");
     setPrinterStatus("印表機設定已保存。");
     return true;
@@ -1440,11 +1466,11 @@ export default function HomeScreen() {
   const generalSettingsModalProps = {
     visible: showGeneralSettings, onClose: () => setShowGeneralSettings(false),
     autoAcceptOrders, setAutoAcceptOrders: changeAutoAcceptMode,
-    printerSettings, setPrinterSettings,
+    printerSettings, setPrinterSettings, receiptCopies, setReceiptCopies,
     receiptDevices, labelDevices, receiptPrinterStatus, labelPrinterStatus,
     receiptPrinterBusy, labelPrinterBusy, onLoadDevices: loadGeneralPrinterDevices,
     isPrintingLabel,
-    onSelectPrinterDevice: selectPrinterDevice, onSavePrinterSettings: saveGeneralPrinterSettings,
+    onSelectPrinterDevice: selectPrinterDevice, onSavePrinterSettings: saveGeneralPrinterSettings, onSaveReceiptCopies: saveGeneralPrinterSettings,
     onTestPrinter: printTestReceipt, onTestLabel: printTestLabel, onTestProfile: testPrinterProfile,
   };
 
@@ -1565,8 +1591,9 @@ export default function HomeScreen() {
       <GeneralSettingsModal {...generalSettingsModalProps} />
       <MenuManagementModal visible={showMenuManagement && moduleModes.single} onClose={() => setShowMenuManagement(false)} />
       <Modal visible={showSupportQr} transparent animationType="fade" onRequestClose={() => setShowSupportQr(false)}>
-        <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>以下 QR Code 統一使用分店永久固定網址；遠端預約需驗證，內用桌邊與現場外帶免填電話及驗證碼。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
+        <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>遠端預約與現場雲端掃碼使用分店固定網址；店內同 Wi-Fi QR 則直連本機 Port 8080，訂單不經雲端。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
           {customerQrUrls.map((item) => <View key={item.id} style={styles.customerQrItem}><Text style={styles.customerQrTitle}>{item.title}</Text><Text style={styles.helpText}>{item.description}</Text>{QRCodeView ? <View style={styles.qrFrame}><QRCodeView value={item.url} size={136} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.emptyText}>QR Code 元件載入中…</Text>}<Text selectable style={styles.qrUrl}>{item.url}</Text></View>)}
+          <View style={styles.customerQrItem}><Text style={styles.customerQrTitle}>📶 店內同 Wi-Fi 掃碼點餐 QR Code（免月租／零雲端流量）</Text><Text style={styles.helpText}>顧客需連接店內同一 Wi-Fi；下單直接送到小助手本機，無須 Cloudflare 訂單請求。</Text>{localOrderQrLoading ? <Text style={styles.emptyText}>正在偵測目前 Wi-Fi 區網網址…</Text> : localOrderQrUrl && QRCodeView ? <View style={styles.qrFrame}><QRCodeView value={localOrderQrUrl} size={136} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.emptyText}>{QRCodeView ? "目前無法取得 Wi-Fi 區網網址；請確認手機已連接店內 Wi-Fi。" : "QR Code 元件載入中…"}</Text>}{localOrderQrUrl ? <Text selectable style={styles.qrUrl}>{localOrderQrUrl}</Text> : null}</View>
         </ScrollView><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => setShowSupportQr(false)}><Text style={styles.secondaryText}>關閉</Text></Pressable></View></View></View>
       </Modal>
     </View>
@@ -2015,13 +2042,15 @@ function EngineerModal(props: {
 function GeneralSettingsModal(props: {
   visible: boolean; onClose: () => void; autoAcceptOrders: boolean; setAutoAcceptOrders: (value: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
-  onSavePrinterSettings: () => Promise<boolean>; onTestProfile: (profile: PrinterProfile) => Promise<void>;
+  receiptCopies: 1 | 2 | 3; setReceiptCopies: (value: 1 | 2 | 3) => void;
+  onSavePrinterSettings: () => Promise<boolean>; onSaveReceiptCopies: () => Promise<boolean>; onTestProfile: (profile: PrinterProfile) => Promise<void>;
 }) {
   const [expandedId, setExpandedId] = useState<PrinterProfile["id"] | null>(null);
   const [scanningId, setScanningId] = useState<PrinterProfile["id"] | null>(null);
   const [devices, setDevices] = useState<Record<string, PrinterDevice[]>>({});
   const [status, setStatus] = useState<Record<string, string>>({});
   const [testBusy, setTestBusy] = useState<string | null>(null);
+  const [receiptCopiesStatus, setReceiptCopiesStatus] = useState("");
   const [enabledProfiles, setEnabledProfiles] = useState<PrinterProfile[]>(props.printerSettings.profiles || emptyPrinterProfiles());
   useEffect(() => {
     const profiles = props.printerSettings.profiles || migratePrinterProfiles(props.printerSettings);
@@ -2097,6 +2126,7 @@ function GeneralSettingsModal(props: {
         <Pressable accessibilityRole="button" accessibilityState={{ selected: props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(true)} style={[extraStyles.modeChoice, props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>自動接單（預設）</Text></Pressable>
         <Pressable accessibilityRole="button" accessibilityState={{ selected: !props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(false)} style={[extraStyles.modeChoice, !props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, !props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>手動接單</Text></Pressable>
       </View></View>
+      <View style={styles.operationsCard}><Text style={styles.operationTitle}>單機自動接單收據份數</Text><Text style={styles.helpText}>僅套用單機模式自動接到的本地訂單；雙機模式維持原列印設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: 1, label: "1張（預設）" }, { value: 2, label: "2張（含廚房存根聯）" }, { value: 3, label: "3張" }] as const).map((option) => <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: props.receiptCopies === option.value }} onPress={() => { props.setReceiptCopies(option.value); setReceiptCopiesStatus(""); }} style={[extraStyles.modeChoice, { minWidth: 120 }, props.receiptCopies === option.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.receiptCopies === option.value && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View><Pressable style={styles.primaryButton} onPress={() => { void props.onSaveReceiptCopies().then(() => setReceiptCopiesStatus("收據份數設定已保存。"), (error) => setReceiptCopiesStatus(`設定保存失敗：${errorText(error)}`)); }}><Text style={styles.primaryButtonText}>儲存收據份數</Text></Pressable>{receiptCopiesStatus ? <Text style={styles.testResult}>{receiptCopiesStatus}</Text> : null}</View>
       {renderCard("bluetooth")}{renderCard("network")}{renderCard("usb")}
       <Text style={styles.helpText}>可同時啟用藍牙、網口與 USB 等多台裝置。傳輸成功不保證印表機實際出紙；請現場確認紙張、字碼及切刀。</Text>
       <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>完成</Text></Pressable></View>

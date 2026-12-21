@@ -71,6 +71,37 @@ function receiptRow(name: string, quantity: string, amount: string, width: numbe
   return names.map((line, index) => `${padColumns(line, nameWidth)}${padColumns(index === 0 ? quantity : "", qtyWidth, "center")}${index === 0 ? padColumns(amount, amountWidth, "right") : " ".repeat(amountWidth)}`);
 }
 
+function selfOrderReceiptRow(name: string, amount: string, width: number, large = false) {
+  const rowWidth = large ? Math.floor(width / 2) : width;
+  const minimumAmountWidth = large ? (width === 32 ? 5 : 8) : (width === 32 ? 8 : 12);
+  const amountWidth = Math.min(rowWidth - 1, Math.max(minimumAmountWidth, charColumns(amount)));
+  const nameWidth = Math.max(1, rowWidth - amountWidth);
+  return wrapReceiptLine(name, nameWidth).map((line, index) =>
+    `${padColumns(line, nameWidth)}${padColumns(index === 0 ? amount : "", amountWidth, "right")}`,
+  );
+}
+
+function cleanSelfOrderNote(value: string) {
+  return value
+    .replace(/\bWorker\s*#\s*[A-Za-z0-9_-]+\b/gi, "")
+    .replace(/^[\s,，;；|｜]+|[\s,，;；|｜]+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function selfOrderDisplayNumber(order: RemoteOrder, fallback: string) {
+  const supplied = String(order.ticketNumber || order.orderNumber || order.queueNumber || order.shortOrderId || "").trim();
+  if (order.serviceMode === "instore_dinein" && order.tableNumber?.trim()) {
+    const table = order.tableNumber.trim();
+    const tablePrefix = `內用 ${table}`;
+    if (supplied.startsWith(tablePrefix)) return supplied;
+    const numberPart = supplied.replace(/^內用\s*/i, "").trim() || `#${fallback.replace(/^#/, "")}`;
+    return `${tablePrefix} ${numberPart}`;
+  }
+  if (!supplied) return `#${fallback.replace(/^#/, "")}`;
+  return /^#?\d+$/.test(supplied) ? `#${supplied.replace(/^#/, "")}` : supplied;
+}
+
 function deliveryReceiptRow(name: string, quantity: string, width: number) {
   const rowWidth = Math.floor(width / 2);
   const quantityWidth = charColumns(quantity);
@@ -86,47 +117,73 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
   const deliveryPlatform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : "";
   const mode = order.serviceMode === "delivery" ? deliveryPlatform : order.serviceMode === "instore_dinein" ? `內用 ${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "外帶" : "遠端";
   const isDelivery = order.serviceMode === "delivery";
+  const isSelfOrder = !isDelivery && (order.source === "qr_remote" || order.source === "qr" || order.source === "online" || order.source === "wifi_local" || order.serviceMode === "remote" || order.serviceMode === "instore_dinein" || order.serviceMode === "instore_takeout");
   const note = isDelivery
     ? (order.note || "").replace(/取得協助|get\s+help|help\s+center/gi, "").replace(/[\s；;，,]+$/g, "").trim()
-    : order.note || "";
+    : isSelfOrder ? cleanSelfOrderNote(order.note || "") : order.note || "";
   const printWidth = isDelivery ? Math.max(1, width - 2) : width;
   const divider = "-".repeat(printWidth);
   const number = test ? "001" : visibleOrderNumber(order);
   const time = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-  const lines = ["\u001b@", ...(isDelivery ? ["\u001dL\x18\x00"] : []), "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(order.serviceMode === "delivery" ? deliveryPlatform : storeName || printer.receiptHeader.trim() || "橘點門市", printWidth / 2),
-    ...wrapReceiptLine(order.serviceMode === "delivery" ? `單號：${order.platformOrderId || number}` : `${mode} ${number}`, printWidth / 2),
-    "\u001b!\x00", "\u001ba\u0000", `時間：${time}`,
-    ...(order.reprintFlag ? [isDelivery ? "【補印／歷史補單】" : "【補印】"] : []), ...(order.pickupTime ? [`取餐：${order.pickupTime}`] : []), ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
-    ...(order.phone ? [`電話：${order.phone}`] : []), divider,
-    isDelivery
-      ? `${padColumns("商品名稱", Math.round((printWidth * 0.68) / 2) * 2)}數量`
-      : `${padColumns("商品名稱", width === 32 ? 15 : 25)}${padColumns("數量", 6, "center")}${padColumns("金額", width - (width === 32 ? 21 : 31), "right")}`,
-    divider];
+  const selfNumber = test ? "#001" : selfOrderDisplayNumber(order, number);
+  const customerName = String(order.customerName || order.pickupName || order.name || "").trim();
+  const customerPhone = String(order.phone || "").trim();
+  const lines = isSelfOrder
+    ? ["\u001b@", "\u001ba\u0001", "\u001b!\x30",
+      ...wrapReceiptLine(storeName || printer.receiptHeader.trim() || "橘點門市", Math.floor(width / 2)),
+      ...wrapReceiptLine(`單號：${selfNumber}`, Math.floor(width / 2)),
+      "\u001b!\x00", "\u001ba\u0000", divider,
+      `下單時間：${time}`,
+      ...(order.reprintFlag ? ["【補印】"] : []),
+      ...(order.pickupTime ? [`取餐時間：${order.pickupTime}`] : []),
+      ...(customerPhone && customerPhone !== "店內顧客" ? [`電話：${customerPhone}`] : []),
+      ...(customerName ? [`姓名：${customerName}`] : []),
+      ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
+      divider, ...selfOrderReceiptRow("商品名稱", "金額", width), divider]
+    : ["\u001b@", ...(isDelivery ? ["\u001dL\x18\x00"] : []), "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(order.serviceMode === "delivery" ? deliveryPlatform : storeName || printer.receiptHeader.trim() || "橘點門市", printWidth / 2),
+      ...wrapReceiptLine(order.serviceMode === "delivery" ? `單號：${order.platformOrderId || number}` : `${mode} ${number}`, printWidth / 2),
+      "\u001b!\x00", "\u001ba\u0000", `時間：${time}`,
+      ...(order.reprintFlag ? [isDelivery ? "【補印／歷史補單】" : "【補印】"] : []), ...(order.pickupTime ? [`取餐：${order.pickupTime}`] : []), ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
+      ...(order.phone ? [`電話：${order.phone}`] : []), divider,
+      isDelivery
+        ? `${padColumns("商品名稱", Math.round((printWidth * 0.68) / 2) * 2)}數量`
+        : `${padColumns("商品名稱", width === 32 ? 15 : 25)}${padColumns("數量", 6, "center")}${padColumns("金額", width - (width === 32 ? 21 : 31), "right")}`,
+      divider];
   for (const item of order.items || []) {
     const qty = Math.max(0, Number(item.quantity) || 0); const lineTotal = (Number(item.unitPrice) || 0) * qty;
-    const itemRows = isDelivery ? deliveryReceiptRow(item.name, `x${qty}`, printWidth) : receiptRow(item.name, String(qty), money(lineTotal), width);
-    if (isDelivery) lines.push(`\u001d!\x11\u001bE\x01${itemRows.join("\n")}\u001bE\x00\u001d!\x00`);
+    const itemRows = isSelfOrder
+      ? selfOrderReceiptRow(`${item.name}${qty === 1 ? "" : ` x${qty}`}`, String(Math.round(lineTotal)), width, true)
+      : isDelivery ? deliveryReceiptRow(item.name, `x${qty}`, printWidth) : receiptRow(item.name, String(qty), money(lineTotal), width);
+    if (isSelfOrder) lines.push("\u001b!\x30", ...itemRows, "\u001b!\x00");
+    else if (isDelivery) lines.push(`\u001d!\x11\u001bE\x01${itemRows.join("\n")}\u001bE\x00\u001d!\x00`);
     else lines.push("\u001b!\x10", ...itemRows, "\u001b!\x00");
     for (const choice of customizationEntries(item)) {
       const rawOptionName = choice.name.trim();
       const optionName = isDelivery ? rawOptionName.replace(/^\s*(?:客製化|客製選項)\s*[:：]\s*/, "").trim() : rawOptionName;
       if (!optionName) continue;
       const optionText = `  ${isDelivery ? optionName : `${choice.group ? `${choice.group}：` : ""}${optionName}${choice.price ? ` (+${money(choice.price)})` : ""}`}`;
-      if (isDelivery) lines.push(`\u001d!\x01${wrapReceiptLine(optionText, printWidth).join("\n")}\u001d!\x00`);
+      if (isSelfOrder) lines.push("\u001b!\x10", ...wrapReceiptLine(optionText, width), "\u001b!\x00");
+      else if (isDelivery) lines.push(`\u001d!\x01${wrapReceiptLine(optionText, printWidth).join("\n")}\u001d!\x00`);
       else lines.push("\u001b!\x00", ...wrapReceiptLine(optionText, width));
     }
   }
   const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
-  const statLeft = `應收金額：${isDelivery && order.amountAvailable === false ? "未顯示" : money(order.total)}`; const statRight = `商品總數：${units}`;
+  const statLeft = `應收金額：${isSelfOrder ? String(Math.round(Number(order.total) || 0)) : isDelivery && order.amountAvailable === false ? "未顯示" : money(order.total)}`; const statRight = `商品總數：${units}`;
   const statColumns = charColumns(statLeft) + charColumns(statRight);
-  const statRows = isDelivery
+  const statRows = isSelfOrder
+    ? [statLeft + " ".repeat(Math.max(1, width - statColumns)) + statRight]
+    : isDelivery
     ? statColumns <= printWidth
       ? [statLeft + " ".repeat(printWidth - statColumns) + statRight]
       : [...wrapReceiptLine(statLeft, printWidth), ...wrapReceiptLine(statRight, printWidth)]
     : [statLeft + " ".repeat(Math.max(1, width - statColumns)) + statRight];
-  lines.push(divider, "\u001bE\x01", ...statRows, "\u001bE\x00", divider);
+  if (isSelfOrder) lines.push(divider, "\u001b!\x10", "\u001bE\x01", ...statRows, "\u001bE\x00", "\u001b!\x00", divider);
+  else lines.push(divider, "\u001bE\x01", ...statRows, "\u001bE\x00", divider);
   if (note) {
-    if (isDelivery) {
+    if (isSelfOrder) {
+      const noteText = `備註：${note.trim()}`;
+      lines.push("\u001b!\x30", ...wrapReceiptLine(noteText, Math.floor(width / 2)), "\u001b!\x00");
+    } else if (isDelivery) {
       const noteText = `備註：${note}`;
       lines.push("\u001d!\x11\u001bE\x01", ...wrapReceiptLine(noteText, Math.floor(printWidth / 2)), "\u001bE\x00\u001d!\x00");
     } else {
@@ -183,17 +240,28 @@ export function printerTarget(printer: PrinterSettings | LabelPrinterSettings, m
     ...(printer.connection === "usb" ? { usbDeviceId: printer.usbDeviceId } : {}) };
 }
 
-export async function printOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, test = false, storeName = "橘點門市") {
+export async function printOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, test = false, storeName = "橘點門市", kitchenStubCopies = false) {
   const count = Math.max(0, Math.min(5, Math.floor(copies)));
   if (count === 0) return [];
   const profile = printerTarget(printer, "receipt", printer.paperWidth);
   const body = receiptText(order, printer, storeName, test);
+  const kitchenStubPrefix = "\u001b@\u001ba\u0001\u001b!\x30\u001bE\x01【廚房／備餐存根聯】\u001bE\x00\u001b!\x00\n";
   const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
-  for (let copy = 1; copy <= count; copy++) {
-    jobs.push({ id: `${order.id}-receipt-${copy}`, payload: body, profile });
-    if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+  if (!kitchenStubCopies) {
+    for (let copy = 1; copy <= count; copy++) {
+      jobs.push({ id: `${order.id}-receipt-${copy}`, payload: body, profile });
+      if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+    }
+    return printRawBatch(jobs);
   }
-  return printRawBatch(jobs);
+  const results: Awaited<ReturnType<typeof printRawBatch>> = [];
+  for (let copy = 1; copy <= count; copy++) {
+    const copyJobs = [{ id: `${order.id}-receipt-${copy}`, payload: copy === 1 ? body : `${kitchenStubPrefix}${body}`, profile }];
+    if (printer.autoCut) copyJobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+    results.push(...await printRawBatch(copyJobs));
+    if (copy < count) await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  return results;
 }
 
 export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSettings | undefined, storeName: string) {
@@ -210,13 +278,13 @@ export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSe
   return printRawBatch(jobs);
 }
 
-export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "label") {
+export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "label", kitchenStubCopies = false) {
   const receiptResults: Awaited<ReturnType<typeof printOrder>> = [];
   const labelResults: Awaited<ReturnType<typeof printOrderLabels>> = [];
   const profiles = settings.profiles?.filter((profile) => profile.enabled && (!only || profile.purpose === only || profile.purpose === "both")) || [];
   if (!settings.profiles) {
     const [receipt, labels] = await Promise.all([
-      only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName) : Promise.resolve([]),
+      only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName, kitchenStubCopies) : Promise.resolve([]),
       only !== "receipt" && settings.labelPrinter?.enabled ? printOrderLabels(order, settings.labelPrinter, storeName) : Promise.resolve([]),
     ]);
     return { receiptResults: receipt, labelResults: labels, allResults: [...receipt, ...labels] };
@@ -233,7 +301,7 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
         printerName: profile.printerName, paperWidth: profile.paperWidth, autoCut: profile.autoCut,
         copies: receiptCopies ?? profile.copies, receiptHeader: profile.receiptHeader, receiptFooter: profile.receiptFooter,
       };
-      receiptResults.push(...await printOrder(order, target, receiptCopies ?? profile.copies, false, storeName));
+      receiptResults.push(...await printOrder(order, target, receiptCopies ?? profile.copies, false, storeName, kitchenStubCopies));
     }
     if (profile.purpose === "label" || profile.purpose === "both") {
       const label: LabelPrinterSettings = {

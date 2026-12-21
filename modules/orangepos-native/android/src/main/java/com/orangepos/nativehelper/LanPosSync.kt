@@ -150,6 +150,7 @@ internal object LanPosSync {
     val app = context.applicationContext
     if (!LocalStore(app).dualModeEnabled()) return false
     val canonical = SafSync.canonicalOrderPayload(app, order) ?: return false
+    if (order.optString("source") == "wifi_local") canonical.put("source", "wifi_local")
     return dispatchCanonicalOrder(app, canonical)
   }
 

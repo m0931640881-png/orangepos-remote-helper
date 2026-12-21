@@ -107,9 +107,26 @@ internal class LocalHttpServer(private val context: Context) {
   }
 
   private fun route(req: Request): Response {
+    if (req.path == "/local-order") {
+      if (!isLanClient(req)) return error(403, "local_order_lan_only")
+      if (req.method != "GET") return error(405, "method_not_allowed")
+      val page = StorefrontPageCache.renderedLocalPage(context)
+        ?: return Response(503, "text/html; charset=utf-8", localOrderCacheMissPage())
+      return Response(200, "text/html; charset=utf-8", page)
+    }
+    if (req.path.startsWith("/api/local-order/") && !isLanClient(req)) return error(403, "local_order_lan_only")
     if (req.method == "OPTIONS") return if (req.path.startsWith("/api/")) json(200, JSONObject().put("ok", true)) else Response(204, "text/plain; charset=utf-8", "")
     if (req.method == "GET") staticAsset(req.path)?.let { return Response(200, it.first, it.second) }
     if (req.path == "/api/ping" && req.method == "GET") return json(200, store.ping())
+    if (req.path == "/api/local-order/menu" && req.method == "GET") {
+      if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context) }
+        .onFailure { Log.w(TAG, "local-order menu refresh failed", it) }
+      val theme = StorefrontPageCache.themeMetadata(context)
+      return json(200, JSONObject().put("ok", true).put("storeId", store.engineerConfig().optString("storeId"))
+        .put("updatedAt", store.menuUpdatedAt()).put("menu", store.menu())
+        .put("themeAvailable", theme != null).put("theme", theme ?: JSONObject()))
+    }
+    if (req.path == "/api/local-order/orders") return createLocalOrder(req)
     if (req.path == "/api/menu" && req.method == "GET") {
       if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context) }.onFailure { Log.w(TAG, "menu refresh before response failed", it) }
       return json(200, store.menu())
@@ -139,10 +156,12 @@ internal class LocalHttpServer(private val context: Context) {
     if (req.path == "/api/order-status" && req.method == "GET") {
       val id = req.query["id"]?.take(80) ?: return error(400, "id_required")
       val order = findOrder(id) ?: return error(404, "order_not_found")
+      if (order.optString("source") == "wifi_local" && !isLanClient(req)) return error(404, "order_not_found")
       val customerSafe = JSONObject(order.toString())
       customerSafe.remove("carrierId")
       customerSafe.put("carrierBound", order.optString("carrierId").isNotBlank())
-      return json(200, JSONObject().put("order", customerSafe).put("id", id).put("status", order.optString("status")))
+      if (order.optString("source") == "wifi_local") customerSafe.put("number", order.optString("orderNumber"))
+      return json(200, JSONObject().put("ok", true).put("order", customerSafe).put("id", id).put("status", order.optString("status")))
     }
     if (req.path == "/api/orders" && req.method == "GET") {
       if (!authorized(req)) return error(401, "hq_auth_required")
@@ -266,6 +285,103 @@ internal class LocalHttpServer(private val context: Context) {
     }
     return error(if (req.path.startsWith("/api/")) 404 else 404, "not_found")
   }
+
+  private fun createLocalOrder(req: Request): Response {
+    if (req.method != "POST") return error(405, "method_not_allowed")
+    if (!isLanClient(req)) return error(403, "local_order_lan_only")
+    val rate = store.consumeWifiLocalIpRateLimit(clientIp(req))
+    if (!rate.optBoolean("ok")) return json(429, JSONObject().put("ok", false).put("error", "local_order_rate_limited")
+      .put("message", "送單速度過快，請稍後再試。請勿重複點擊送單。")
+      .put("retryAfterSeconds", rate.optInt("retryAfterSeconds", 60)))
+    val body = parseBody(req) ?: return error(400, "invalid_json")
+    val configuredStoreId = store.engineerConfig().optString("storeId").trim()
+    if (body.optString("storeId") != configuredStoreId) return error(409, "store_id_mismatch")
+    if (body.has("remoteDetails") || body.optString("mode").equals("remote", true) || body.optString("mode") == "遠端預約") {
+      return error(400, "remote_mode_not_supported_on_local_order")
+    }
+    val requestedMode = body.optString("mode").trim().lowercase()
+    val tableName = body.optString("tableName").trim().take(40)
+    val serviceMode = when {
+      requestedMode in setOf("內用", "dinein", "dine_in", "instore_dinein") -> "instore_dinein"
+      requestedMode in setOf("現場外帶", "外帶", "takeout", "instore_takeout") -> "instore_takeout"
+      requestedMode.isBlank() && tableName.isNotBlank() -> "instore_dinein"
+      requestedMode.isBlank() -> "instore_takeout"
+      else -> return error(400, "invalid_local_order_mode")
+    }
+    val lines = body.optJSONArray("lines") ?: return error(400, "items_required")
+    if (lines.length() !in 1..100) return error(400, "invalid_items")
+    val items = org.json.JSONArray()
+    for (index in 0 until lines.length()) {
+      val line = lines.optJSONObject(index) ?: return error(400, "invalid_item")
+      val choices = line.optJSONArray("choices") ?: org.json.JSONArray()
+      items.put(JSONObject().put("productId", line.optString("productId").take(100))
+        .put("quantity", line.optInt("quantity", 0)).put("customizations", org.json.JSONArray(choices.toString())))
+    }
+    val clientIp = clientIp(req)
+    val deviceHash = java.security.MessageDigest.getInstance("SHA-256")
+      .digest(clientIp.toByteArray(StandardCharsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+    val clientRequestId = body.optString("clientRequestId").trim().take(50)
+    if (!clientRequestId.matches(Regex("[A-Za-z0-9._:-]{1,50}"))) return error(400, "invalid_request_id")
+    val payload = JSONObject().put("_wifiLocalOrder", true).put("source", "wifi_local")
+      .put("storeId", configuredStoreId).put("serviceMode", serviceMode)
+      .put("tableNumber", if (serviceMode == "instore_dinein") tableName else "")
+      .put("deviceId", "wifi-$deviceHash").put("clientRequestId", clientRequestId)
+      .put("items", items).put("orderNoteSelections", body.optJSONArray("orderNoteSelections") ?: org.json.JSONArray())
+      .put("note", body.optString("note").take(300)).put("pickupTime", body.optString("pickupTime").take(80))
+    if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context, force = true) }
+      .onFailure { Log.w(TAG, "menu refresh before local-order validation failed", it) }
+    val trustedStorefrontMenu = StorefrontPageCache.themeMetadata(context)?.optJSONObject("menuData")
+    val result = store.createOrder(payload, clientIp, trustedStorefrontMenu)
+    if (result.status !in 200..299) {
+      val failure = JSONObject(result.json.toString()).put("ok", false)
+      if (!failure.has("message")) failure.put("message", failure.optString("error", "訂單驗證失敗。"))
+      return json(result.status, failure)
+    }
+    val createdOrder = result.json.optJSONObject("order") ?: return error(500, "order_creation_failed")
+    if (result.json.optBoolean("idempotent", false)) return localOrderSuccess(result.status, createdOrder, createdOrder.optBoolean("autoAccept", true))
+    val operationMode = store.operationMode()
+    if (operationMode == "single") {
+      val autoAccepted = createdOrder.optBoolean("autoAccept", true)
+      if (!autoAccepted) return localOrderSuccess(result.status, createdOrder, false)
+      OrangePOSServerService.notifyNewLocalOrder(context)
+      val invoiceOrder = EInvoiceService.issueIfEnabled(context, createdOrder)
+      if (invoiceOrder.has("invoiceStatus")) store.saveInvoiceResult(invoiceOrder)
+      return localOrderSuccess(result.status, invoiceOrder, true)
+    }
+    if (createdOrder.optBoolean("autoAccept", true)) {
+      val hostOrder = JSONObject(createdOrder.toString()).put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
+      if (!sendOrderToHost(hostOrder)) {
+        store.removeOrder(createdOrder.optString("id"))
+        return error(409, "host_folder_write_failed")
+      }
+      val updated = store.updateStatus(createdOrder.optString("id"), "preparing") ?: hostOrder
+      val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
+      if (invoiceOrder.has("invoiceStatus")) {
+        store.saveInvoiceResult(invoiceOrder)
+        sendOrderToHost(invoiceOrder)
+      }
+      return localOrderSuccess(result.status, invoiceOrder, true)
+    }
+    if (!sendOrderToHost(createdOrder)) {
+      store.removeOrder(createdOrder.optString("id"))
+      return error(409, "host_folder_write_failed")
+    }
+    return localOrderSuccess(result.status, createdOrder, false)
+  }
+
+  private fun localOrderSuccess(status: Int, order: JSONObject, autoAccepted: Boolean): Response {
+    val customerOrder = JSONObject(order.toString()).put("number", order.optString("orderNumber"))
+    return json(status, JSONObject().put("ok", true).put("success", true).put("order", customerOrder).put("autoAccepted", autoAccepted))
+  }
+
+  private fun isLanClient(req: Request): Boolean = runCatching {
+    val address = java.net.InetAddress.getByName(req.remoteIp.trim())
+    if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isMulticastAddress) false
+    else address.isSiteLocalAddress || address.isLinkLocalAddress ||
+      (address is java.net.Inet6Address && ((address.address[0].toInt() and 0xff) and 0xfe) == 0xfc)
+  }.getOrDefault(false)
+
+  private fun localOrderCacheMissPage() = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>店內點餐尚未快取</title><body style=\"font:16px system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:24px;color:#26382b;background:#f4f7f4\"><h1>店內點餐頁尚未快取</h1><p>請先讓小助手在可連網狀態完成門市頁同步，之後此頁即可離線顯示已快取的品牌門面、菜單與海報。</p><p>同步完成後重新整理此網址。</p></body></html>"
 
   private fun staticAsset(path: String): Pair<String, String>? {
     val storeId = store.engineerConfig().optString("storeId").trim()

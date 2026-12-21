@@ -231,6 +231,10 @@ class OrangePOSServerService : Service() {
     scheduler.scheduleWithFixedDelay({ runCatching { CloudPendingOrderSync.poll(applicationContext) }
       .onFailure { Log.w("OrangePOSSvc", "25-second cloud pending poll failed", it) } }, 0, 25, TimeUnit.SECONDS)
     scheduler.scheduleWithFixedDelay({
+      if (LocalStore(applicationContext).shouldRunNetworkServer()) runCatching { StorefrontPageCache.syncIfDue(applicationContext) }
+        .onFailure { Log.w("OrangePOSSvc", "daily storefront cache refresh failed", it) }
+    }, 0, 1, TimeUnit.HOURS)
+    scheduler.scheduleWithFixedDelay({
       if (LocalStore(applicationContext).shouldRunNetworkServer()) {
         runCatching { ensureHttpServer() }.onFailure { Log.w("OrangePOSSvc", "HTTP health check failed", it) }
         runCatching { ensureCloudflareTunnel() }.onFailure { Log.w("OrangePOSSvc", "Tunnel health check failed", it) }

@@ -73,6 +73,30 @@ internal class LocalStore(private val context: Context) {
     JSONObject().put("ok", true).put("remaining", 3 - retained.length()).put("limit", 3)
   }
 
+  fun consumeWifiLocalIpRateLimit(clientIp: String): JSONObject = synchronized(lock) {
+    val now = System.currentTimeMillis()
+    val identity = clientIp.trim().take(128).ifBlank { "ip-unavailable" }
+    val key = identityHash("wifi-local-order-rate", identity)
+    val all = obj("wifi_local_order_ip_rate_windows")
+    val previous = all.optJSONArray(key) ?: JSONArray()
+    val retained = JSONArray()
+    for (index in 0 until previous.length()) {
+      val timestamp = previous.optLong(index, 0L)
+      if (timestamp > now - 60_000L && timestamp <= now) retained.put(timestamp)
+    }
+    val limit = 20
+    if (retained.length() >= limit) {
+      val retryAfter = maxOf(1L, (retained.optLong(0) + 60_000L - now + 999L) / 1000L).toInt()
+      all.put(key, retained)
+      putObj("wifi_local_order_ip_rate_windows", all)
+      return@synchronized JSONObject().put("ok", false).put("retryAfterSeconds", retryAfter).put("limit", limit)
+    }
+    retained.put(now)
+    all.put(key, retained)
+    putObj("wifi_local_order_ip_rate_windows", all)
+    JSONObject().put("ok", true).put("remaining", limit - retained.length()).put("limit", limit)
+  }
+
   fun settings(): JSONObject = synchronized(lock) {
     val source = obj("settings", JSONObject().put("storeName", "橘點 OrangePOS").put("acceptingOrders", true)
       .put("maxOrderAmount", 1500).put("maxOrderUnits", 15).put("maxOrderTotal", 1500).put("maxOrdersPerPhone", 15)
@@ -809,15 +833,38 @@ internal class LocalStore(private val context: Context) {
   }
 
   data class CreateResult(val status: Int, val json: JSONObject)
-  fun createOrder(payload: JSONObject, clientIp: String = ""): CreateResult = synchronized(lock) {
+  fun createOrder(payload: JSONObject, clientIp: String = "", trustedStorefrontMenu: JSONObject? = null): CreateResult = synchronized(lock) {
     val entitlement = licenseStatus()
     if (!entitlement.optBoolean("valid")) return@synchronized CreateResult(403, JSONObject().put("error", "license_expired").put("message", "7 天試用已到期，請輸入本機離線授權碼。"))
+    val wifiLocalOrder = payload.optBoolean("_wifiLocalOrder", false)
     val phone = cleanText(payload.optString("phone", ""), 20)
+    val customerName = cleanText(payload.optString("customerName").ifBlank { payload.optString("pickupName").ifBlank { payload.optString("name") } }, 40)
     val serviceMode = payload.optString("serviceMode", "remote")
     if (serviceMode !in setOf("remote", "instore_dinein", "instore_takeout")) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_service_mode"))
     val autoAccept = engineerConfig().optBoolean("autoAcceptOrders", true)
     payload.put("autoAccept", autoAccept)
     if (serviceMode == "remote" && !phone.matches(Regex("09[0-9]{8}"))) return@synchronized CreateResult(400, JSONObject().put("error", "phone_must_match_09XXXXXXXX"))
+    val menu = menu()
+    if (trustedStorefrontMenu != null) {
+      val cachedTables = trustedStorefrontMenu.optJSONArray("tables")
+      if ((menu.optJSONArray("tables")?.length() ?: 0) == 0 && cachedTables != null) menu.put("tables", JSONArray(cachedTables.toString()))
+      val cachedGroups = trustedStorefrontMenu.optJSONArray("groups") ?: JSONArray()
+      val currentGroups = menu.optJSONArray("groups") ?: JSONArray()
+      val mergedGroups = JSONArray()
+      val seenGroupIds = mutableSetOf<String>()
+      for (index in 0 until currentGroups.length()) {
+        val group = currentGroups.optJSONObject(index) ?: continue
+        val id = group.optString("id", group.optString("groupId")).trim()
+        if (id.isBlank() || seenGroupIds.add(id)) mergedGroups.put(group)
+      }
+      for (index in 0 until cachedGroups.length()) {
+        val group = cachedGroups.optJSONObject(index) ?: continue
+        val id = group.optString("id", group.optString("groupId")).trim()
+        if (id.isBlank() || seenGroupIds.add(id)) mergedGroups.put(group)
+      }
+      if (mergedGroups.length() > 0) menu.put("groups", mergedGroups)
+      trustedStorefrontMenu.optJSONArray("orderNoteGroups")?.let { menu.put("orderNoteGroups", JSONArray(it.toString())) }
+    }
     val tableNumber = cleanText(payload.optString("tableNumber", ""), 40)
     if (serviceMode == "instore_dinein") {
       if (tableNumber.isBlank()) return@synchronized CreateResult(400, JSONObject().put("error", "table_required"))
@@ -850,7 +897,6 @@ internal class LocalStore(private val context: Context) {
 
     val inputItems = payload.optJSONArray("items") ?: return@synchronized CreateResult(400, JSONObject().put("error", "items_required"))
     if (inputItems.length() !in 1..100) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_items"))
-    val menu = menu()
     val products = mutableMapOf<String, JSONObject>()
     fun indexProduct(product: JSONObject, category: JSONObject? = null) {
       val indexed = JSONObject(product.toString())
@@ -858,7 +904,7 @@ internal class LocalStore(private val context: Context) {
       if (!indexed.has("categoryName") && category != null) indexed.put("categoryName", category.optString("name", category.optString("label")))
       listOf("id", "productId", "code", "name").map { indexed.optString(it).trim() }.filter { it.isNotEmpty() }.forEach { key -> products.putIfAbsent(key, indexed) }
     }
-    val menuRoots = listOfNotNull(menu, menu.optJSONObject("data"), menu.optJSONObject("menu"), menu.optJSONObject("payload")?.optJSONObject("state"), menu.optJSONObject("state"))
+    val menuRoots = listOfNotNull(menu, menu.optJSONObject("data"), menu.optJSONObject("menu"), menu.optJSONObject("payload")?.optJSONObject("state"), menu.optJSONObject("state"), trustedStorefrontMenu)
     for (menuRoot in menuRoots) {
       val categories = menuRoot.optJSONArray("categories") ?: JSONArray()
       for (ci in 0 until categories.length()) {
@@ -987,6 +1033,62 @@ internal class LocalStore(private val context: Context) {
         computedTotal += addonPrice * quantity
       }
     }
+    val orderNoteGroups = menu.optJSONArray("orderNoteGroups") ?: JSONArray()
+    val suppliedOrderNoteSelections = payload.optJSONArray("orderNoteSelections") ?: JSONArray()
+    val noteCounts = mutableMapOf<String, Int>()
+    val validatedOrderNoteSelections = JSONArray()
+    val freeOrderNoteLabels = mutableListOf<String>()
+    for (selectionIndex in 0 until suppliedOrderNoteSelections.length()) {
+      val selection = suppliedOrderNoteSelections.optJSONObject(selectionIndex)
+        ?: return@synchronized CreateResult(400, JSONObject().put("error", "invalid_order_note_selection"))
+      val requestedGroupId = selection.optString("groupId").trim()
+      val requestedOptionId = selection.optString("optionId").trim()
+      val group = (0 until orderNoteGroups.length()).mapNotNull { orderNoteGroups.optJSONObject(it) }
+        .firstOrNull { it.optString("id", it.optString("groupId")).trim() == requestedGroupId }
+        ?: return@synchronized CreateResult(400, JSONObject().put("error", "order_note_unavailable"))
+      val options = group.optJSONArray("options") ?: group.optJSONArray("choices") ?: group.optJSONArray("items") ?: JSONArray()
+      val option = (0 until options.length()).mapNotNull { options.optJSONObject(it) }
+        .firstOrNull { it.optString("id", it.optString("optionId")).trim() == requestedOptionId }
+        ?: return@synchronized CreateResult(400, JSONObject().put("error", "order_note_unavailable"))
+      if (!option.optBoolean("active", true) || option.optBoolean("soldOut", false) || option.optBoolean("unavailable", false)) {
+        return@synchronized CreateResult(400, JSONObject().put("error", "order_note_unavailable"))
+      }
+      val groupId = group.optString("id", group.optString("groupId")).trim()
+      val groupName = cleanText(group.optString("name", "整單備註"))
+      val optionId = option.optString("id", option.optString("optionId")).trim()
+      val optionName = cleanText(option.optString("name", option.optString("label")))
+      val price = option.optDouble("price", option.optDouble("extraPrice", 0.0))
+      if (optionId.isBlank() || optionName.isBlank() || !price.isFinite() || price < 0.0 || price > 100000.0) {
+        return@synchronized CreateResult(400, JSONObject().put("error", "invalid_order_note_price"))
+      }
+      val groupKey = groupId.ifBlank { groupName }
+      noteCounts[groupKey] = (noteCounts[groupKey] ?: 0) + 1
+      validatedOrderNoteSelections.put(JSONObject().put("groupId", groupId).put("groupName", groupName)
+        .put("optionId", optionId).put("optionName", optionName).put("price", price))
+      if (price > 0.0) {
+        units += 1
+        orderItems.put(JSONObject().put("id", "order_note_${selectionIndex + 1}")
+          .put("productId", "order_note_${selectionIndex + 1}").put("itemId", "order_note_${selectionIndex + 1}")
+          .put("isOrderExtra", true).put("isOrderNoteExtra", true).put("customizationGroup", groupName)
+          .put("name", "$groupName：$optionName").put("quantity", 1).put("qty", 1).put("unitPrice", price)
+          .put("price", price).put("printLabel", false).put("customizations", JSONArray()).put("choices", JSONArray()))
+        computedTotal += price
+      } else {
+        freeOrderNoteLabels += "$groupName：$optionName"
+      }
+    }
+    for (index in 0 until orderNoteGroups.length()) {
+      val group = orderNoteGroups.optJSONObject(index) ?: continue
+      val id = group.optString("id", group.optString("groupId")).trim()
+      val name = group.optString("name", "整單備註")
+      val count = noteCounts[id.ifBlank { name }] ?: 0
+      val required = group.optBoolean("required", false)
+      val minimum = group.optInt("minSelect", if (required) 1 else 0).coerceAtLeast(0)
+      val multi = group.optBoolean("multi", group.optBoolean("multiple", false))
+      val declaredMaximum = group.optInt("maxSelect", group.optInt("maxSelections", 0))
+      val maximum = if (declaredMaximum > 0) declaredMaximum else if (multi) Int.MAX_VALUE else 1
+      if (count < minimum || count > maximum) return@synchronized CreateResult(400, JSONObject().put("error", "order_note_selection_count_invalid"))
+    }
     val unitCap = config.optInt("maxOrderUnits", 15)
     val amountCap = config.optInt("maxOrderAmount", 1500).let { if (it <= 0) Int.MAX_VALUE else it }
     if (units > unitCap) return@synchronized CreateResult(400, JSONObject().put("error", "order_units_exceed_limit").put("maxOrderUnits", unitCap))
@@ -1008,8 +1110,13 @@ internal class LocalStore(private val context: Context) {
         old.optString("tableNumber").trim() == tableNumber && old.optString("status") in setOf("pending", "preparing", "ready")
       inRecentWindow && (sameCustomer || sameActiveTable)
     }
-    val submittedNote = cleanText(payload.optString("note", payload.optString("remarks", "")))
-    val orderNote = cleanText(if (isAdditionalOrder) listOf("【追加訂單】", submittedNote).filter { it.isNotBlank() }.joinToString(" ") else submittedNote)
+    val submittedNoteRaw = payload.optString("note", payload.optString("remarks", ""))
+      .replace(Regex("[\\u0000-\\u001f\\u007f]"), " ").replace(Regex("\\s+"), " ").trim()
+    val submittedNote = submittedNoteRaw.take(if (wifiLocalOrder) 300 else 50)
+    val uniqueFreeNotes = freeOrderNoteLabels.map { "整單備註：$it" }.filterNot { submittedNote.contains(it) }
+    val completeNote = (uniqueFreeNotes + submittedNote).filter { it.isNotBlank() }.joinToString("；").take(if (wifiLocalOrder) 300 else 50)
+    val orderNote = if (wifiLocalOrder) (if (isAdditionalOrder) listOf("【追加訂單】", completeNote).filter { it.isNotBlank() }.joinToString(" ") else completeNote).take(300)
+      else cleanText(if (isAdditionalOrder) listOf("【追加訂單】", completeNote).filter { it.isNotBlank() }.joinToString(" ") else completeNote)
     val sourceLabel = if (isAdditionalOrder) "【追加訂單】$baseSourceLabel" else baseSourceLabel
     val orderPhone = if (phone.isNotBlank()) phone else "店內顧客"
     val requestedCarrierId = cleanText(payload.optString("carrierId", ""), 8).uppercase(Locale.ROOT)
@@ -1017,19 +1124,24 @@ internal class LocalStore(private val context: Context) {
     val carrierId = requestedCarrierId
     val ticketNumber = when {
       serviceMode == "remote" -> "線上點餐 ${nextDailyTicketNumber("online_qr_ticket")}號"
+      wifiLocalOrder && serviceMode == "instore_dinein" -> "內用 ${nextDailyTicketNumber("wifi_local_dinein_ticket")}號"
+      wifiLocalOrder && serviceMode == "instore_takeout" -> "外帶 ${nextDailyTicketNumber("wifi_local_takeout_ticket")}號"
       operationMode() == "single" && serviceMode == "instore_dinein" -> "內用 ${nextDailyTicketNumber("dinein_qr_ticket")}號"
       operationMode() == "single" && serviceMode == "instore_takeout" -> "外帶 ${nextDailyTicketNumber("takeout_qr_ticket")}號"
       else -> ""
     }
     val pickupTime = cleanText(payload.optString("pickupTime").ifBlank { payload.optString("scheduledTime") })
     val order = JSONObject().put("id", orderId).put("orderId", orderId).put("orderType", orderType)
-      .put("source", "qr_remote").put("sourceType", sourceType).put("sourceLabel", sourceLabel).put("status", if (autoAccept) "preparing" else "pending")
+      .put("source", if (wifiLocalOrder) "wifi_local" else "qr_remote").put("sourceType", sourceType)
+      .put("sourceLabel", if (wifiLocalOrder) "店內 Wi-Fi $baseSourceLabel" else sourceLabel).put("status", if (autoAccept) "preparing" else "pending")
       .put("orderNumber", ticketNumber).put("shortOrderId", ticketNumber).put("queueNumber", ticketNumber).put("ticketNumber", ticketNumber)
       .put("phone", cleanText(orderPhone, 20)).put("phoneNumber", cleanText(orderPhone, 20)).put("customerPhone", cleanText(orderPhone, 20))
       .put("deviceId", deviceId).put("pickupTime", pickupTime).put("scheduledTime", pickupTime)
       .put("serviceMode", serviceMode).put("tableNumber", tableNumber).put("carrierId", carrierId).put("clientRequestId", clientRequestId)
       .put("isAdditionalOrder", isAdditionalOrder).put("note", orderNote).put("remarks", orderNote).put("orderNote", orderNote)
-      .put("ticketNumber", ticketNumber).put("items", orderItems).put("total", computedTotal).put("amount", computedTotal).put("units", units).put("createdAt", now.toString())
+      .put("ticketNumber", ticketNumber).put("items", orderItems).put("orderNoteSelections", validatedOrderNoteSelections)
+      .put("total", computedTotal).put("amount", computedTotal).put("units", units).put("createdAt", now.toString())
+    if (customerName.isNotBlank()) order.put("customerName", customerName)
     allOrders.put(order); putArr("orders", allOrders)
     CreateResult(201, JSONObject().put("success", true).put("order", order))
   }
