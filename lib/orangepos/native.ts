@@ -138,7 +138,7 @@ export type EngineerConfig = {
   cloudflareToken: string; folderUri: string; backupFolderUri?: string; storeName: string; publicUrl?: string;
   redirectServerUrl?: string; storeId?: string; latestTunnelUrl?: string;
   autoAcceptOrders?: boolean;
-  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple"; deliveryVoiceEnabled?: boolean;
+  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple" | "silent"; deliveryVoiceEnabled?: boolean;
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;

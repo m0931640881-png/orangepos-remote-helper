@@ -143,6 +143,7 @@ class OrangePOSServerService : Service() {
     }
 
     private fun playOrderAlert(context: Context, selected: String) {
+      if (selected == "silent") return
       val sound = selected.takeIf { it in setOf("voice1", "voice2", "doorbell", "triple") } ?: "voice1"
       if (sound == "doorbell" || sound == "triple") { playAlarmTones(sound); return }
       val phrase = if (sound == "voice2") "來單囉，有新的線上訂單" else "您有新的掃碼訂單，請注意查看"
@@ -371,10 +372,38 @@ class OrangePOSServerService : Service() {
 
   private fun ensureCloudflareTunnel() = synchronized(tunnelLock) { ensureCloudflareTunnelLocked() }
 
+  private fun configuredTunnelToken(): String = runCatching {
+    val config = LocalStore(applicationContext).engineerConfig()
+    config.optString("cloudflareTunnelToken", config.optString("cloudflareToken")).trim()
+  }.getOrDefault("")
+
+  private fun fixedTunnelUrl(config: JSONObject): String {
+    val storeId = config.optString("storeId").trim()
+    if (!storeId.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return ""
+    val custom = normalizeTunnelUrl(config.optString("publicUrl"))
+    val candidate = custom.takeIf { value ->
+      value.startsWith("https://") && runCatching {
+        val host = URI(value).host?.lowercase() ?: return@runCatching false
+        !host.endsWith(".trycloudflare.com") && host != "trycloudflare.com"
+      }.getOrDefault(false)
+    } ?: "https://tunnel-$storeId.orangepos-tw.com"
+    return candidate
+  }
+
   private fun ensureCloudflareTunnelLocked() {
     if (!LocalStore(applicationContext).shouldRunNetworkServer()) { stopCloudflareTunnelLocked(); return }
     if (tunnelProcess?.isAlive == true) return
-    if (tunnelProcess == null) latestTunnelUrl = ""
+    val localStore = LocalStore(applicationContext)
+    val config = localStore.engineerConfig()
+    val token = config.optString("cloudflareTunnelToken", config.optString("cloudflareToken")).trim()
+    val usingFixedToken = token.isNotBlank()
+    val configuredUrl = if (usingFixedToken) fixedTunnelUrl(config) else ""
+    if (usingFixedToken && configuredUrl.isBlank()) {
+      latestTunnelUrl = ""
+      setReportState("error", "固定 Tunnel 網址或分店代號格式無效", "invalid_fixed_tunnel_url")
+      return
+    }
+    if (tunnelProcess == null && !usingFixedToken) latestTunnelUrl = ""
     val previous = tunnelProcess
     if (previous != null) {
       val exitCode = runCatching { previous.exitValue() }.getOrNull()
@@ -397,8 +426,14 @@ class OrangePOSServerService : Service() {
     }
 
     try {
-      latestTunnelUrl = ""
-      setReportState("waiting_url", "Quick Tunnel 啟動中，等待 trycloudflare.com 網址", "starting")
+      if (usingFixedToken) {
+        latestTunnelUrl = configuredUrl
+        tunnelPingFailures.set(0)
+        setReportState("pending", "具名固定 Tunnel 啟動中，立即上報固定網址：$configuredUrl", "starting_fixed_tunnel")
+      } else {
+        latestTunnelUrl = ""
+        setReportState("waiting_url", "Quick Tunnel 啟動中，等待 trycloudflare.com 網址", "starting")
+      }
       val resolverConfig = File(filesDir, "resolv.conf")
       runCatching {
         resolverConfig.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
@@ -406,11 +441,19 @@ class OrangePOSServerService : Service() {
       }.onFailure { error ->
         appendTunnelOutput("寫入 App 私有 resolv.conf 失敗：${error.javaClass.simpleName}")
       }
-      val builder = ProcessBuilder(
-        executable.absolutePath,
-        "tunnel", "--url", "http://127.0.0.1:8080",
+      val tokenFile = if (usingFixedToken) File(filesDir, "cloudflare-tunnel-token").apply {
+        writeText(token, Charsets.UTF_8)
+        setReadable(false, false); setWritable(false, false)
+        setReadable(true, true); setWritable(true, true)
+      } else null.also { File(filesDir, "cloudflare-tunnel-token").delete() }
+      val command = if (tokenFile != null) listOf(
+        executable.absolutePath, "tunnel", "--no-autoupdate", "--protocol", "http2", "--edge-ip-version", "4",
+        "run", "--token-file", tokenFile.absolutePath,
+      ) else listOf(
+        executable.absolutePath, "tunnel", "--url", "http://127.0.0.1:8080",
         "--no-autoupdate", "--protocol", "http2", "--edge-ip-version", "4",
-      ).redirectErrorStream(true)
+      )
+      val builder = ProcessBuilder(command).redirectErrorStream(true)
       // The Android cgo resolver talks to netd and uses the active Wi-Fi/cellular DNS.
       // The bundled Android build has cgo enabled; forcing Go's pure resolver would
       // fall back to localhost:53 when Android has no /etc/resolv.conf.
@@ -425,6 +468,7 @@ class OrangePOSServerService : Service() {
               val line = stream.readLine() ?: break
               if (tunnelProcess !== process) continue
               appendTunnelOutput(line)
+              if (usingFixedToken) continue
               val matches = Regex("https://([a-z0-9-]+)\\.trycloudflare\\.com", RegexOption.IGNORE_CASE).findAll(line)
               val candidates = matches.toList()
               if (candidates.any { it.groupValues[1].equals("api", ignoreCase = true) }) {
@@ -460,16 +504,17 @@ class OrangePOSServerService : Service() {
         }
       }, "OrangePOS-cloudflared-output").apply { isDaemon = true; start() }
       scheduler.schedule({
-        if (tunnelProcess === process && latestTunnelUrl.isBlank() && sawApiTrycloudflare.get()) {
+        if (!usingFixedToken && tunnelProcess === process && latestTunnelUrl.isBlank() && sawApiTrycloudflare.get()) {
           setReportState("error", "啟動 15 秒內只出現 api.trycloudflare.com，未取得本機專屬 Quick Tunnel 網址", "api_domain_only")
         }
       }, 15, TimeUnit.SECONDS)
       runCatching { scheduler.execute { runCatching { reportTunnelStatus() }.onFailure { setReportState("error", "Tunnel 啟動後上報失敗", it.message ?: "network_error") } } }
-      Log.i("OrangePOSSvc", "Cloudflare Quick Tunnel process started with Android system DNS resolver; app DNS file=${resolverConfig.absolutePath}")
+      Log.i("OrangePOSSvc", "Cloudflare ${if (usingFixedToken) "named" else "Quick"} Tunnel process started with Android system DNS resolver; app DNS file=${resolverConfig.absolutePath}")
     } catch (e: Exception) {
       tunnelProcess = null
+      if (usingFixedToken) latestTunnelUrl = ""
       appendTunnelOutput("無法執行 cloudflared：${e.javaClass.simpleName}${e.message?.take(160)?.let { " · $it" } ?: ""}")
-      setReportState("error", "無法啟動 Cloudflare Quick Tunnel", e.message ?: e.javaClass.simpleName)
+      setReportState("error", "無法啟動 Cloudflare Tunnel", e.message ?: e.javaClass.simpleName)
       Log.e("OrangePOSSvc", "Could not start bundled cloudflared: ${e.javaClass.simpleName}")
     }
   }
@@ -480,16 +525,13 @@ class OrangePOSServerService : Service() {
       stopCloudflareTunnelLocked()
       latestTunnelUrl = ""
       clearTunnelOutput()
-      setReportState("waiting_url", "正在重新連線 Quick Tunnel…", "reconnecting")
+      setReportState("waiting_url", "正在重新連線 Cloudflare Tunnel…", "reconnecting")
       ensureCloudflareTunnelLocked()
     }
   }
 
   private fun appendTunnelOutput(rawLine: String) {
-    val token = runCatching {
-      val config = LocalStore(applicationContext).engineerConfig()
-      config.optString("cloudflareTunnelToken", config.optString("cloudflareToken")).trim()
-    }.getOrDefault("")
+    val token = configuredTunnelToken()
     var safeLine = rawLine
       .replace(Regex("""(?i)(token|secret)=\S+""")) { match -> "${match.groupValues[1]}=[redacted]" }
       .take(480)
@@ -560,7 +602,7 @@ class OrangePOSServerService : Service() {
     if (workerBase.isBlank()) { setReportState("error", "固定 Worker 網址格式無效", "invalid_worker_url"); return }
     if (!storeId.matches(Regex("[A-Za-z0-9_-]{1,80}"))) { setReportState("error", "分店代號格式無效", "invalid_store_id"); return }
     if (tunnelUrl.isBlank()) {
-      setReportState("waiting_url", "尚未從 Quick Tunnel 輸出取得 trycloudflare.com 網址", "tunnel_url_unavailable")
+      setReportState("waiting_url", "尚未取得 Tunnel 公開網址", "tunnel_url_unavailable")
       return
     }
 

@@ -530,7 +530,7 @@ export default function HomeScreen() {
   const reconnectTunnel = useCallback(async () => {
     setTunnelReconnectBusy(true);
     setTunnelReportStatus("waiting_url");
-    setTunnelReportMessage("正在重新連線 Quick Tunnel…");
+    setTunnelReportMessage("正在重新連線 Cloudflare Tunnel…");
     try {
       const native = await loadNativeBridge();
       if (!(await native.reconnectTunnel())) throw new Error("原生服務未接受重新連線命令");
@@ -539,7 +539,7 @@ export default function HomeScreen() {
       const detail = errorText(error);
       setTunnelReportStatus("error");
       setTunnelReportMessage(`Tunnel 重新連線失敗：${detail}`);
-      reportFailure("Quick Tunnel 手動重新連線", error);
+      reportFailure("Cloudflare Tunnel 手動重新連線", error);
     } finally {
       setTunnelReconnectBusy(false);
     }
@@ -2042,6 +2042,7 @@ export default function HomeScreen() {
         <View style={styles.sectionHeading}><Text style={styles.sectionTitle}>{operationMode === "dual" ? "已轉發至主機・今日訂單明細" : "今日訂單明細"}</Text>{pendingCount ? <View style={styles.badge}><Text style={styles.badgeText}>待確認 {pendingCount}</Text></View> : null}</View>
         {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onNotify={() => void changeOrderStatus(order.id, "ready")} onDelete={() => deleteOrder(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
         <Text style={styles.footer}>橘點遠端接單助手・本機資料模式</Text>
+        <Text style={[styles.footer, { marginTop: 2 }]}>版本 v8.9.8</Text>
       </ScrollView>
       <Modal visible={showEngineerAuth} transparent animationType="fade" onRequestClose={() => setShowEngineerAuth(false)}>
         <View style={styles.modalShade}><View style={styles.modalCard}><Text style={styles.modalTitle}>工程師驗證</Text><Text style={styles.modalText}>請輸入工程師密碼以繼續。</Text><TextInput value={engineerPassword} onChangeText={setEngineerPassword} secureTextEntry keyboardType="number-pad" style={styles.input} placeholder="工程師密碼" /><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => setShowEngineerAuth(false)}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={authorizeEngineer}><Text style={styles.primaryButtonText}>驗證</Text></Pressable></View></View></View>
@@ -2689,12 +2690,12 @@ function EngineerModal(props: {
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.orderSoundEnabled }} onPress={() => props.setOrderSoundEnabled(!props.orderSoundEnabled)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>接單提示音</Text><Text style={styles.outlineButtonText}>{props.orderSoundEnabled ? "開啟" : "關閉"}</Text></Pressable>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.deliveryVoiceEnabled !== false, disabled: props.busy }} disabled={props.busy} onPress={() => props.onToggleDeliveryVoice(props.settings.deliveryVoiceEnabled === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>外送新單語音播報</Text><Text style={styles.outlineButtonText}>{props.settings.deliveryVoiceEnabled !== false ? "開啟" : "關閉"}</Text></Pressable>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: (props.settings as ExtendedEngineerConfig).missedPrintVoiceEnabled !== false, disabled: props.busy }} disabled={props.busy} onPress={() => props.onToggleMissedPrintVoice((props.settings as ExtendedEngineerConfig).missedPrintVoiceEnabled === false)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>漏單語音提醒（自動補印仍失敗時）</Text><Text style={styles.outlineButtonText}>{(props.settings as ExtendedEngineerConfig).missedPrintVoiceEnabled === false ? "關閉" : "開啟"}</Text></Pressable>
-        <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }, { id: "silent", label: "靜音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         <Pressable style={styles.outlineButton} onPress={() => void props.onTestSound().catch((error) => Alert.alert("音效試聽失敗", errorText(error)))}><Text style={styles.outlineButtonText}>試聽目前選取音效</Text></Pressable>
         {(props.panelModules.single || props.panelModules.dual) ? <>
-          <Text style={styles.label}>Cloudflare Tunnel Token（Quick Tunnel 不使用）</Text><TextInput style={styles.input} value={props.token} onChangeText={props.setToken} secureTextEntry autoCapitalize="none" placeholder="舊版具名 Tunnel 相容欄位" />
-          <Text style={styles.label}>舊版具名 Tunnel 公開網址（Quick Tunnel 不使用）</Text><TextInput style={styles.input} value={props.publicUrl} onChangeText={props.setPublicUrl} autoCapitalize="none" keyboardType="url" placeholder="舊版設定保留" />
-          <Text style={styles.helpText}>目前只以上方實際輸出的臨時網址上報；舊設定不會被當成目前已連線網址。</Text>
+          <Text style={styles.label}>Cloudflare Tunnel Token（具名固定 Tunnel）</Text><TextInput style={styles.input} value={props.token} onChangeText={props.setToken} secureTextEntry autoCapitalize="none" placeholder="貼上此分店的 Tunnel Token" />
+          <Text style={styles.label}>固定 Tunnel 公開網址（選填）</Text><TextInput style={styles.input} value={props.publicUrl} onChangeText={props.setPublicUrl} autoCapitalize="none" keyboardType="url" placeholder="https://tunnel-store01.orangepos-tw.com" />
+          <Text style={styles.helpText}>有填 Token 時會啟動具名固定 Tunnel，並立即以上方網址或 https://tunnel-{props.storeId}.orangepos-tw.com 上報；不等待 trycloudflare.com 臨時網址。連線上報以總部 Worker 回應為準。</Text>
           <Text style={styles.helpText}>此連線設定需依目標 Android 機型與網路環境實測。</Text>
           <Text style={styles.label}>總部監控後台 QR Code</Text>
           <Pressable style={styles.outlineButton} onPress={props.onToggleHqQr}><Text style={styles.outlineButtonText}>{props.showHqQr ? "隱藏總部後台 QR Code" : "顯示總部後台 QR Code"}</Text></Pressable>

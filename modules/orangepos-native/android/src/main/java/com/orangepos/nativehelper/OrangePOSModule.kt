@@ -517,19 +517,26 @@ class OrangePOSModule : Module() {
 
     Function("saveEngineerConfig") { config: Map<String, Any?> ->
       // The tunnel token remains in app-private storage and is never written to the POS host folder.
+      val localStore = LocalStore(context)
+      val previous = localStore.engineerConfig()
       val json = mapToJsonObject(config)
       val token = json.optString("cloudflareToken", json.optString("cloudflareTunnelToken"))
       json.remove("cloudflareToken")
       json.put("cloudflareTunnelToken", token)
+      val tunnelConfigChanged = previous.optString("cloudflareTunnelToken", previous.optString("cloudflareToken")) != token ||
+        previous.optString("storeId") != json.optString("storeId") ||
+        previous.optString("publicUrl") != json.optString("publicUrl") ||
+        previous.optString("redirectServerUrl") != json.optString("redirectServerUrl")
       // The authoritative folder grant is the persisted SAF URI, not a URI supplied by JavaScript.
       json.put("folderUri", SafSync.folderUri(context)?.toString() ?: "")
       if (!json.has("stealthModeEnabled")) json.put("stealthModeEnabled", safeStealthModeEnabled(context))
       val configuredHost = json.optString("lanPosHostIp", "").trim()
       if (configuredHost.isNotBlank() && !LanPosSync.setHost(context, configuredHost)) throw IllegalArgumentException("lan_pos_ip_must_be_private_ipv4")
-      LocalStore(context).saveEngineerConfig(json)
+      localStore.saveEngineerConfig(json)
       val stealthModeEnabled = runCatching { json.optBoolean("stealthModeEnabled", false) }.getOrDefault(false)
       applyLauncherIconVisibility(context, stealthModeEnabled)
       OrangePOSServerService.reconcileNetworkService(context)
+      if (tunnelConfigChanged) OrangePOSServerService.requestTunnelReconnect(context)
       mapOf("saved" to true, "hasTunnelToken" to token.isNotBlank())
     }
 
