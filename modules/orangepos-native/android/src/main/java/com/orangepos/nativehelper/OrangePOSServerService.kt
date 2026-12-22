@@ -38,7 +38,8 @@ class OrangePOSServerService : Service() {
     const val ACTION_RECONNECT_TUNNEL = "com.orangepos.nativehelper.RECONNECT_TUNNEL"
     private const val CHANNEL_ID = "orangepos_remote_helper_server"
     private const val NOTIFICATION_ID = 8080
-    private const val DEFAULT_WORKER_URL = "https://orangepos.orangepos-tw.workers.dev"
+    private const val DEFAULT_WORKER_URL = "https://orangepos-tw.com"
+    private const val CLOUD_TUNNEL_REPORT_INTERVAL_MS = 3_600_000L
     private const val DELIVERY_VOICE_LEDGER = "delivery_voice_announced"
     private val deliveryVoiceLock = Any()
 
@@ -288,7 +289,7 @@ class OrangePOSServerService : Service() {
       } else {
         server?.stop(); server = null; stopCloudflareTunnel()
       }
-    }, 5, 60, TimeUnit.SECONDS)
+    }, 5, CLOUD_TUNNEL_REPORT_INTERVAL_MS, TimeUnit.MILLISECONDS)
     watchdogScheduler.scheduleAtFixedRate({
       runCatching { selfPingTunnel() }.onFailure { Log.w("OrangePOSSvc", "Tunnel self-ping failed", it) }
     }, 30, 30, TimeUnit.SECONDS)

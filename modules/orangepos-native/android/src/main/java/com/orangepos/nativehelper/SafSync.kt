@@ -19,6 +19,7 @@ internal object SafSync {
   private const val PREFS = "orangepos_remote_helper"
   private const val URI_KEY = "shared_folder_tree_uri"
   private const val MAX_MENU_BYTES = 10 * 1_048_576
+  private val MENU_METADATA_FIELDS = listOf("businessHours", "weeklyOpenDays", "announcements", "announcement", "notice", "notices", "homeNotice", "simpleNotes", "orderExtras", "storeName", "logo", "logoUrl", "posters", "carouselPosters", "theme", "storeTheme", "store_theme", "stylePack", "storeId")
   private val BACKUP_NAME_PATTERN = Regex("^OrangePOS_FullBackup_(\\d{8})_(\\d{4})\\.json$", RegexOption.IGNORE_CASE)
 
   fun folderUri(context: Context): Uri? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(URI_KEY, null)?.let(Uri::parse)
@@ -195,7 +196,16 @@ internal object SafSync {
         is String -> updatedRaw.toLongOrNull() ?: runCatching { Instant.parse(updatedRaw).toEpochMilli() }.getOrDefault(System.currentTimeMillis())
         else -> state.optLong("version", System.currentTimeMillis())
       }
-      JSONObject().put("updatedAt", updatedAt).put("updatedBy", updatedBy)
+      val canonical = JSONObject()
+      for (key in MENU_METADATA_FIELDS) {
+        for (candidate in listOf(state) + wrappers + previous) {
+          if (candidate.has(key) && candidate.opt(key) != JSONObject.NULL) {
+            canonical.put(key, candidate.opt(key))
+            break
+          }
+        }
+      }
+      canonical.put("updatedAt", updatedAt).put("updatedBy", updatedBy)
         .put("tables", stringArray(state.optJSONArray("tables"), previous.optJSONArray("tables")))
         .put("kitchenPrinters", stringArray(state.optJSONArray("kitchenPrinters"), previous.optJSONArray("kitchenPrinters")))
         .put("categories", categories).put("items", items).put("modifierGroups", modifierGroups).put("addons", addons)
@@ -236,9 +246,14 @@ internal object SafSync {
       val editor = JSONObject(editorMenu.toString())
       if (!editor.has("tables") && previousMenu.has("tables")) editor.put("tables", previousMenu.get("tables"))
       if (!editor.has("kitchenPrinters") && previousMenu.has("kitchenPrinters")) editor.put("kitchenPrinters", previousMenu.get("kitchenPrinters"))
+      for (key in MENU_METADATA_FIELDS) if (!editor.has(key)) {
+        when {
+          settings.has(key) -> editor.put(key, settings.get(key))
+          previousMenu.has(key) -> editor.put(key, previousMenu.get(key))
+        }
+      }
       editor.put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")
       val canonical = canonicalMenu(editor, "hq", previousMenu) ?: return null
-      // The canonical sync document contains menu dictionary keys only; operational metadata stays in settings.
       canonical.put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")
     } catch (error: Exception) {
       Log.w(TAG, "Could not convert HQ menu to canonical format", error)

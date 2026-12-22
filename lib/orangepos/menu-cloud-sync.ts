@@ -1,7 +1,13 @@
 type MenuRecord = Record<string, unknown>;
 
-export const MENU_WORKER_URL = "https://orangepos.orangepos-tw.workers.dev";
+export const MENU_WORKER_URL = "https://orangepos-tw.com";
 export const MENU_CLOUD_SYNC_INTERVAL_MS = 60 * 60 * 1000;
+
+const MENU_METADATA_FIELDS = [
+  "businessHours", "weeklyOpenDays", "announcements", "announcement", "notice", "notices",
+  "homeNotice", "simpleNotes", "orderExtras", "addons", "storeName", "logo", "logoUrl",
+  "posters", "carouselPosters", "theme", "storeTheme", "store_theme", "stylePack",
+] as const;
 
 function asRecord(value: unknown): MenuRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -16,6 +22,19 @@ function asArray(value: unknown): unknown[] {
 function firstArray(...values: unknown[]): unknown[] {
   const arrays = values.filter(Array.isArray) as unknown[][];
   return arrays.find((value) => value.length > 0) ?? arrays[0] ?? [];
+}
+
+function menuMetadata(...records: MenuRecord[]): MenuRecord {
+  const metadata: MenuRecord = {};
+  for (const key of MENU_METADATA_FIELDS) {
+    for (const record of records) {
+      if (record[key] !== undefined && record[key] !== null) {
+        metadata[key] = record[key];
+        break;
+      }
+    }
+  }
+  return metadata;
 }
 
 export function readMenuTimestamp(value: unknown): number {
@@ -53,6 +72,7 @@ export function readWorkerMenuResponse(value: unknown): { updatedAt: number; men
     updatedAt,
     menu: {
       ...source,
+      ...menuMetadata(source, envelope, outer),
       updatedAt,
       updatedBy: "hq",
       categories,
@@ -95,11 +115,13 @@ export function buildMenuPostPayload(storeId: string, sourceValue: unknown) {
   const updatedAt = Number.isSafeInteger(parsedUpdatedAt) && parsedUpdatedAt > 0
     ? parsedUpdatedAt
     : Date.now();
-  const nestedMenu = { ...source, updatedAt, categories, items, products: items, groups, tables };
+  const metadata = menuMetadata(source);
+  const nestedMenu = { ...source, ...metadata, updatedAt, categories, items, products: items, groups, tables };
 
   return {
     storeId: storeId.trim(),
     updatedAt,
+    ...metadata,
     categories,
     items,
     products: items,

@@ -22,7 +22,8 @@ internal class LocalStore(private val context: Context) {
   companion object {
     private val processLock = Any()
     private const val MAX_DELIVERY_NOTE_CHARS = 20_000
-    private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
+    private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos-tw.com"
+    private const val PREVIOUS_DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
     private const val LEGACY_DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev"
     private const val LICENSE_RECORD_KEY = "offline_license_record"
     private const val LICENSE_HMAC_KEY_ALIAS = "orangepos.offline.license.hmac.v1"
@@ -113,6 +114,9 @@ internal class LocalStore(private val context: Context) {
       .put("maxOrderUnits", config.optInt("maxOrderUnits", 15))
       .put("hqEnabled", config.optBoolean("hqEnabled", true))
       .put("acceptingOrders", scanEnabled(config))
+    for (key in listOf("weeklyOpenDays", "announcements", "announcement", "notice", "notices", "homeNotice", "simpleNotes", "orderExtras", "addons", "logo", "logoUrl", "posters", "carouselPosters", "theme", "storeTheme", "store_theme", "stylePack")) {
+      if (!saved.has(key) && config.has(key) && config.opt(key) != JSONObject.NULL) saved.put(key, config.opt(key))
+    }
     saved
   }
   fun saveMenu(menu: JSONObject) = synchronized(lock) { putObj("menu", menu) }
@@ -841,6 +845,9 @@ internal class LocalStore(private val context: Context) {
     if (!entitlement.optBoolean("valid")) return@synchronized CreateResult(403, JSONObject().put("error", "license_required").put("message", "尚未完成本機離線授權，或 7 天授權保護期已到期。"))
     val phone = cleanText(payload.optString("phone", ""), 20)
     val serviceMode = payload.optString("serviceMode", "remote")
+    val externalOrderId = payload.optString("orderId").ifBlank { payload.optString("id") }.trim()
+    val incomingSource = payload.optString("source").trim().lowercase(Locale.ROOT)
+    val isWorkerSnapshot = incomingSource in setOf("qr_remote", "qr", "online", "wifi_local", "worker", "cloudflare_worker", "external_worker", "hq_worker") || externalOrderId.startsWith("qro_")
     if (serviceMode !in setOf("remote", "instore_dinein", "instore_takeout")) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_service_mode"))
     val autoAccept = engineerConfig().optBoolean("autoAcceptOrders", true)
     payload.put("autoAccept", autoAccept)
@@ -857,9 +864,12 @@ internal class LocalStore(private val context: Context) {
     if (!scanEnabled(config)) return@synchronized CreateResult(403, JSONObject().put("error", "orders_not_accepted"))
     val blacklist = config.optJSONArray("blacklist") ?: JSONArray()
     if (phone.isNotBlank() && (0 until blacklist.length()).any { blacklist.optString(it) == phone }) return@synchronized CreateResult(403, JSONObject().put("error", "phone_blocked"))
-    val allOrders = arr("orders"); val deviceId = payload.optString("deviceId", "").take(50)
+    val allOrders = arr("orders")
+    val suppliedDeviceId = payload.optString("deviceId", "").take(50)
+    val deviceId = if (suppliedDeviceId.matches(Regex("[A-Za-z0-9._:-]{1,50}"))) suppliedDeviceId else if (isWorkerSnapshot) "worker" else suppliedDeviceId
     if (!deviceId.matches(Regex("[A-Za-z0-9._:-]{1,50}"))) return@synchronized CreateResult(400, JSONObject().put("error", "device_id_required"))
-    val clientRequestId = payload.optString("clientRequestId", "").trim().take(50)
+    val suppliedRequestId = payload.optString("clientRequestId").ifBlank { externalOrderId.takeIf { it.startsWith("qro_") }.orEmpty() }
+    val clientRequestId = suppliedRequestId.trim().take(50)
     if (clientRequestId.isNotBlank() && !clientRequestId.matches(Regex("[A-Za-z0-9._:-]{1,50}"))) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_request_id"))
     if (clientRequestId.isNotBlank()) {
       val previous = (0 until allOrders.length()).asSequence().mapNotNull { allOrders.optJSONObject(it) }
@@ -899,7 +909,7 @@ internal class LocalStore(private val context: Context) {
       }
     }
     val orderItems = JSONArray(); var computedTotal = 0.0; var units = 0
-    val orderExtras = menu.optJSONArray("orderExtras") ?: JSONArray()
+    val orderExtras = menu.optJSONArray("orderExtras") ?: menu.optJSONArray("addons") ?: JSONArray()
     for (i in 0 until inputItems.length()) {
       val input = inputItems.optJSONObject(i) ?: return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item"))
       val quantity = input.optInt("quantity", input.optInt("qty", 1))
@@ -908,19 +918,37 @@ internal class LocalStore(private val context: Context) {
         val extraId = input.optString("orderExtraId", input.optString("productId", input.optString("id"))).trim()
         val extra = (0 until orderExtras.length()).mapNotNull { orderExtras.optJSONObject(it) }
           .firstOrNull { it.optString("id").trim() == extraId }
-          ?: return@synchronized CreateResult(400, JSONObject().put("error", "order_extra_unavailable"))
-        val extraName = cleanText(extra.optString("name")); val extraPrice = extra.optDouble("price", Double.NaN)
+        if (extra == null && !isWorkerSnapshot) return@synchronized CreateResult(400, JSONObject().put("error", "order_extra_unavailable"))
+        val extraName = cleanText(if (isWorkerSnapshot) input.optString("name", input.optString("productName")).ifBlank { extra?.optString("name").orEmpty() } else extra?.optString("name").orEmpty())
+        val extraPrice = if (isWorkerSnapshot) input.optDouble("unitPrice", input.optDouble("price", extra?.optDouble("price", Double.NaN) ?: Double.NaN)) else extra?.optDouble("price", Double.NaN) ?: Double.NaN
         if (extraName.isBlank() || !extraPrice.isFinite() || extraPrice <= 0.0) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_order_extra"))
+        if (extraPrice > 100000.0) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
         units += quantity
-        orderItems.put(JSONObject().put("id", extraId).put("productId", extraId).put("orderExtraId", extraId)
+        val safeExtraId = extraId.takeIf { it.matches(Regex("[A-Za-z0-9._:-]{1,50}")) } ?: "worker_extra_${i + 1}"
+        orderItems.put(JSONObject().put("id", safeExtraId).put("productId", safeExtraId).put("orderExtraId", safeExtraId)
           .put("isOrderExtra", true).put("printLabel", false).put("name", extraName).put("quantity", quantity).put("qty", quantity)
           .put("unitPrice", extraPrice).put("price", extraPrice).put("customizations", JSONArray()).put("choices", JSONArray()))
         computedTotal += extraPrice * quantity
         continue
       }
       val productId = input.optString("productId", input.optString("id", input.optString("code", ""))).take(100)
-      val product = products[productId] ?: products[input.optString("name").trim()]
-        ?: return@synchronized CreateResult(400, JSONObject().put("error", "product_unavailable").put("reason", "product_not_found"))
+      val matchedProduct = products[productId] ?: products[input.optString("name").trim()]
+      if (matchedProduct == null && !isWorkerSnapshot) return@synchronized CreateResult(400, JSONObject().put("error", "product_unavailable").put("reason", "product_not_found"))
+      val productFromSnapshot = isWorkerSnapshot
+      val snapshotName = cleanText(input.optString("name", input.optString("productName")).ifBlank { matchedProduct?.optString("name").orEmpty() })
+      val submittedUnitPrice = input.optDouble("unitPrice", input.optDouble("price", input.optDouble("amount", matchedProduct?.optDouble("price", Double.NaN) ?: Double.NaN)))
+      val submittedCustomizations = input.optJSONArray("customizations")?.takeIf { it.length() > 0 } ?: input.optJSONArray("choices") ?: JSONArray()
+      val snapshotAddonTotal = if (productFromSnapshot) (0 until submittedCustomizations.length()).sumOf { index ->
+        submittedCustomizations.optJSONObject(index)?.optDouble("price", 0.0)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+      } else 0.0
+      val snapshotPrice = submittedUnitPrice - snapshotAddonTotal
+      val snapshotId = productId.takeIf { it.matches(Regex("[A-Za-z0-9._:-]{1,50}")) }
+        ?: matchedProduct?.optString("id")?.takeIf { it.matches(Regex("[A-Za-z0-9._:-]{1,50}")) }
+        ?: "worker_item_${i + 1}"
+      val product = if (productFromSnapshot) JSONObject().put("id", snapshotId).put("productId", snapshotId)
+        .put("name", snapshotName).put("price", snapshotPrice)
+        .put("printLabel", input.optBoolean("printLabel", matchedProduct?.optBoolean("printLabel", true) ?: true))
+        else matchedProduct ?: JSONObject()
       val available = product.opt("available") ?: product.opt("isAvailable") ?: product.opt("enabled") ?: product.opt("active")
       val unavailableStatus = product.optString("status").lowercase() in setOf("disabled", "soldout", "sold_out", "unavailable", "停售", "售罄", "禁賣")
       val unavailableFlag = when (available) {
@@ -929,26 +957,41 @@ internal class LocalStore(private val context: Context) {
         is String -> available.trim().lowercase() in setOf("false", "0", "no", "off", "disabled", "soldout", "sold_out", "unavailable", "停售", "售罄", "禁賣")
         else -> false
       }
-      val basePrice = product.optDouble("price", product.optDouble("amount", product.optDouble("unitPrice", 0.0)))
-      val unavailableReason = when {
+      val basePrice = if (productFromSnapshot) snapshotPrice else product.optDouble("price", product.optDouble("amount", product.optDouble("unitPrice", 0.0)))
+      val unavailableReason = if (productFromSnapshot) null else when {
         !product.optBoolean("active", true) || !product.optBoolean("available", true) -> "product_inactive"
         product.optBoolean("isMarketPrice", false) || product.optBoolean("isVariablePrice", false) -> "variable_price_product"
         product.optBoolean("soldOut", false) || product.optBoolean("soldout", false) || product.optBoolean("unavailable", false) || unavailableFlag || unavailableStatus -> "product_sold_out"
         isTimePriced(product) -> "time_priced_product"
-        basePrice <= 0.0 -> "invalid_product_price"
+        !basePrice.isFinite() || basePrice <= 0.0 -> "invalid_product_price"
         else -> null
       }
       if (unavailableReason != null) return@synchronized CreateResult(400, JSONObject().put("error", "product_unavailable").put("reason", unavailableReason))
+      if (productFromSnapshot && (snapshotName.isBlank() || !basePrice.isFinite() || basePrice <= 0.0 || basePrice > 100000.0)) {
+        return@synchronized CreateResult(400, JSONObject().put("error", "invalid_worker_item_snapshot"))
+      }
       units += quantity
-      val groups = customizationGroups(menu, product)
-      val suppliedCustomizations = input.optJSONArray("customizations")
-      val customizations = suppliedCustomizations?.takeIf { it.length() > 0 } ?: input.optJSONArray("choices") ?: JSONArray()
+      val groups = if (productFromSnapshot) emptyList() else customizationGroups(menu, product)
+      val customizations = submittedCustomizations
       val normalizedCustomizations = JSONArray(); val paidCustomizations = mutableListOf<JSONObject>()
       val selectedCounts = mutableMapOf<String, Int>()
       for (oi in 0 until customizations.length()) {
         val selected = customizations.optJSONObject(oi) ?: return@synchronized CreateResult(400, JSONObject().put("error", "invalid_customization"))
         val requestedGroupName = selected.optString("group").trim(); val requestedGroupId = selected.optString("groupId").trim()
         val requestedChoiceName = selected.optString("name").trim(); val requestedOptionId = selected.optString("optionId").trim()
+        if (productFromSnapshot) {
+          val choiceName = cleanText(requestedChoiceName.ifBlank { selected.optString("label") })
+          val groupName = cleanText(requestedGroupName)
+          val choicePrice = selected.optDouble("price", selected.optDouble("extraPrice", 0.0))
+          if (choiceName.isBlank() || !choicePrice.isFinite() || choicePrice < 0.0 || choicePrice > 100000.0) {
+            return@synchronized CreateResult(400, JSONObject().put("error", "invalid_customization"))
+          }
+          val normalizedChoice = JSONObject().put("group", groupName).put("groupId", cleanText(requestedGroupId))
+            .put("name", choiceName).put("optionId", cleanText(requestedOptionId)).put("price", choicePrice)
+            .put("quantity", selected.optInt("quantity", 1).coerceIn(1, 99))
+          if (choicePrice > 0.0) paidCustomizations += normalizedChoice else normalizedCustomizations.put(normalizedChoice)
+          continue
+        }
         var matched: JSONObject? = null; var groupId = ""; var groupName = ""; var optionId = ""; var choiceName = ""
         for (group in groups) {
           val currentGroupName = group.optString("name", group.optString("title", group.optString("label")))
@@ -987,12 +1030,13 @@ internal class LocalStore(private val context: Context) {
         val maximum = if (declaredMaximum > 0) { if (multiple) declaredMaximum else minOf(declaredMaximum, 1) } else if (multiple) 99 else 1
         if (maximum > 0 && count > maximum) return@synchronized CreateResult(400, JSONObject().put("error", "customization_count_invalid"))
       }
-      if (basePrice < 0 || basePrice > 100000) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
+      if (!basePrice.isFinite() || basePrice < 0 || basePrice > 100000) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item_price"))
       val canonicalProductId = product.optString("id", product.optString("productId", product.optString("code", productId))).trim()
       if (canonicalProductId.length !in 1..50) return@synchronized CreateResult(400, JSONObject().put("error", "product_id_too_long"))
       val printsLabel = product.optBoolean("printLabel", product.optBoolean("printLabels", product.optBoolean("printSticker", true)))
       val serverLine = JSONObject().put("id", canonicalProductId).put("productId", canonicalProductId).put("name", cleanText(product.optString("name", input.optString("name"))))
         .put("quantity", quantity).put("qty", quantity).put("unitPrice", basePrice).put("price", basePrice)
+        .put("note", cleanText(input.optString("note"), 50))
         .put("printLabel", printsLabel).put("customizations", normalizedCustomizations).put("choices", JSONArray(normalizedCustomizations.toString()))
       orderItems.put(serverLine); computedTotal += basePrice * quantity
       paidCustomizations.forEachIndexed { paidIndex, selected ->
@@ -1030,7 +1074,8 @@ internal class LocalStore(private val context: Context) {
         old.optString("tableNumber").trim() == tableNumber && old.optString("status") in setOf("pending", "preparing", "ready")
       inRecentWindow && (sameCustomer || sameActiveTable)
     }
-    val submittedNote = cleanText(payload.optString("note", payload.optString("remarks", "")))
+    val submittedNote = payload.optString("note", payload.optString("remarks", ""))
+      .replace(Regex("[\\u0000-\\u001f\\u007f]"), " ").replace(Regex("\\s+"), " ").trim().take(240)
     val orderNote = cleanText(if (isAdditionalOrder) listOf("【追加訂單】", submittedNote).filter { it.isNotBlank() }.joinToString(" ") else submittedNote)
     val sourceLabel = if (isAdditionalOrder) "【追加訂單】$baseSourceLabel" else baseSourceLabel
     val orderPhone = if (phone.isNotBlank()) phone else "店內顧客"
@@ -1286,7 +1331,7 @@ internal class LocalStore(private val context: Context) {
     if (!config.has("invoiceModuleEnabled")) config.put("invoiceModuleEnabled", true)
     if (!config.has("reconciliationModuleEnabled")) config.put("reconciliationModuleEnabled", true)
     if (!config.has("stealthModeEnabled")) config.put("stealthModeEnabled", false)
-    if (config.optString("redirectServerUrl").isBlank() || config.optString("redirectServerUrl") == LEGACY_DEFAULT_REDIRECT_SERVER_URL) config.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
+      if (config.optString("redirectServerUrl").isBlank() || config.optString("redirectServerUrl") in setOf(LEGACY_DEFAULT_REDIRECT_SERVER_URL, PREVIOUS_DEFAULT_REDIRECT_SERVER_URL)) config.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
     if (config.optString("storeId").isBlank()) config.put("storeId", "store01")
     if (config.optString("operationMode") !in setOf("dual", "single")) config.put("operationMode", "dual")
     if (!config.has("autoAcceptOrders")) config.put("autoAcceptOrders", true)
@@ -1345,7 +1390,7 @@ internal class LocalStore(private val context: Context) {
     saved.remove("invoicePrefix")
     saved.remove("invoiceNextNumber")
     saved.remove("invoiceRemaining")
-    if (saved.optString("redirectServerUrl").isBlank() || saved.optString("redirectServerUrl") == LEGACY_DEFAULT_REDIRECT_SERVER_URL) saved.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
+    if (saved.optString("redirectServerUrl").isBlank() || saved.optString("redirectServerUrl") in setOf(LEGACY_DEFAULT_REDIRECT_SERVER_URL, PREVIOUS_DEFAULT_REDIRECT_SERVER_URL)) saved.put("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL)
     saved.put("smtpHost", normalizeSmtpHost(saved.optString("smtpHost", "smtp.gmail.com")))
     if (saved.optString("storeId").isBlank()) saved.put("storeId", "store01")
     if (saved.optString("operationMode") !in setOf("dual", "single")) saved.put("operationMode", "dual")

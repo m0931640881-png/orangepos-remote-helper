@@ -17,7 +17,8 @@ internal object UsbBackupRestore {
   private const val URI_KEY = "usb_backup_folder_tree_uri"
   private const val FILE_NAME = "orangepos_helper_backup.json"
   private const val MAX_BACKUP_BYTES = 12 * 1024 * 1024
-  private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
+  private const val DEFAULT_REDIRECT_SERVER_URL = "https://orangepos-tw.com"
+  private const val PREVIOUS_DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev"
   private const val LEGACY_DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.m0931640881.workers.dev"
 
   fun folderUri(context: Context): Uri? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -46,7 +47,7 @@ internal object UsbBackupRestore {
       .put("cloudflareToken", token)
       .put("cloudflareTunnelToken", token)
       .put("publicUrl", engineer.optString("publicUrl", ""))
-      .put("redirectServerUrl", engineer.optString("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL).let { if (it == LEGACY_DEFAULT_REDIRECT_SERVER_URL) DEFAULT_REDIRECT_SERVER_URL else it })
+      .put("redirectServerUrl", engineer.optString("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL).let { if (it in setOf(LEGACY_DEFAULT_REDIRECT_SERVER_URL, PREVIOUS_DEFAULT_REDIRECT_SERVER_URL)) DEFAULT_REDIRECT_SERVER_URL else it })
       .put("storeId", engineer.optString("storeId", "store01"))
       .put("operationMode", operationMode)
       .put("modes", JSONObject(modes.toString()))
@@ -133,7 +134,7 @@ internal object UsbBackupRestore {
     val token = backup.optString("cloudflareToken", backup.optString("cloudflareTunnelToken"))
     val publicUrl = backup.optString("publicUrl", "").trim().take(2048)
     val suppliedRedirectServerUrl = backup.optString("redirectServerUrl", DEFAULT_REDIRECT_SERVER_URL).trim().take(2048)
-    val redirectServerUrl = if (suppliedRedirectServerUrl.isBlank() || suppliedRedirectServerUrl == LEGACY_DEFAULT_REDIRECT_SERVER_URL) DEFAULT_REDIRECT_SERVER_URL else suppliedRedirectServerUrl
+    val redirectServerUrl = if (suppliedRedirectServerUrl.isBlank() || suppliedRedirectServerUrl in setOf(LEGACY_DEFAULT_REDIRECT_SERVER_URL, PREVIOUS_DEFAULT_REDIRECT_SERVER_URL)) DEFAULT_REDIRECT_SERVER_URL else suppliedRedirectServerUrl
     val storeId = backup.optString("storeId", "store01").trim().take(80).ifBlank { "store01" }
     val legacyModeFallback = backup.optString("operationMode", "dual").takeIf { it in setOf("single", "dual") } ?: "dual"
     val suppliedModes = backup.optJSONObject("modes")
