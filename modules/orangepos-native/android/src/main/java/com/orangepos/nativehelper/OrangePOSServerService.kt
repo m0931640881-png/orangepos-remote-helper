@@ -39,7 +39,6 @@ class OrangePOSServerService : Service() {
     private const val CHANNEL_ID = "orangepos_remote_helper_server"
     private const val NOTIFICATION_ID = 8080
     private const val DEFAULT_WORKER_URL = "https://orangepos.orangepos-tw.workers.dev"
-    private const val FIXED_TUNNEL_URL = "https://orangepos-tw.com"
 
     @Volatile var latestTunnelUrl: String = ""
       private set
@@ -114,6 +113,7 @@ class OrangePOSServerService : Service() {
     }
 
     private fun playOrderAlert(context: Context, selected: String) {
+      if (selected == "silent") return
       val sound = selected.takeIf { it in setOf("voice1", "voice2", "doorbell", "triple") } ?: "voice1"
       if (sound == "doorbell" || sound == "triple") { playAlarmTones(sound); return }
       val phrase = if (sound == "voice2") "來單囉，有新的線上訂單" else "您有新的掃碼訂單，請注意查看"
@@ -329,22 +329,38 @@ class OrangePOSServerService : Service() {
 
   private fun ensureCloudflareTunnel() = synchronized(tunnelLock) { ensureCloudflareTunnelLocked() }
 
+  private fun configuredFixedTunnelUrl(config: JSONObject): String {
+    val storeId = config.optString("storeId").trim()
+    if (!storeId.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return ""
+    val custom = normalizeTunnelUrl(config.optString("publicUrl"))
+    return custom.takeIf { value ->
+      value.startsWith("https://") && runCatching {
+        val host = URI(value).host?.lowercase() ?: return@runCatching false
+        host != "trycloudflare.com" && !host.endsWith(".trycloudflare.com")
+      }.getOrDefault(false)
+    } ?: "https://tunnel-$storeId.orangepos-tw.com"
+  }
+
   private fun ensureCloudflareTunnelLocked() {
     val store = LocalStore(applicationContext)
     if (!store.shouldRunNetworkServer()) { stopCloudflareTunnelLocked(); return }
     if (tunnelProcess?.isAlive == true) return
-    val token = runCatching {
-      val config = store.engineerConfig()
-      config.optString("cloudflareTunnelToken", config.optString("cloudflareToken")).trim()
-    }.getOrDefault("")
+    val config = store.engineerConfig()
+    val token = config.optString("cloudflareTunnelToken", config.optString("cloudflareToken")).trim()
     val fixedTunnel = token.isNotBlank()
-    if (tunnelProcess == null) latestTunnelUrl = if (fixedTunnel) FIXED_TUNNEL_URL else ""
+    val fixedUrl = if (fixedTunnel) configuredFixedTunnelUrl(config) else ""
+    if (fixedTunnel && fixedUrl.isBlank()) {
+      latestTunnelUrl = ""
+      setReportState("error", "固定 Tunnel 網址或分店代號格式無效", "invalid_fixed_tunnel_url")
+      return
+    }
+    if (tunnelProcess == null) latestTunnelUrl = fixedUrl
     val previous = tunnelProcess
     if (previous != null) {
       val exitCode = runCatching { previous.exitValue() }.getOrNull()
       if (exitCode != null) appendTunnelOutput("cloudflared 已結束，exit code=$exitCode")
       tunnelProcess = null
-      latestTunnelUrl = if (fixedTunnel) FIXED_TUNNEL_URL else ""
+      latestTunnelUrl = fixedUrl
     }
 
     val executable = File(applicationInfo.nativeLibraryDir, "libcloudflared.so")
@@ -361,8 +377,8 @@ class OrangePOSServerService : Service() {
     }
 
     try {
-      latestTunnelUrl = if (fixedTunnel) FIXED_TUNNEL_URL else ""
-      setReportState("waiting_url", if (fixedTunnel) "具名固定 Tunnel 啟動中：$FIXED_TUNNEL_URL" else "Quick Tunnel 啟動中，等待 trycloudflare.com 網址", "starting")
+      latestTunnelUrl = fixedUrl
+      setReportState("waiting_url", if (fixedTunnel) "具名固定 Tunnel 啟動中：$fixedUrl" else "Quick Tunnel 啟動中，等待 trycloudflare.com 網址", "starting")
       val resolverConfig = File(filesDir, "resolv.conf")
       runCatching {
         resolverConfig.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
@@ -437,7 +453,7 @@ class OrangePOSServerService : Service() {
         }
       }, 15, TimeUnit.SECONDS)
       runCatching { scheduler.execute { runCatching { reportTunnelStatus() }.onFailure { setReportState("error", "Tunnel 啟動後上報失敗", it.message ?: "network_error") } } }
-      Log.i("OrangePOSSvc", if (fixedTunnel) "Cloudflare named fixed Tunnel process started for $FIXED_TUNNEL_URL; token is read from app-private storage" else "Cloudflare Quick Tunnel process started with Android system DNS resolver; app DNS file=${resolverConfig.absolutePath}")
+      Log.i("OrangePOSSvc", if (fixedTunnel) "Cloudflare named fixed Tunnel process started for $fixedUrl; token is read from app-private storage" else "Cloudflare Quick Tunnel process started with Android system DNS resolver; app DNS file=${resolverConfig.absolutePath}")
     } catch (e: Exception) {
       tunnelProcess = null
       appendTunnelOutput("無法執行 cloudflared：${e.javaClass.simpleName}${e.message?.take(160)?.let { " · $it" } ?: ""}")

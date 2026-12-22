@@ -32,7 +32,7 @@ const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
-const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.7";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.9";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
@@ -1991,12 +1991,12 @@ function EngineerModal(props: {
         </> : null}
         <Text style={styles.label}>新訂單提示音</Text>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.orderSoundEnabled }} onPress={() => props.setOrderSoundEnabled(!props.orderSoundEnabled)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>接單提示音</Text><Text style={styles.outlineButtonText}>{props.orderSoundEnabled ? "開啟" : "關閉"}</Text></Pressable>
-        <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }, { id: "silent", label: "靜音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         <Pressable style={styles.outlineButton} onPress={() => void props.onTestSound().catch((error) => Alert.alert("音效試聽失敗", errorText(error)))}><Text style={styles.outlineButtonText}>試聽目前選取音效</Text></Pressable>
         {(props.panelModules.single || props.panelModules.dual) ? <>
-          <Text style={styles.label}>Cloudflare Tunnel Token（Quick Tunnel 不使用）</Text><TextInput style={styles.input} value={props.token} onChangeText={props.setToken} secureTextEntry autoCapitalize="none" placeholder="舊版具名 Tunnel 相容欄位" />
-          <Text style={styles.label}>舊版具名 Tunnel 公開網址（Quick Tunnel 不使用）</Text><TextInput style={styles.input} value={props.publicUrl} onChangeText={props.setPublicUrl} autoCapitalize="none" keyboardType="url" placeholder="舊版設定保留" />
-          <Text style={styles.helpText}>目前只以上方實際輸出的臨時網址上報；舊設定不會被當成目前已連線網址。</Text>
+          <Text style={styles.label}>Cloudflare Tunnel Token（具名固定 Tunnel）</Text><TextInput style={styles.input} value={props.token} onChangeText={props.setToken} secureTextEntry autoCapitalize="none" placeholder="貼上此分店的 Tunnel Token" />
+          <Text style={styles.label}>固定 Tunnel 公開網址（選填）</Text><TextInput style={styles.input} value={props.publicUrl} onChangeText={props.setPublicUrl} autoCapitalize="none" keyboardType="url" placeholder={`https://tunnel-${props.storeId}.orangepos-tw.com`} />
+          <Text style={styles.helpText}>有填 Token 時使用具名固定 Tunnel，並立即以上方網址或 https://tunnel-{props.storeId}.orangepos-tw.com 上報；不等待 trycloudflare.com 臨時網址。連線狀態以總部 Worker 回應為準。</Text>
           <Text style={styles.helpText}>此連線設定需依目標 Android 機型與網路環境實測。</Text>
           <Text style={styles.label}>總部監控後台 QR Code</Text>
           <Pressable style={styles.outlineButton} onPress={props.onToggleHqQr}><Text style={styles.outlineButtonText}>{props.showHqQr ? "隱藏總部後台 QR Code" : "顯示總部後台 QR Code"}</Text></Pressable>

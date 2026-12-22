@@ -113,7 +113,7 @@ export type EngineerConfig = {
   autoPrint?: boolean;
   autoOpenDeliveryOrderDetails?: boolean;
   receiptCopies?: 1 | 2 | 3;
-  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple";
+  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple" | "silent";
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;

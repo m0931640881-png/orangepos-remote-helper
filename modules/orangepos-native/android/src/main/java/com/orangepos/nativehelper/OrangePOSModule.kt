@@ -236,11 +236,16 @@ class OrangePOSModule : Module() {
 
     Function("saveEngineerConfig") { config: Map<String, Any?> ->
       // The tunnel token remains in app-private storage and is never written to the POS host folder.
+      val localStore = LocalStore(context)
+      val previous = localStore.engineerConfig()
       val json = mapToJsonObject(config)
-      val previousToken = LocalStore(context).engineerConfig().optString("cloudflareTunnelToken").trim()
       val token = json.optString("cloudflareToken", json.optString("cloudflareTunnelToken"))
       json.remove("cloudflareToken")
       json.put("cloudflareTunnelToken", token)
+      val tunnelConfigChanged = previous.optString("cloudflareTunnelToken", previous.optString("cloudflareToken")) != token.trim() ||
+        previous.optString("storeId") != json.optString("storeId") ||
+        previous.optString("publicUrl") != json.optString("publicUrl") ||
+        previous.optString("redirectServerUrl") != json.optString("redirectServerUrl")
       // The authoritative folder grant is the persisted SAF URI, not a URI supplied by JavaScript.
       json.put("folderUri", SafSync.folderUri(context)?.toString() ?: "")
       if (!json.has("stealthModeEnabled")) json.put("stealthModeEnabled", safeStealthModeEnabled(context))
@@ -249,8 +254,8 @@ class OrangePOSModule : Module() {
       val hostPort = json.optInt("lanPosHostPort", 8899)
       if (hostPort !in 1..65535) throw IllegalArgumentException("lan_pos_port_must_be_between_1_and_65535")
       json.put("lanPosHostPort", hostPort)
-      LocalStore(context).saveEngineerConfig(json)
-      if (previousToken != token.trim() && LocalStore(context).shouldRunNetworkServer()) {
+      localStore.saveEngineerConfig(json)
+      if (tunnelConfigChanged && localStore.shouldRunNetworkServer()) {
         OrangePOSServerService.requestTunnelReconnect(context)
       }
       val stealthModeEnabled = runCatching { json.optBoolean("stealthModeEnabled", false) }.getOrDefault(false)
