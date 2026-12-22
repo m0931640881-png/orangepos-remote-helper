@@ -33,13 +33,21 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Generate Android project
         run: CI=1 pnpm exec expo prebuild --platform android --clean
+
+      - name: Use installed JDK 17 for React Native Gradle toolchain
+        run: |
+          set -euo pipefail
+          settings="node_modules/@react-native/gradle-plugin/settings.gradle.kts"
+          grep -Fq 'foojay-resolver-convention' "$settings"
+          sed -i '/foojay-resolver-convention/d' "$settings"
+          ! grep -Fq 'foojay-resolver-convention' "$settings"
 
       - name: Verify release code and resource shrinking are disabled
         run: |
