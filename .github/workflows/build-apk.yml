@@ -44,7 +44,7 @@ jobs:
           app_version="$(grep -E '^[[:space:]]*version:[[:space:]]*"' app.config.ts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
           test -n "$app_version"
           build_number="$((26 + GITHUB_RUN_NUMBER))"
-          version_code="$((1000 + GITHUB_RUN_NUMBER))"
+          version_code=1109
           build_time_taipei="$(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M')"
           {
             echo "ORANGEPOS_ANDROID_VERSION_CODE=$version_code"
@@ -173,10 +173,18 @@ jobs:
           test "$packaged_sha" = "$CLOUDFLARED_SHA256"
           echo "APK includes the verified ARM64 cloudflared binary unchanged (${packaged_sha})." >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Prepare versioned ARM64 APK artifact
+        run: |
+          set -euo pipefail
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          versioned_apk="android/app/build/outputs/apk/release/orangepos-remote-helper-v${EXPO_PUBLIC_APP_VERSION}-arm64.apk"
+          cp "$apk" "$versioned_apk"
+          echo "APK_ARTIFACT_PATH=$versioned_apk" >> "$GITHUB_ENV"
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: orangepos-remote-helper-arm64-release
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: ${{ env.APK_ARTIFACT_PATH }}
           if-no-files-found: error
           retention-days: 14

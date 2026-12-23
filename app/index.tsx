@@ -19,7 +19,7 @@ import {
 import type { DeliveryReport, EngineerConfig, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterPurpose, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
-import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printTemplateRaster, printerTarget } from "@/lib/orangepos/printing";
+import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printPrinterTemplateTest, printTemplateRaster, printerTarget } from "@/lib/orangepos/printing";
 import { summarizeTodayOrders, type DailyOperationsSummary } from "@/lib/orangepos/daily-report";
 import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
@@ -32,7 +32,7 @@ const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
-const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.9";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.11";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
@@ -991,10 +991,15 @@ export default function HomeScreen() {
   const printTestReceipt = async () => {
     setPrinterBusy(true);
     try {
-      const testOrder: RemoteOrder = { id: "TEST-0001", phone: "", pickupTime: "", status: "preparing", total: 100, items: [{ name: "印表機測試品項", quantity: 1, unitPrice: 100 }] };
-      const results = await printOrder(testOrder, printerSettings, 1, true);
+      const testProfile: PrinterProfile = {
+        id: "receipt-template-test", connection: printerSettings.connection, purpose: "receipt", enabled: true,
+        host: printerSettings.host, port: printerSettings.port, bluetoothAddress: printerSettings.bluetoothAddress, usbDeviceId: printerSettings.usbDeviceId,
+        printerName: printerSettings.printerName, paperWidth: printerSettings.paperWidth, autoCut: printerSettings.autoCut, copies: 1,
+        receiptHeader: printerSettings.receiptHeader, receiptFooter: printerSettings.receiptFooter, labelWidthMm: 40, labelHeightMm: 30,
+      };
+      const results = await printPrinterTemplateTest(testProfile, storeName || "橘點門市");
       const failed = results.find((item) => !item.success);
-      setPrinterStatus(failed ? `測試列印失敗：${failed.error || "傳輸失敗"}` : "測試單資料已送至印表機通道；請確認實際出紙、字碼與切刀。 ");
+      setPrinterStatus(failed ? `測試列印失敗：${failed.error || "傳輸失敗"}` : "HQ 收據光柵版模測試資料已送出；請確認實際出紙與切刀。 ");
     } catch (error) { setPrinterStatus(`測試列印失敗：${errorText(error)}`); }
     finally { setPrinterBusy(false); }
   };
@@ -1005,21 +1010,24 @@ export default function HomeScreen() {
     setIsPrintingLabel(true);
     try {
       const label = { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) };
-      const testOrder: RemoteOrder = { id: "TEST-LABEL-01", phone: "", pickupTime: "", status: "preparing", total: 100, items: [{ name: "商品標籤測試品項", quantity: 1, unitPrice: 100, printLabel: true }] };
-      const results = await printRawBatch([{ id: "TEST-LABEL-01", payload: labelText(testOrder, testOrder.items[0], 1, 1, label, storeName || "橘點門市"), profile: printerTarget(label, "tspl") }]);
+      const testProfile: PrinterProfile = {
+        id: "label-template-test", connection: label.connection, purpose: "label", enabled: true,
+        host: label.host, port: label.port, bluetoothAddress: label.bluetoothAddress, usbDeviceId: label.usbDeviceId,
+        printerName: label.printerName, paperWidth: printerSettings.paperWidth, autoCut: printerSettings.autoCut, copies: 1,
+        receiptHeader: "", receiptFooter: "", labelWidthMm: label.widthMm, labelHeightMm: label.heightMm, rasterLabel: true,
+      };
+      const results = await printPrinterTemplateTest(testProfile, storeName || "橘點門市");
       const failed = results.find((item) => !item.success);
-      setPrinterStatus(failed ? `TSPL 測試標籤傳輸失敗：${failed.error || "傳輸失敗"}` : "TSPL 測試標籤資料已送至印表機通道；請確認實際出紙、紙張尺寸與字碼。 ");
-    } catch (error) { setPrinterStatus(`TSPL 測試標籤失敗：${errorText(error)}`); }
+      setPrinterStatus(failed ? `光柵標籤測試失敗：${failed.error || "傳輸失敗"}` : "HQ 標籤光柵版模測試資料已送出；請確認實際出紙與標籤尺寸。 ");
+    } catch (error) { setPrinterStatus(`光柵標籤測試失敗：${errorText(error)}`); }
     finally { labelPrintInProgress.current = false; setIsPrintingLabel(false); }
   };
 
   const testPrinterProfile = async (profile: PrinterProfile) => {
-    const testOrder: RemoteOrder = { id: `PROFILE-TEST-${Date.now()}`, phone: "", pickupTime: "", status: "preparing", total: 100, source: "qr", serviceMode: "remote", orderNumber: "測試001", isTestOrder: true, items: [{ name: "印表機測試品項", quantity: 1, unitPrice: 100, printLabel: true, categoryId: profile.categoryIds?.[0] }] };
     try {
-      const testSettings: PrinterSettings = { ...printerSettings, profiles: [{ ...profile, enabled: true, copies: 1 }] };
-      const dispatched = await printConfiguredOrder(testOrder, testSettings, storeName || "橘點門市", 1);
-      const failed = dispatched.allResults.find((result) => !result.success);
-      setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}` : `${profile.id} 測試資料已送出；請確認實際出紙，傳輸成功不代表印表機已出紙。`);
+      const results = await printPrinterTemplateTest(profile, storeName || "橘點門市");
+      const failed = results.find((result) => !result.success);
+      setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}` : `${profile.id} HQ 光柵版模測試資料已送出；請確認實際出紙。`);
     } catch (error) { setPrinterStatus(`${profile.id} 測試列印失敗：${errorText(error)}`); }
   };
 

@@ -354,6 +354,42 @@ async function savedTemplate(kind: RasterTemplateKind) {
   } catch { return null; }
 }
 
+export async function printPrinterTemplateTest(profile: PrinterProfile, storeName: string) {
+  const id = `TEMPLATE-TEST-${profile.id}-${Date.now()}`;
+  const target = printerTarget(profile, "receipt", profile.paperWidth);
+  const now = formatTaipeiDateTime(Date.now());
+  const testItem = { name: "印表機測試品項", quantity: 1, unitPrice: 100, options: ["版模測試"], customizations: [{ name: "版模測試" }] };
+  let kind: RasterTemplateKind;
+  let document: Record<string, unknown>;
+  switch (profile.purpose) {
+    case "kitchen":
+      kind = "kitchen";
+      document = { id, orderNumber: "測試001", storeName, printerName: profile.printerName || "廚房", createdAt: now, pickupTime: "測試取餐時間", tableNumber: "", note: "版模測試", footerFreeText: storeName, items: [testItem] };
+      break;
+    case "callNumber":
+      kind = "callNumber";
+      document = { id, storeName, queueNumber: "001", orderNumber: "001", customerName: "版模測試", pickupName: "版模測試", pickupTime: "測試取餐時間", footerFreeText: profile.receiptFooter || "" };
+      break;
+    case "label":
+      kind = "label";
+      document = { id, orderNumber: "測試001", storeName, productName: testItem.name, name: testItem.name, unitPrice: "100", options: testItem.options, footerFreeText: `${storeName || "橘點門市"}・版模測試` };
+      break;
+    default:
+      kind = "receipt";
+      document = { id, orderNumber: "測試001", storeName: storeName || profile.receiptHeader || "橘點門市", createdAt: now, pickupTime: "測試取餐時間", phone: "", customerName: "版模測試", tableNumber: "", total: 100, note: "版模測試", footerFreeText: profile.receiptFooter || "", items: [testItem] };
+      break;
+  }
+  const rendered = await renderTemplateRasterPayload(kind, document, target, id, {
+    paperWidthMm: profile.paperWidth,
+    labelWidthMm: profile.labelWidthMm,
+    labelHeightMm: profile.labelHeightMm,
+  });
+  if (!rendered.ok || !rendered.payloadBase64) return [{ id: rendered.id, success: false, error: rendered.error || "HQ 光柵版模尚未可用。" }];
+  const results = await printRasterBatch([{ id: rendered.id, payloadBase64: rendered.payloadBase64, profile: target }]);
+  if (profile.autoCut) results.push(...await printRawBatch([{ id: `${id}-cut`, payload: "\n\u001d\u0056\u0000", profile: target }]));
+  return results;
+}
+
 function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: PrinterSettings, test: boolean) {
   const displayNumber = isSelfOrder(order) ? selfOrderDisplayNumber(order, test ? "001" : visibleOrderNumber(order)) : visibleOrderNumber(order);
   return {

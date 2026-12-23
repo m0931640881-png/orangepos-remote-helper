@@ -29,6 +29,7 @@ internal object SafSync {
   fun folderUri(context: Context): Uri? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(URI_KEY, null)?.let(Uri::parse)
   fun saveFolderUri(context: Context, uri: Uri) { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(URI_KEY, uri.toString()).apply() }
   fun hasAccess(context: Context): Boolean = runCatching { folder(context) != null }.getOrDefault(false)
+  fun hasWritableSharedFolder(context: Context): Boolean = runCatching { folder(context)?.canWrite() == true }.getOrDefault(false)
   private fun folder(context: Context): DocumentFile? = folderUri(context)?.let { DocumentFile.fromTreeUri(context, it) }?.takeIf { it.exists() && it.isDirectory && it.canRead() }
   private fun backupTimestamp(file: DocumentFile): Long? {
     val match = BACKUP_NAME_PATTERN.matchEntire(file.name ?: return null) ?: return null
