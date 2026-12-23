@@ -6,6 +6,9 @@ export type OrderLine = {
   id?: string;
   itemId?: string;
   productId?: string;
+  categoryId?: string;
+  categoryName?: string;
+  category?: string;
   name: string;
   quantity: number;
   unitPrice: number;
@@ -61,9 +64,10 @@ export type RemoteOrder = {
 export type DeliveryImportResult = { ok: boolean; order?: RemoteOrder; error?: string };
 export type OperationMode = "dual" | "single";
 export type ModuleModes = { single: boolean; dual: boolean; uber: boolean; foodpanda: boolean };
-export type PrinterPurpose = "receipt" | "label" | "both";
+export type PrinterPurpose = "receipt" | "kitchen" | "callNumber" | "label" | "both";
+export type KitchenCutMode = "whole_order" | "per_item";
 export type PrinterProfile = {
-  id: "bluetooth" | "network" | "usb";
+  id: string;
   connection: "network" | "bluetooth-spp" | "usb";
   purpose: PrinterPurpose;
   enabled: boolean;
@@ -77,8 +81,11 @@ export type PrinterProfile = {
   copies: number;
   receiptHeader: string;
   receiptFooter: string;
-  labelWidthMm: 40 | 50;
-  labelHeightMm: 30;
+  categoryIds?: string[];
+  cutMode?: KitchenCutMode;
+  rasterLabel?: boolean;
+  labelWidthMm: 35 | 40 | 50;
+  labelHeightMm: 25 | 30;
 };
 export type PrinterSettings = {
   connection: "network" | "bluetooth-spp" | "usb";
@@ -101,8 +108,8 @@ export type LabelPrinterSettings = {
   port: number;
   bluetoothAddress: string;
   usbDeviceId: string;
-  widthMm: 40 | 50;
-  heightMm: 30;
+  widthMm: 35 | 40 | 50;
+  heightMm: 25 | 30;
   enabled: boolean;
   printerName?: string;
 };
@@ -184,6 +191,8 @@ type NativeOrangePOS = {
   reconnectTunnel(): boolean;
   getPendingOrders(): RemoteOrder[];
   getOrderHistory(): RemoteOrder[];
+  allocateDailyCallNumber(orderId: string): { date: string; number: string; reused?: boolean };
+  resetDailyCallNumber(): { date: string; next: string };
   getPrintTemplates(): string;
   renderPrintTemplateRaster(kind: RasterTemplateKind, templateJson: string, documentJson: string, paperWidthMm: number, labelWidthMm: number, labelHeightMm: number): Promise<RasterRenderResult>;
   getMenuEditorState(): string;
@@ -248,6 +257,8 @@ export const OrangePOSNative = {
   async reconnectTunnel(): Promise<boolean> { return getNative()?.reconnectTunnel() ?? false; },
   async getOrders(): Promise<RemoteOrder[]> { return getNative()?.getOrderHistory() ?? []; },
   async getPendingOrders(): Promise<RemoteOrder[]> { return getNative()?.getPendingOrders() ?? []; },
+  async allocateDailyCallNumber(orderId: string): Promise<{ date: string; number: string; reused?: boolean }> { return getNative()?.allocateDailyCallNumber(orderId) ?? { date: "", number: "001" }; },
+  async resetDailyCallNumber(): Promise<{ date: string; next: string }> { return getNative()?.resetDailyCallNumber() ?? { date: "", next: "001" }; },
   async getPrintTemplates(): Promise<string> { return getNative()?.getPrintTemplates() ?? "{}"; },
   async renderPrintTemplateRaster(kind: RasterTemplateKind, template: Record<string, unknown>, document: Record<string, unknown>, paperWidthMm = 80, labelWidthMm = 40, labelHeightMm = 30): Promise<RasterRenderResult> {
     const native = getNative();

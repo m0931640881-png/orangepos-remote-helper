@@ -134,6 +134,28 @@ internal class LocalStore(private val context: Context) {
   fun savePrintTemplates(templates: JSONObject): Boolean = synchronized(lock) {
     prefs.edit().putString("hq_print_templates", templates.toString()).commit()
   }
+  fun allocateDailyCallNumber(orderId: String): JSONObject = synchronized(lock) {
+    val today = LocalDate.now(ZoneId.of("Asia/Taipei")).toString()
+    val saved = obj("daily_call_number_state")
+    val sameDay = saved.optString("date") == today
+    val assigned = if (sameDay) saved.optJSONObject("assigned") ?: JSONObject() else JSONObject()
+    val normalizedOrderId = orderId.trim().take(200)
+    val existing = assigned.optString(normalizedOrderId).takeIf { it.isNotBlank() }
+    if (existing != null) return@synchronized JSONObject().put("date", today).put("number", existing).put("reused", true)
+    val next = if (sameDay) saved.optInt("next", 1).coerceAtLeast(1) else 1
+    val number = String.format(Locale.US, "%03d", next)
+    assigned.put(normalizedOrderId, number)
+    val state = JSONObject().put("date", today).put("next", next + 1).put("assigned", assigned)
+    val persisted = prefs.edit().putString("daily_call_number_state", state.toString()).commit()
+    if (!persisted) throw IllegalStateException("每日叫號保存失敗。")
+    JSONObject().put("date", today).put("number", number).put("reused", false)
+  }
+  fun resetDailyCallNumber(): JSONObject = synchronized(lock) {
+    val today = LocalDate.now(ZoneId.of("Asia/Taipei")).toString()
+    val state = JSONObject().put("date", today).put("next", 1).put("assigned", JSONObject())
+    if (!prefs.edit().putString("daily_call_number_state", state.toString()).commit()) throw IllegalStateException("每日叫號歸零保存失敗。")
+    JSONObject().put("date", today).put("next", "001")
+  }
   fun menuSyncInfo(): JSONObject = synchronized(lock) { obj("menu_sync_metadata") }
   fun menuUpdatedAt(): Long = synchronized(lock) {
     prefs.getLong("menu_updated_at_ms", obj("menu").optLong("updatedAt", 0L))

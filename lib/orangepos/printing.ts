@@ -1,4 +1,4 @@
-import { OrangePOSNative, type LabelPrinterSettings, type PrinterSettings, type RasterTemplateKind, type RemoteOrder } from "./native";
+import { OrangePOSNative, type LabelPrinterSettings, type PrinterProfile, type PrinterSettings, type RasterTemplateKind, type RemoteOrder } from "./native";
 import { printRasterBatch, printRawBatch, type PrinterTarget } from "./printer";
 import type { DailyOperationsSummary } from "./daily-report";
 
@@ -40,18 +40,17 @@ function customizationEntries(item: RemoteOrder["items"][number]) {
   return result;
 }
 
-export async function printTemplateRaster(
+export async function renderTemplateRasterPayload(
   kind: RasterTemplateKind,
   document: Record<string, unknown>,
   target: PrinterTarget,
   documentId: string,
   options: { paperWidthMm?: 58 | 80; labelWidthMm?: 35 | 40 | 50; labelHeightMm?: 25 | 30 } = {},
 ) {
-  const failure = (error: string) => [{ id: `${documentId}-${kind}`, success: false, error }];
   try {
     const saved = JSON.parse(await OrangePOSNative.getPrintTemplates()) as Record<string, Record<string, unknown>>;
     const template = saved[kind];
-    if (!template || template.enabled === false) return failure("此類版模尚未由總部設定或已停用。");
+    if (!template || template.enabled === false) return { ok: false, id: `${documentId}-${kind}`, error: "此類版模尚未由總部設定或已停用。" };
     const rendered = await OrangePOSNative.renderPrintTemplateRaster(
       kind,
       template,
@@ -60,11 +59,23 @@ export async function printTemplateRaster(
       options.labelWidthMm ?? 40,
       options.labelHeightMm ?? 30,
     );
-    if (!rendered.ok || !rendered.payloadBase64) return failure(rendered.error || "Canvas 版模渲染失敗。");
-    return printRasterBatch([{ id: `${documentId}-${kind}-raster`, payloadBase64: rendered.payloadBase64, profile: target }]);
+    if (!rendered.ok || !rendered.payloadBase64) return { ok: false, id: `${documentId}-${kind}`, error: rendered.error || "Canvas 版模渲染失敗。" };
+    return { ok: true, id: `${documentId}-${kind}-raster`, payloadBase64: rendered.payloadBase64 };
   } catch (error) {
-    return failure(error instanceof Error ? error.message : "點陣版模讀取或傳送失敗。");
+    return { ok: false, id: `${documentId}-${kind}`, error: error instanceof Error ? error.message : "點陣版模讀取或傳送失敗。" };
   }
+}
+
+export async function printTemplateRaster(
+  kind: RasterTemplateKind,
+  document: Record<string, unknown>,
+  target: PrinterTarget,
+  documentId: string,
+  options: { paperWidthMm?: 58 | 80; labelWidthMm?: 35 | 40 | 50; labelHeightMm?: 25 | 30 } = {},
+) {
+  const rendered = await renderTemplateRasterPayload(kind, document, target, documentId, options);
+  if (!rendered.ok || !rendered.payloadBase64) return [{ id: rendered.id, success: false, error: rendered.error }];
+  return printRasterBatch([{ id: rendered.id, payloadBase64: rendered.payloadBase64, profile: target }]);
 }
 
 function wrapReceiptLine(value: string, width: number) {
@@ -325,12 +336,94 @@ export function printerTarget(printer: PrinterSettings | LabelPrinterSettings, m
     ...(printer.connection === "usb" ? { usbDeviceId: printer.usbDeviceId } : {}) };
 }
 
+function isSelfOrder(order: RemoteOrder) {
+  return ["qr_remote", "qr", "online", "wifi_local"].includes(String(order.source || "")) && order.serviceMode !== "delivery";
+}
+
+function categoryMatches(item: RemoteOrder["items"][number], categoryIds: string[] = []) {
+  if (!categoryIds.length) return true;
+  const values = [item.categoryId, item.categoryName, item.category, item.productId].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean);
+  return categoryIds.some((id) => values.includes(id.trim().toLowerCase()));
+}
+
+async function savedTemplate(kind: RasterTemplateKind) {
+  try {
+    const templates = JSON.parse(await OrangePOSNative.getPrintTemplates()) as Record<string, Record<string, unknown>>;
+    const template = templates[kind];
+    return template && template.enabled !== false ? template : null;
+  } catch { return null; }
+}
+
+function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: PrinterSettings, test: boolean) {
+  const displayNumber = isSelfOrder(order) ? selfOrderDisplayNumber(order, test ? "001" : visibleOrderNumber(order)) : visibleOrderNumber(order);
+  return {
+    id: order.id,
+    orderNumber: test ? "#001" : displayNumber,
+    storeName: storeName || printer.receiptHeader || "橘點門市",
+    createdAt: formatTaipeiDateTime(order.createdAt),
+    pickupTime: selfOrderPickupDescription(order),
+    phone: String(order.phone || ""),
+    customerName: String(order.customerName || order.pickupName || order.name || ""),
+    tableNumber: String(order.tableNumber || ""),
+    total: Number(order.total) || 0,
+    note: cleanSelfOrderNote(order.note || ""),
+    footerFreeText: printer.receiptFooter || "",
+    items: (order.items || []).map((item) => ({
+      name: item.name,
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+      options: customizationEntries(item).map((entry) => entry.name),
+      customizations: customizationEntries(item).map((entry) => ({ name: entry.name, group: entry.group })),
+    })),
+  };
+}
+
+function kitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+  const width = profile.paperWidth === 58 ? 32 : 48;
+  const lines = ["\u001b@", "\u001ba\u0001", `【${profile.printerName || "廚房"}】`, selfOrderDisplayNumber(order, visibleOrderNumber(order)), "\u001ba\u0000"];
+  if (order.tableNumber) lines.push(`桌號：${order.tableNumber}`);
+  if (order.createdAt) lines.push(`下單時間：${formatTaipeiDateTime(order.createdAt)}`);
+  lines.push("-".repeat(width));
+  for (const item of order.items || []) {
+    lines.push(...wrapReceiptLine(`${item.name} x${item.quantity}`, width));
+    for (const choice of customizationEntries(item)) lines.push(...wrapReceiptLine(`  ${choice.name}`, width));
+  }
+  const note = cleanSelfOrderNote(order.note || "");
+  if (note) lines.push("-".repeat(width), ...wrapReceiptLine(`備註：${note}`, width));
+  if (storeName) lines.push("-".repeat(width), ...wrapReceiptLine(storeName, width));
+  return lines.join("\n") + "\n\n";
+}
+
+function callNumberText(number: string, order: RemoteOrder, storeName: string) {
+  return `\u001b@\u001ba\u0001${storeName || "橘點門市"}\n\u001d!\x11\u001bE\x01${number}\n\u001d!\x00\u001bE\x00${order.pickupName || order.customerName || ""}\n\n\n`;
+}
+
 export async function printOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, test = false, storeName = "橘點門市", kitchenStubCopies = false) {
   const count = Math.max(0, Math.min(5, Math.floor(copies)));
   if (count === 0) return [];
   const profile = printerTarget(printer, "receipt", printer.paperWidth);
   const body = receiptText(order, printer, storeName, test);
   const kitchenStubPrefix = "\u001b@\u001ba\u0001\u001b!\x30\u001bE\x01【廚房／備餐存根聯】\u001bE\x00\u001b!\x00\n";
+  if (isSelfOrder(order)) {
+    const results: Awaited<ReturnType<typeof printRasterBatch>> = [];
+    const document = receiptRasterDocument(order, storeName, printer, test);
+    const rendered = await renderTemplateRasterPayload("receipt", document, profile, order.id, { paperWidthMm: printer.paperWidth });
+    for (let copy = 1; copy <= count; copy++) {
+      if (rendered.ok && rendered.payloadBase64) {
+        const jobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[] = [];
+        if (kitchenStubCopies && copy > 1) jobs.push({ id: `${order.id}-receipt-stub-${copy}`, payload: kitchenStubPrefix, profile });
+        jobs.push({ id: `${order.id}-receipt-${copy}`, payloadBase64: rendered.payloadBase64, profile });
+        if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+        results.push(...await printRasterBatch(jobs));
+      } else {
+        const jobs = [{ id: `${order.id}-receipt-${copy}`, payload: kitchenStubCopies && copy > 1 ? `${kitchenStubPrefix}${body}` : body, profile }];
+        if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+        results.push(...await printRawBatch(jobs));
+      }
+      if (kitchenStubCopies && copy < count) await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    return results;
+  }
   const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
   if (!kitchenStubCopies) {
     for (let copy = 1; copy <= count; copy++) {
@@ -363,20 +456,112 @@ export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSe
   return printRawBatch(jobs);
 }
 
+async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+  const items = (order.items || []).filter((item) => categoryMatches(item, profile.categoryIds));
+  if (!items.length) return [];
+  const target = printerTarget({ ...profile, connection: profile.connection }, "receipt", profile.paperWidth);
+  const template = await savedTemplate("kitchen");
+  let cutMode = profile.cutMode || "whole_order";
+  if (template) {
+    const configuredMode = String(template.cutMode ?? (template.layout as Record<string, unknown> | undefined)?.cutMode ?? "");
+    if (configuredMode === "whole_order" || configuredMode === "per_item") cutMode = configuredMode;
+  }
+  const batches = cutMode === "per_item" ? items.map((item) => [item]) : [items];
+  const allResults: Awaited<ReturnType<typeof printRawBatch>> = [];
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+    const batch = batches[batchIndex];
+    const kitchenOrder = { ...order, items: batch, total: batch.reduce((sum, item) => sum + (Number(item.unitPrice) || 0) * Math.max(0, Number(item.quantity) || 0), 0) };
+    const document = {
+      id: order.id,
+      orderNumber: visibleOrderNumber(order),
+      storeName,
+      printerName: profile.printerName || "廚房",
+      createdAt: formatTaipeiDateTime(order.createdAt),
+      pickupTime: String(order.pickupTime || ""),
+      tableNumber: String(order.tableNumber || ""),
+      note: cleanSelfOrderNote(order.note || ""),
+      footerFreeText: storeName,
+      items: batch.map((item) => ({ ...item, options: customizationEntries(item).map((entry) => entry.name) })),
+    };
+    const rendered = await renderTemplateRasterPayload("kitchen", document, target, `${order.id}-${profile.id}-${batchIndex + 1}`, { paperWidthMm: profile.paperWidth });
+    const ticketJobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[] = [rendered.ok && rendered.payloadBase64
+      ? { id: `${order.id}-${profile.id}-kitchen-${batchIndex + 1}`, payloadBase64: rendered.payloadBase64, profile: target }
+      : { id: `${order.id}-${profile.id}-kitchen-${batchIndex + 1}`, payload: kitchenText(kitchenOrder, profile, storeName), profile: target }];
+    if (profile.autoCut) ticketJobs.push({ id: `${order.id}-${profile.id}-kitchen-cut-${batchIndex + 1}`, payload: "\n\u001d\u0056\u0000", profile: target });
+    allResults.push(...await printRasterBatch(ticketJobs));
+  }
+  return allResults;
+}
+
+async function printCallNumberProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+  const allocated = order.isTestOrder ? { number: "001" } : await OrangePOSNative.allocateDailyCallNumber(order.id);
+  const number = String(allocated.number || "001").padStart(3, "0");
+  const target = printerTarget({ ...profile, connection: profile.connection }, "receipt", profile.paperWidth);
+  const document = {
+    id: order.id,
+    storeName,
+    queueNumber: number,
+    orderNumber: number,
+    customerName: order.customerName || order.pickupName || "",
+    pickupName: order.pickupName || order.customerName || "",
+    pickupTime: String(order.pickupTime || ""),
+    footerFreeText: profile.receiptFooter || "",
+  };
+  const rendered = await renderTemplateRasterPayload("callNumber", document, target, `${order.id}-${profile.id}`, { paperWidthMm: profile.paperWidth });
+  const jobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[] = [rendered.ok && rendered.payloadBase64
+    ? { id: `${order.id}-${profile.id}-call-number-${number}`, payloadBase64: rendered.payloadBase64, profile: target }
+    : { id: `${order.id}-${profile.id}-call-number-${number}`, payload: callNumberText(number, order, storeName), profile: target }];
+  if (profile.autoCut) jobs.push({ id: `${order.id}-${profile.id}-call-number-cut`, payload: "\n\u001d\u0056\u0000", profile: target });
+  return printRasterBatch(jobs);
+}
+
+async function printLabelProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+  const items = (order.items || []).filter((item) => item.printLabel !== false && !item.isOrderExtra && categoryMatches(item, profile.categoryIds));
+  const total = items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
+  if (!total) return [];
+  const labelSettings: LabelPrinterSettings = { ...profile, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true };
+  const target = printerTarget(labelSettings, profile.rasterLabel ? "receipt" : "tspl");
+  const allResults: Awaited<ReturnType<typeof printRawBatch>> = [];
+  let sequence = 0;
+  for (const item of items) for (let unit = 0; unit < Math.max(0, Number(item.quantity) || 0); unit++) {
+    sequence++;
+    const document = {
+      id: order.id,
+      orderNumber: visibleOrderNumber(order),
+      storeName,
+      productName: item.name,
+      name: item.name,
+      unitPrice: String(Math.round(Number(item.unitPrice) || 0)),
+      options: customizationEntries(item).map((entry) => entry.name),
+      footerFreeText: `${storeName || "橘點門市"} (${sequence}/${total})`,
+    };
+    if (profile.rasterLabel) {
+      const rendered = await renderTemplateRasterPayload("label", document, target, `${order.id}-${profile.id}-${sequence}`, { labelWidthMm: profile.labelWidthMm, labelHeightMm: profile.labelHeightMm });
+      if (rendered.ok && rendered.payloadBase64) {
+        allResults.push(...await printRasterBatch([{ id: `${order.id}-${profile.id}-label-${sequence}-of-${total}`, payloadBase64: rendered.payloadBase64, profile: target }]));
+        continue;
+      }
+    }
+    allResults.push(...await printRawBatch([{ id: `${order.id}-${profile.id}-label-${sequence}-of-${total}`, payload: labelText(order, item, sequence, total, labelSettings, storeName), profile: printerTarget(labelSettings, "tspl") }]));
+  }
+  return allResults;
+}
+
 export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "label", kitchenStubCopies = false) {
   const receiptResults: Awaited<ReturnType<typeof printOrder>> = [];
   const labelResults: Awaited<ReturnType<typeof printOrderLabels>> = [];
+  const roleResults: Awaited<ReturnType<typeof printRawBatch>> = [];
   const profiles = settings.profiles?.filter((profile) => profile.enabled && (!only || profile.purpose === only || profile.purpose === "both")) || [];
   if (!settings.profiles) {
     const [receipt, labels] = await Promise.all([
       only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName, kitchenStubCopies) : Promise.resolve([]),
       only !== "receipt" && settings.labelPrinter?.enabled ? printOrderLabels(order, settings.labelPrinter, storeName) : Promise.resolve([]),
     ]);
-    return { receiptResults: receipt, labelResults: labels, allResults: [...receipt, ...labels] };
+    return { receiptResults: receipt, labelResults: labels, roleResults, allResults: [...receipt, ...labels] };
   }
   if (!profiles.length) {
     const missing = { id: `${order.id}-printer-unconfigured`, success: false, error: "尚未啟用任何印表機設定；訂單未送出列印。" };
-    return { receiptResults, labelResults, allResults: [missing] };
+    return { receiptResults, labelResults, roleResults, allResults: [missing] };
   }
   for (const profile of profiles) {
     if (profile.purpose === "receipt" || profile.purpose === "both") {
@@ -388,16 +573,19 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
       };
       receiptResults.push(...await printOrder(order, target, receiptCopies ?? profile.copies, false, storeName, kitchenStubCopies));
     }
-    if (profile.purpose === "label" || profile.purpose === "both") {
+    if ((!only || only === "label") && (profile.purpose === "label" || profile.purpose === "both")) {
       const label: LabelPrinterSettings = {
         connection: profile.connection, host: profile.host, port: profile.port,
         bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
         printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true,
       };
-      labelResults.push(...await printOrderLabels(order, label, storeName));
+      if (profile.purpose === "label") labelResults.push(...await printLabelProfile(order, profile, storeName));
+      else labelResults.push(...await printOrderLabels(order, label, storeName));
     }
+    if (!only && profile.purpose === "kitchen") roleResults.push(...await printKitchenProfile(order, profile, storeName));
+    if (!only && profile.purpose === "callNumber" && !order.reprintFlag) roleResults.push(...await printCallNumberProfile(order, profile, storeName));
   }
-  return { receiptResults, labelResults, allResults: [...receiptResults, ...labelResults] };
+  return { receiptResults, labelResults, roleResults, allResults: [...receiptResults, ...labelResults, ...roleResults] };
 }
 
 export function dailyOperationsReportText(summary: DailyOperationsSummary, printer: PrinterSettings, storeName: string, printedAt = new Date()) {

@@ -16,14 +16,14 @@ import {
   View,
   type ScrollViewInstance,
 } from "react-native";
-import type { DeliveryReport, EngineerConfig, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
+import type { DeliveryReport, EngineerConfig, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterPurpose, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
-import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printerTarget } from "@/lib/orangepos/printing";
+import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printTemplateRaster, printerTarget } from "@/lib/orangepos/printing";
 import { summarizeTodayOrders, type DailyOperationsSummary } from "@/lib/orangepos/daily-report";
 import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
-import { emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
+import { createPrinterProfile, emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
 import { MenuManagementModal } from "@/app/menu-management-modal";
 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
@@ -1014,18 +1014,11 @@ export default function HomeScreen() {
   };
 
   const testPrinterProfile = async (profile: PrinterProfile) => {
-    const testOrder: RemoteOrder = { id: `PROFILE-TEST-${Date.now()}`, phone: "", pickupTime: "", status: "preparing", total: 100, items: [{ name: "印表機測試品項", quantity: 1, unitPrice: 100, printLabel: true }] };
+    const testOrder: RemoteOrder = { id: `PROFILE-TEST-${Date.now()}`, phone: "", pickupTime: "", status: "preparing", total: 100, source: "qr", serviceMode: "remote", orderNumber: "測試001", isTestOrder: true, items: [{ name: "印表機測試品項", quantity: 1, unitPrice: 100, printLabel: true, categoryId: profile.categoryIds?.[0] }] };
     try {
-      const results = [];
-      if (profile.purpose === "receipt" || profile.purpose === "both") {
-        const receipt: PrinterSettings = { ...printerSettings, ...profile, connection: profile.connection, paperWidth: profile.paperWidth, copies: 1 };
-        results.push(...await printOrder(testOrder, receipt, 1, true, storeName || "橘點門市"));
-      }
-      if (profile.purpose === "label" || profile.purpose === "both") {
-        const label: LabelPrinterSettings = { connection: profile.connection, host: profile.host, port: profile.port, bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId, printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true };
-        results.push(...await printOrderLabels(testOrder, label, storeName || "橘點門市"));
-      }
-      const failed = results.find((result) => !result.success);
+      const testSettings: PrinterSettings = { ...printerSettings, profiles: [{ ...profile, enabled: true, copies: 1 }] };
+      const dispatched = await printConfiguredOrder(testOrder, testSettings, storeName || "橘點門市", 1);
+      const failed = dispatched.allResults.find((result) => !result.success);
       setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}` : `${profile.id} 測試資料已送出；請確認實際出紙，傳輸成功不代表印表機已出紙。`);
     } catch (error) { setPrinterStatus(`${profile.id} 測試列印失敗：${errorText(error)}`); }
   };
@@ -2045,77 +2038,103 @@ function GeneralSettingsModal(props: {
   receiptCopies: 1 | 2 | 3; setReceiptCopies: (value: 1 | 2 | 3) => void;
   onSavePrinterSettings: () => Promise<boolean>; onSaveReceiptCopies: () => Promise<boolean>; onTestProfile: (profile: PrinterProfile) => Promise<void>;
 }) {
-  const [expandedId, setExpandedId] = useState<PrinterProfile["id"] | null>(null);
-  const [scanningId, setScanningId] = useState<PrinterProfile["id"] | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [scanningId, setScanningId] = useState<string | null>(null);
   const [devices, setDevices] = useState<Record<string, PrinterDevice[]>>({});
   const [status, setStatus] = useState<Record<string, string>>({});
   const [testBusy, setTestBusy] = useState<string | null>(null);
   const [receiptCopiesStatus, setReceiptCopiesStatus] = useState("");
+  const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
+  const [callNumberStatus, setCallNumberStatus] = useState("");
   const [enabledProfiles, setEnabledProfiles] = useState<PrinterProfile[]>(props.printerSettings.profiles || emptyPrinterProfiles());
   useEffect(() => {
     const profiles = props.printerSettings.profiles || migratePrinterProfiles(props.printerSettings);
     setEnabledProfiles(profiles);
     if (props.visible && !props.printerSettings.profiles) props.setPrinterSettings((current) => ({ ...current, profiles }));
   }, [props.visible, props.printerSettings.profiles]);
+  useEffect(() => {
+    if (!props.visible) return;
+    void loadNativeBridge().then((native) => native.getMenuEditorState()).then((raw) => {
+      const menu = JSON.parse(raw)?.menu || {};
+      const rows = Array.isArray(menu.categories) ? menu.categories : [];
+      setCategories(rows.map((entry: Record<string, unknown>, index: number) => {
+        const id = String(entry.id ?? entry.categoryId ?? entry.code ?? `category-${index + 1}`);
+        return { id, name: String(entry.name ?? entry.label ?? id) };
+      }).filter((entry: { id: string; name: string }) => entry.id && entry.name));
+    }).catch(() => setCategories([]));
+  }, [props.visible]);
   const profiles = props.printerSettings.profiles || enabledProfiles;
-  const profileOf = (id: PrinterProfile["id"]) => profiles.find((profile) => profile.id === id) || emptyPrinterProfiles().find((profile) => profile.id === id)!;
-  const updateProfile = (id: PrinterProfile["id"], patch: Partial<PrinterProfile>) => {
+  const updateProfile = (id: string, patch: Partial<PrinterProfile>) => {
     props.setPrinterSettings((current) => {
       const existing = current.profiles || migratePrinterProfiles(current);
       return { ...current, profiles: existing.map((profile) => profile.id === id ? { ...profile, ...patch } : profile) };
     });
   };
-  const labels: Record<PrinterProfile["id"], string> = { bluetooth: "藍牙印表機（Bluetooth）", network: "網口印表機（TCP/IP）", usb: "USB 印表機（OTG）" };
+  const addProfile = (connection: PrinterProfile["connection"]) => {
+    const added = createPrinterProfile(connection);
+    props.setPrinterSettings((current) => ({ ...current, profiles: [...(current.profiles || migratePrinterProfiles(current)), added] }));
+    setExpandedId(added.id);
+  };
+  const removeProfile = (id: string) => {
+    props.setPrinterSettings((current) => ({ ...current, profiles: (current.profiles || migratePrinterProfiles(current)).filter((profile) => profile.id !== id) }));
+    if (expandedId === id) setExpandedId(null);
+  };
+  const roleLabels: Record<PrinterPurpose, string> = { receipt: "收據機", kitchen: "廚房機", callNumber: "叫號機", label: "標籤機", both: "收據／標籤（舊設定）" };
+  const connectionLabels: Record<PrinterProfile["connection"], string> = { network: "網口 TCP/IP", "bluetooth-spp": "藍牙 SPP", usb: "USB OTG" };
   const selectedName = (profile: PrinterProfile) => profile.printerName || (profile.connection === "network" ? profile.host : profile.connection === "bluetooth-spp" ? profile.bluetoothAddress : profile.usbDeviceId);
-  const scan = async (id: PrinterProfile["id"]) => {
+  const scan = async (id: string) => {
     setScanningId(id);
     try {
-      if (id === "network") {
+      const profile = profiles.find((entry) => entry.id === id);
+      if (!profile) return;
+      if (profile.connection === "network") {
         const result = await scanNetworkPrinters();
         setDevices((old) => ({ ...old, [id]: result.devices || [] }));
         setStatus((old) => ({ ...old, [id]: result.devices?.length ? `掃描完成（${result.subnet || "本機 /24"}）：找到 ${result.devices.length} 個 9100 埠回應裝置。` : `掃描完成（${result.subnet || "本機 /24"}），未找到 9100 埠回應裝置；也可手動輸入 IP。` }));
         return;
       }
-      const result = id === "bluetooth" ? await listPairedPrinters() : await scanUsbPrinters();
+      const result = profile.connection === "bluetooth-spp" ? await listPairedPrinters() : await scanUsbPrinters();
       setDevices((old) => ({ ...old, [id]: result.devices || [] }));
       setStatus((old) => ({ ...old, [id]: result.devices?.length ? `找到 ${result.devices.length} 台裝置，選擇後會保存到此卡片。` : "未找到裝置；請配對藍牙或插入 USB 印表機後重試。" }));
     } catch (error) { setStatus((old) => ({ ...old, [id]: `搜尋失敗：${errorText(error)}` })); }
     finally { setScanningId(null); }
   };
-  const selectDevice = async (id: PrinterProfile["id"], device: PrinterDevice) => {
+  const selectDevice = async (id: string, device: PrinterDevice) => {
     try {
-      if (id === "usb" && !(await requestPrinterUsbPermission(device.id))) throw new Error("USB 權限未授予");
-      updateProfile(id, id === "bluetooth" ? { bluetoothAddress: device.address || device.id, printerName: device.name } : { usbDeviceId: device.id, printerName: device.name });
+      const profile = profiles.find((entry) => entry.id === id);
+      if (!profile) return;
+      if (profile.connection === "usb" && !(await requestPrinterUsbPermission(device.id))) throw new Error("USB 權限未授予");
+      updateProfile(id, profile.connection === "bluetooth-spp" ? { bluetoothAddress: device.address || device.id, printerName: device.name } : { usbDeviceId: device.id, printerName: device.name });
       setStatus((old) => ({ ...old, [id]: `已選取 ${device.name}；請按「確認並收合」保存。` }));
     } catch (error) { setStatus((old) => ({ ...old, [id]: `設備權限失敗：${errorText(error)}` })); }
   };
-  const saveAndCollapse = async (id: PrinterProfile["id"]) => {
+  const saveAndCollapse = async (id: string) => {
     try { await props.onSavePrinterSettings(); setExpandedId(null); setStatus((old) => ({ ...old, [id]: "設定已保存。" })); }
     catch (error) { setStatus((old) => ({ ...old, [id]: `設定保存失敗：${errorText(error)}` })); }
   };
-  const renderCard = (id: PrinterProfile["id"]) => {
-    const profile = profileOf(id);
+  const renderCard = (profile: PrinterProfile) => {
+    const id = profile.id;
     const name = selectedName(profile);
     const expanded = expandedId === id;
     return <View key={id} style={extraStyles.printerSummaryCard}>
       <View style={extraStyles.printerSummaryHeader}>
-        <View style={{ flex: 1 }}><Text style={styles.operationLabel}>{labels[id]}</Text><Text style={styles.helpText}>{name ? `目前連接：${name}` : "尚未連接印表機"}・{profile.enabled ? "已啟用" : "未啟用"}</Text></View>
+        <View style={{ flex: 1 }}><Text style={styles.operationLabel}>{profile.printerName || "未命名出單機"}・{roleLabels[profile.purpose]}</Text><Text style={styles.helpText}>{name ? `目前連接：${name}` : connectionLabels[profile.connection]}・{profile.enabled ? "已啟用" : "未啟用"}</Text></View>
         <Pressable style={extraStyles.printerConfigureButton} onPress={() => setExpandedId(expanded ? null : id)}><Text style={styles.outlineButtonText}>{expanded ? "收合" : "設定／變更"}</Text></Pressable>
       </View>
       {expanded ? <View style={extraStyles.printerExpanded}>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: profile.enabled }} onPress={() => updateProfile(id, { enabled: !profile.enabled })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用此印表機</Text><Text style={styles.outlineButtonText}>{profile.enabled ? "開啟" : "關閉"}</Text></Pressable>
-        <Text style={styles.helpText}>用途（各卡片獨立設定）</Text><View style={extraStyles.modeChoiceRow}>{([{ id: "receipt", label: "收據小票" }, { id: "label", label: "TSPL 標籤貼紙" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => updateProfile(id, { purpose: choice.id })} style={[extraStyles.modeChoice, profile.purpose === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.purpose === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
-        {id === "network" ? <><View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>區網 IPv4 位址</Text><TextInput style={styles.input} value={profile.host} onChangeText={(value) => updateProfile(id, { host: value, printerName: "" })} autoCapitalize="none" autoCorrect={false} keyboardType="decimal-pad" placeholder="192.168.1.80" /></View><View style={extraStyles.portField}><Text style={styles.helpText}>Port</Text><TextInput style={styles.input} value={String(profile.port || 9100)} onChangeText={(value) => updateProfile(id, { port: Math.max(1, Math.min(65535, Number(value.replace(/\D/g, "")) || 9100)) })} keyboardType="number-pad" /></View></View><Pressable style={styles.outlineButton} disabled={scanningId === id} onPress={() => void scan(id)}><Text style={styles.outlineButtonText}>{scanningId === id ? "掃描本機區網 9100 中…" : "掃描區網 9100 印表機"}</Text></Pressable>{(devices[id] || []).map((device) => <Pressable key={device.id} onPress={() => { updateProfile(id, { host: device.address || device.id, port: 9100, printerName: device.name }); setStatus((old) => ({ ...old, [id]: `已選取 ${device.address || device.id}；請確認並保存。` })); }} style={[extraStyles.deviceChoice, profile.host === device.id && extraStyles.modeChoiceActive]}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}:9100</Text></Pressable>)}</> : <>
-          <Pressable style={styles.outlineButton} disabled={scanningId === id} onPress={() => void scan(id)}><Text style={styles.outlineButtonText}>{scanningId === id ? "搜尋設備中…" : id === "usb" ? "偵測 USB 設備並請求權限" : "搜尋已配對藍牙設備"}</Text></Pressable>
-          {(devices[id] || []).map((device) => <Pressable key={device.id} onPress={() => void selectDevice(id, device)} style={[extraStyles.deviceChoice, selectedName(profile) === (device.address || device.id) && extraStyles.modeChoiceActive]}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}{device.hasPermission === false ? "・需授權" : ""}</Text></Pressable>)}
-        </>}
-        {profile.purpose === "receipt" ? <>
-          <Text style={styles.helpText}>收據紙寬／自動列印張數</Text><View style={extraStyles.modeChoiceRow}>{([58, 80] as const).map((width) => <Pressable key={width} onPress={() => updateProfile(id, { paperWidth: width })} style={[extraStyles.modeChoice, profile.paperWidth === width && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.paperWidth === width && extraStyles.modeChoiceTextActive]}>{width} mm</Text></Pressable>)}<TextInput style={[styles.input, { flex: 0.5, minWidth: 65 }]} value={String(profile.copies)} onChangeText={(value) => updateProfile(id, { copies: Math.max(0, Math.min(5, Number(value.replace(/\D/g, "")) || 0)) })} keyboardType="number-pad" /></View>
-          <Pressable accessibilityRole="switch" accessibilityState={{ checked: profile.autoCut }} onPress={() => updateProfile(id, { autoCut: !profile.autoCut })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>自動切刀</Text><Text style={styles.outlineButtonText}>{profile.autoCut ? "開啟" : "關閉"}</Text></Pressable>
-        </> : <><Text style={styles.helpText}>TSPL 標籤尺寸</Text><View style={extraStyles.modeChoiceRow}>{([40, 50] as const).map((width) => <Pressable key={width} onPress={() => updateProfile(id, { labelWidthMm: width })} style={[extraStyles.modeChoice, profile.labelWidthMm === width && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.labelWidthMm === width && extraStyles.modeChoiceTextActive]}>{width} × 30 mm</Text></Pressable>)}</View></>}
+        <Text style={styles.helpText}>機器名稱</Text><TextInput style={styles.input} value={profile.printerName || ""} onChangeText={(value) => updateProfile(id, { printerName: value })} placeholder="例如：燒烤區／飲料吧／櫃台" />
+        <Text style={styles.helpText}>連線方式</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "網口 TCP/IP" }, { value: "bluetooth-spp", label: "藍牙 SPP" }, { value: "usb", label: "USB OTG" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => updateProfile(id, { connection: choice.value, host: "", bluetoothAddress: "", usbDeviceId: "", printerName: profile.printerName || "" })} style={[extraStyles.modeChoice, profile.connection === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.connection === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        <Text style={styles.helpText}>角色類型</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "receipt", label: "收據機" }, { value: "kitchen", label: "廚房機" }, { value: "callNumber", label: "叫號機" }, { value: "label", label: "標籤機" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => updateProfile(id, { purpose: choice.value, rasterLabel: choice.value === "label" })} style={[extraStyles.modeChoice, profile.purpose === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.purpose === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        {profile.connection === "network" ? <><View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>區網 IPv4 位址</Text><TextInput style={styles.input} value={profile.host} onChangeText={(value) => updateProfile(id, { host: value, printerName: profile.printerName })} autoCapitalize="none" autoCorrect={false} keyboardType="decimal-pad" placeholder="192.168.1.80" /></View><View style={extraStyles.portField}><Text style={styles.helpText}>Port</Text><TextInput style={styles.input} value={String(profile.port || 9100)} onChangeText={(value) => updateProfile(id, { port: Math.max(1, Math.min(65535, Number(value.replace(/\D/g, "")) || 9100)) })} keyboardType="number-pad" /></View></View><Pressable style={styles.outlineButton} disabled={scanningId === id} onPress={() => void scan(id)}><Text style={styles.outlineButtonText}>{scanningId === id ? "掃描本機區網 9100 中…" : "掃描區網 9100 印表機"}</Text></Pressable>{(devices[id] || []).map((device) => <Pressable key={device.id} onPress={() => { updateProfile(id, { host: device.address || device.id, port: 9100 }); setStatus((old) => ({ ...old, [id]: `已選取 ${device.address || device.id}；請確認並保存。` })); }} style={[extraStyles.deviceChoice, profile.host === device.id && extraStyles.modeChoiceActive]}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}:9100</Text></Pressable>)}</> : <><Pressable style={styles.outlineButton} disabled={scanningId === id} onPress={() => void scan(id)}><Text style={styles.outlineButtonText}>{scanningId === id ? "搜尋設備中…" : profile.connection === "usb" ? "偵測 USB 設備並請求權限" : "搜尋已配對藍牙設備"}</Text></Pressable>{(devices[id] || []).map((device) => <Pressable key={device.id} onPress={() => void selectDevice(id, device)} style={[extraStyles.deviceChoice, selectedName(profile) === (device.address || device.id) && extraStyles.modeChoiceActive]}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}{device.hasPermission === false ? "・需授權" : ""}</Text></Pressable>)}</>}
+        {profile.purpose === "kitchen" || profile.purpose === "label" ? <><Text style={styles.helpText}>綁定商品分類（未選分類時套用所有符合品項）</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{categories.map((category) => { const selected = (profile.categoryIds || []).includes(category.id); return <Pressable key={category.id} onPress={() => { const ids = new Set(profile.categoryIds || []); selected ? ids.delete(category.id) : ids.add(category.id); updateProfile(id, { categoryIds: [...ids] }); }} style={[extraStyles.modeChoice, selected && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selected && extraStyles.modeChoiceTextActive]}>{category.name}</Text></Pressable>; })}</View>{categories.length === 0 ? <Text style={styles.helpText}>本機菜單尚無分類；請先同步菜單或保持空白以套用全部。</Text> : null}</> : null}
+        {profile.purpose === "receipt" || profile.purpose === "kitchen" || profile.purpose === "callNumber" ? <><Text style={styles.helpText}>{profile.purpose === "kitchen" ? "廚房紙寬／列印張數" : profile.purpose === "callNumber" ? "叫號單紙寬" : "收據紙寬／列印張數"}</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([58, 80] as const).map((width) => <Pressable key={width} onPress={() => updateProfile(id, { paperWidth: width })} style={[extraStyles.modeChoice, profile.paperWidth === width && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.paperWidth === width && extraStyles.modeChoiceTextActive]}>{width} mm</Text></Pressable>)}{profile.purpose !== "callNumber" ? <TextInput style={[styles.input, { flex: 0.5, minWidth: 65 }]} value={String(profile.copies)} onChangeText={(value) => updateProfile(id, { copies: Math.max(0, Math.min(5, Number(value.replace(/\D/g, "")) || 0)) })} keyboardType="number-pad" placeholder="張數" /> : null}</View><Pressable accessibilityRole="switch" accessibilityState={{ checked: profile.autoCut }} onPress={() => updateProfile(id, { autoCut: !profile.autoCut })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>自動切刀</Text><Text style={styles.outlineButtonText}>{profile.autoCut ? "開啟" : "關閉"}</Text></Pressable></> : null}
+        {profile.purpose === "kitchen" ? <><Text style={styles.helpText}>裁切方式（HQ kitchen.cutMode 優先，未設定時使用此值）</Text><View style={extraStyles.modeChoiceRow}>{([{ value: "whole_order", label: "整單一切" }, { value: "per_item", label: "一品一切" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => updateProfile(id, { cutMode: choice.value })} style={[extraStyles.modeChoice, (profile.cutMode || "whole_order") === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (profile.cutMode || "whole_order") === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View></> : null}
+        {profile.purpose === "label" ? <><Text style={styles.helpText}>{profile.rasterLabel ? "Canvas 光柵標籤尺寸" : "TSPL 標籤尺寸（舊版）"}</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ width: 35, height: 25 }, { width: 40, height: 30 }, { width: 50, height: 30 }] as const).map((size) => <Pressable key={`${size.width}x${size.height}`} onPress={() => updateProfile(id, { labelWidthMm: size.width, labelHeightMm: size.height })} style={[extraStyles.modeChoice, profile.labelWidthMm === size.width && profile.labelHeightMm === size.height && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.labelWidthMm === size.width && profile.labelHeightMm === size.height && extraStyles.modeChoiceTextActive]}>{size.width} × {size.height} mm</Text></Pressable>)}</View></> : null}
         {status[id] ? <Text style={styles.testResult}>{status[id]}</Text> : null}
-        <Pressable style={[styles.secondaryWide, testBusy === id && styles.disabledButton]} disabled={testBusy === id} onPress={() => { setTestBusy(id); void props.onTestProfile(profile).finally(() => setTestBusy(null)); }}><Text style={styles.secondaryText}>{testBusy === id ? "測試列印中…" : profile.purpose === "receipt" ? "測試列印小票" : "測試列印 TSPL 標籤"}</Text></Pressable>
+        <Pressable style={[styles.secondaryWide, testBusy === id && styles.disabledButton]} disabled={testBusy === id} onPress={() => { setTestBusy(id); void props.onTestProfile(profile).finally(() => setTestBusy(null)); }}><Text style={styles.secondaryText}>{testBusy === id ? "測試列印中…" : `測試列印${roleLabels[profile.purpose]}`}</Text></Pressable>
         <Pressable style={styles.primaryButton} onPress={() => void saveAndCollapse(id)}><Text style={styles.primaryButtonText}>儲存設定並收合</Text></Pressable>
+        <Pressable style={styles.outlineButton} onPress={() => removeProfile(id)}><Text style={styles.outlineButtonText}>移除此印表機</Text></Pressable>
       </View> : null}
     </View>;
   };
@@ -2127,8 +2146,12 @@ function GeneralSettingsModal(props: {
         <Pressable accessibilityRole="button" accessibilityState={{ selected: !props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(false)} style={[extraStyles.modeChoice, !props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, !props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>手動接單</Text></Pressable>
       </View></View>
       <View style={styles.operationsCard}><Text style={styles.operationTitle}>單機自動接單收據份數</Text><Text style={styles.helpText}>僅套用單機模式自動接到的本地訂單；雙機模式維持原列印設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: 1, label: "1張（預設）" }, { value: 2, label: "2張（含廚房存根聯）" }, { value: 3, label: "3張" }] as const).map((option) => <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: props.receiptCopies === option.value }} onPress={() => { props.setReceiptCopies(option.value); setReceiptCopiesStatus(""); }} style={[extraStyles.modeChoice, { minWidth: 120 }, props.receiptCopies === option.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.receiptCopies === option.value && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View><Pressable style={styles.primaryButton} onPress={() => { void props.onSaveReceiptCopies().then(() => setReceiptCopiesStatus("收據份數設定已保存。"), (error) => setReceiptCopiesStatus(`設定保存失敗：${errorText(error)}`)); }}><Text style={styles.primaryButtonText}>儲存收據份數</Text></Pressable>{receiptCopiesStatus ? <Text style={styles.testResult}>{receiptCopiesStatus}</Text> : null}</View>
-      {renderCard("bluetooth")}{renderCard("network")}{renderCard("usb")}
-      <Text style={styles.helpText}>可同時啟用藍牙、網口與 USB 等多台裝置。傳輸成功不保證印表機實際出紙；請現場確認紙張、字碼及切刀。</Text>
+      <View style={styles.operationsCard}><Text style={styles.operationTitle}>本機多台出單機</Text><Text style={styles.helpText}>依每台設備角色與分類在本機分單，不消耗雲端流量。廚房切紙、叫號流水號及標籤拆杯均各自套用。</Text>
+        <View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "＋ 網口" }, { value: "bluetooth-spp", label: "＋ 藍牙" }, { value: "usb", label: "＋ USB" }] as const).map((choice) => <Pressable key={choice.value} style={extraStyles.modeChoice} onPress={() => addProfile(choice.value)}><Text style={extraStyles.modeChoiceText}>{choice.label}</Text></Pressable>)}</View>
+        {profiles.map((profile) => renderCard(profile))}
+        <Text style={styles.helpText}>傳輸成功不代表實際出紙；請現場確認紙張、字碼、裁刀及各廚房分類綁定。</Text>
+      </View>
+      <View style={styles.operationsCard}><Text style={styles.operationTitle}>每日叫號流水號</Text><Text style={styles.helpText}>號碼在本機依台北日期從 001 遞增，同一訂單重試會沿用原號碼。歸零會清除當日流水與訂單對照紀錄。</Text><Pressable style={styles.outlineButton} onPress={() => { void loadNativeBridge().then((native) => native.resetDailyCallNumber()).then((result) => setCallNumberStatus(`今日叫號已手動歸零；下一號：${result.next}（${result.date}）`)).catch((error) => setCallNumberStatus(`叫號歸零失敗：${errorText(error)}`)); }}><Text style={styles.outlineButtonText}>手動歸零今日叫號</Text></Pressable>{callNumberStatus ? <Text style={styles.testResult}>{callNumberStatus}</Text> : null}</View>
       <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>完成</Text></Pressable></View>
     </ScrollView></View>
   </Modal>;

@@ -64,6 +64,14 @@ class OrangePOSModule : Module() {
       jsonArrayToList(LocalStore(context).history())
     }
 
+    Function("allocateDailyCallNumber") { orderId: String ->
+      jsonObjectToMap(LocalStore(context).allocateDailyCallNumber(orderId))
+    }
+
+    Function("resetDailyCallNumber") {
+      jsonObjectToMap(LocalStore(context).resetDailyCallNumber())
+    }
+
     Function("getPrintTemplates") {
       LocalStore(context).printTemplates().toString()
     }

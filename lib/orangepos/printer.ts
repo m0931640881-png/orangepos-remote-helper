@@ -55,9 +55,9 @@ export const printRawBatch = async (jobs: PrinterJob[]): Promise<PrinterResult[]
 };
 
 /** Send Android Canvas GS v 0 bytes through the existing, unchanged printer transport. */
-export const printRasterBatch = async (jobs: { id: string; payloadBase64: string; profile: PrinterTarget }[]): Promise<PrinterResult[]> => {
-  if (jobs.some((job) => !job.payloadBase64 || job.payloadBase64.length > 5_600_000)) {
+export const printRasterBatch = async (jobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[]): Promise<PrinterResult[]> => {
+  if (jobs.some((job) => (!job.payloadBase64 && !job.payload) || (job.payloadBase64?.length ?? 0) > 5_600_000)) {
     return jobs.map(({ id }) => ({ id, success: false, error: "光柵列印資料無效或超過傳輸上限。" }));
   }
-  return printRawBatch(jobs.map((job) => ({ ...job, profile: { ...job.profile, mode: "receipt", fontMode: "raster" } })));
+  return printRawBatch(jobs.map((job) => ({ ...job, profile: { ...job.profile, mode: "receipt", fontMode: job.payloadBase64 ? "raster" : "traditional-big5" } })));
 };

@@ -2,10 +2,33 @@ import type { PrinterProfile, PrinterSettings } from "./native";
 
 export function emptyPrinterProfiles(): PrinterProfile[] {
   return [
-    { id: "bluetooth", connection: "bluetooth-spp", purpose: "receipt", enabled: false, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelWidthMm: 40, labelHeightMm: 30 },
-    { id: "network", connection: "network", purpose: "receipt", enabled: false, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelWidthMm: 40, labelHeightMm: 30 },
-    { id: "usb", connection: "usb", purpose: "receipt", enabled: false, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelWidthMm: 40, labelHeightMm: 30 },
+    { id: "bluetooth", connection: "bluetooth-spp", purpose: "receipt", enabled: false, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", categoryIds: [], cutMode: "whole_order", labelWidthMm: 40, labelHeightMm: 30 },
+    { id: "network", connection: "network", purpose: "receipt", enabled: false, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", categoryIds: [], cutMode: "whole_order", labelWidthMm: 40, labelHeightMm: 30 },
+    { id: "usb", connection: "usb", purpose: "receipt", enabled: false, host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", categoryIds: [], cutMode: "whole_order", labelWidthMm: 40, labelHeightMm: 30 },
   ];
+}
+
+export function createPrinterProfile(connection: PrinterProfile["connection"]): PrinterProfile {
+  return {
+    id: `printer-${connection}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    connection,
+    purpose: "receipt",
+    enabled: false,
+    host: "",
+    port: 9100,
+    bluetoothAddress: "",
+    usbDeviceId: "",
+    paperWidth: 80,
+    autoCut: true,
+    copies: 1,
+    receiptHeader: "",
+    receiptFooter: "謝謝光臨，歡迎再次蒞臨！",
+    categoryIds: [],
+    cutMode: "whole_order",
+    rasterLabel: false,
+    labelWidthMm: 40,
+    labelHeightMm: 30,
+  };
 }
 
 export function migratePrinterProfiles(settings: PrinterSettings): PrinterProfile[] {
