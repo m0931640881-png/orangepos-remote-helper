@@ -664,10 +664,11 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
       val signature = pageSignature(lines)
       if (platform == "uber") {
-        scanLines.clear()
-        scanLines.addAll(lines)
-        scanPageCount = 1
-        scanNoProgressCount = 0
+        if (signature == lastPageSignature) scanNoProgressCount++ else {
+          scanNoProgressCount = 0
+          mergeVisiblePage(lines)
+          scanPageCount++
+        }
         lastPageSignature = signature
       } else {
         if (signature == lastPageSignature) scanNoProgressCount++ else scanNoProgressCount = 0
@@ -681,8 +682,16 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val detailTimeoutMs = detailContentTimeout(platform)
       if (detailStartedAt > 0L && android.os.SystemClock.uptimeMillis() - detailStartedAt >= detailTimeoutMs) {
         if (platform == "uber") {
-          Log.w(TAG, "Uber order $orderId did not become printable within ${detailTimeoutMs}ms; cooling down this card")
-          skipUberOrderAndReturn(root, orderId)
+          val timedOutCandidate = parse(platform, scanLines, allowEstimatedTotal = true)
+          if (timedOutCandidate != null && timedOutCandidate.items.length() > 0 &&
+            totalItemUnits(timedOutCandidate.items) > 0 && !hasUberBottomAction(scanLines, UBER_ACCEPT_BUTTON_PATTERN)) {
+            timedOutCandidate.json.put("detailCaptureTimedOut", true)
+            Log.w(TAG, "Uber order $orderId reached the ${detailTimeoutMs}ms read limit; dispatching readable product rows captured so far")
+            persistCompleteOrder(platform, timedOutCandidate, scanLines, manual)
+          } else {
+            Log.w(TAG, "Uber order $orderId reached the ${detailTimeoutMs}ms read limit without readable product rows; cooling down this card")
+            skipUberOrderAndReturn(root, orderId)
+          }
           resetScan()
           return
         }
@@ -708,9 +717,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val expectedCount = if (platform == "uber") 0 else expectedItemCounts[orderId.uppercase(Locale.ROOT)] ?: 0
       val capturedCount = candidate?.let { totalItemUnits(it.items) } ?: 0
       if (platform == "uber" && candidate != null && candidate.orderId.isNotBlank() &&
-        candidate.items.length() > 0 && capturedCount > 0 && candidate.json.optDouble("total", 0.0) > 0.0 &&
-        hasGrandTotal(lines) && !hasUberBottomAction(lines, UBER_ACCEPT_BUTTON_PATTERN)) {
-        Log.i(TAG, "Uber order ${orderId.takeLast(5)} has valid product rows and a positive grand total; immediately dispatching the fresh active-window snapshot")
+        candidate.items.length() > 0 && capturedCount > 0 && candidate.amountAvailable &&
+        hasGrandTotal(scanLines) && !hasUberBottomAction(scanLines, UBER_ACCEPT_BUTTON_PATTERN)) {
+        Log.i(TAG, "Uber order ${orderId.takeLast(5)} has readable product rows and a grand total; immediately dispatching the merged active-window snapshot")
         persistCompleteOrder(platform, candidate, scanLines, manual)
         resetScan()
         return
@@ -735,13 +744,17 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         resetScan()
         return
       }
-      if (platform != "uber" && scanNoProgressCount >= MAX_NO_PROGRESS_PAGES) {
+      if (scanNoProgressCount >= MAX_NO_PROGRESS_PAGES) {
         finishAtScrollLimit(platform, orderId, allowEstimatedTotal = false)
         return
       }
       if (platform == "uber") {
-        capturePending.set(true)
-        handler.postDelayed(captureRunnable, UBER_DETAIL_VERIFY_POLL_MS)
+        if (performUberDetailSwipeUp(root)) {
+          capturePending.set(true)
+          handler.postDelayed(captureRunnable, UBER_DETAIL_SCROLL_DELAY_MS)
+        } else {
+          finishAtScrollLimit(platform, orderId, allowEstimatedTotal = true)
+        }
       } else {
         verticalScrollTargetFound = false
         if (performVerticalScrollForward(root)) {
@@ -767,8 +780,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val stableBottomWithTotal = scanNoProgressCount >= MAX_NO_PROGRESS_PAGES && hasGrandTotal(scanLines)
       val expectedCount = if (platform == "uber") 0 else expectedItemCounts[orderId.uppercase(Locale.ROOT)] ?: 0
       if (platform == "uber" &&
-        (capturedCount <= 0 || candidate.total <= 0.0 || !hasGrandTotal(scanLines) || hasUberBottomAction(scanLines, UBER_ACCEPT_BUTTON_PATTERN))) {
-        Log.w(TAG, "Uber order $orderId did not satisfy valid product/total conditions at the scan boundary")
+        (capturedCount <= 0 || hasUberBottomAction(scanLines, UBER_ACCEPT_BUTTON_PATTERN))) {
+        Log.w(TAG, "Uber order $orderId did not expose readable product rows or still shows an Accept action at the scan boundary")
       } else if (expectedCount > 0 && capturedCount < expectedCount && !stableBottomWithTotal) {
         if (expectedCountWarningOrderId != orderId) {
           expectedCountWarningOrderId = orderId
@@ -796,6 +809,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     printedOrderIds.add(key)
     readinessAlerts.remove(key)?.let { handler.removeCallbacks(it) }
     readinessSince.remove(key)
+  }
+
+  private fun unmarkPrintedOrder(platform: String, orderId: String) {
+    printedOrderIds.remove("${platform.lowercase(Locale.ROOT)}|${orderId.trim().uppercase(Locale.ROOT)}")
   }
 
   private fun isUberOrderSkipped(orderId: String, now: Long = android.os.SystemClock.elapsedRealtime()): Boolean {
@@ -890,9 +907,13 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         if (shouldForceReprint) finishManualCapture("訂單內容未能通過完整性檢查，未送出補印。")
         return
       }
-    if (!shouldForceReprint && !candidate.historicalReprint && autoPrintEnabled && !startAutomaticCapturePrintTask(platform, saved, candidate)) {
-      runCatching { store.markDeliverySnapshotPrintFailed(saved.optString("id")) }
-        .onFailure { Log.w(TAG, "Could not mark failed delivery print for ${candidate.orderId}", it) }
+    if (!shouldForceReprint && !candidate.historicalReprint && autoPrintEnabled) {
+      if (platform == "uber") markPrintedOrder(platform, candidate.orderId)
+      if (!startAutomaticCapturePrintTask(platform, saved, candidate)) {
+        if (platform == "uber") unmarkPrintedOrder(platform, candidate.orderId)
+        runCatching { store.markDeliverySnapshotPrintFailed(saved.optString("id")) }
+          .onFailure { Log.w(TAG, "Could not mark failed delivery print for ${candidate.orderId}", it) }
+      }
     }
     val automatic = saved.optBoolean("autoAccept", true)
     var outgoing = saved
@@ -1216,7 +1237,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
                 collectCardTexts(current, texts)
                 val combined = texts.joinToString(" ") { it.text }
                 val hasSameId = idPattern.findAll(combined).any { it.value.equals(orderId, true) }
-                val hasPreparing = if (platform == "uber") UBER_UPCOMING_READY_PATTERN.containsMatchIn(combined)
+                val hasPreparing = if (platform == "uber") UBER_GREY_PREPARING_PATTERN.containsMatchIn(combined)
                   else PREPARING_READY_PATTERN.containsMatchIn(combined)
                 val greenCard = GREEN_NEW_ORDER_PATTERN.containsMatchIn(combined)
                 if (hasSameId && hasPreparing && !greenCard && bounds.intersect(0, 0, screenWidthPx(), screenHeightPx())) {
@@ -1381,6 +1402,13 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     return explicitDetailControl || hasAnyDetailCaptureTrigger(lines)
   }
 
+  private fun hasUberDetailOnlySignal(lines: List<ScreenLine>): Boolean =
+    hasGrandTotal(lines) || hasUberBottomAction(lines, UBER_READY_BUTTON_PATTERN) ||
+      lines.any { line ->
+        val text = line.text.trim()
+        text.contains("準備時間") || text.contains("調整訂單") || text.contains("order details", true)
+      }
+
   private fun isAwaitingUberManualAcceptance(lines: List<ScreenLine>, visibleText: String): Boolean {
     val acceptActionVisible = lines.any { line ->
       val text = line.text.trim()
@@ -1418,7 +1446,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         findExpectedItemCountInDetail(lines, activeOrderId)?.let { expectedItemCounts[activeOrderId.uppercase(Locale.ROOT)] = it }
       }
       val loading = hasLoadingIndicator(root)
-      val detailSurface = isAutoOpenOrderDetailSurface(lines, activeOrderId) || (idSeen && loading)
+      val detailSurface = (isAutoOpenOrderDetailSurface(lines, activeOrderId) &&
+        (platform != "uber" || !stillOnPreparingCard || hasUberDetailOnlySignal(lines))) || (idSeen && loading)
       val stillOnPreparingList = stillOnPreparingCard && !detailSurface
       if (activeAutoOpenKey.substringBefore('|') == "uber" && isAwaitingUberManualAcceptance(lines, visible)) {
         automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
@@ -1445,8 +1474,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   }
 
   private fun forceCaptureTimedOutOrderDetail(platform: String, orderId: String): Boolean {
-    if (platform == "uber") return false
-    val root = deliveryWindowRoot() ?: return false
+    val root = (if (platform == "uber") activeUberWindowRoot() else deliveryWindowRoot()) ?: return false
     try {
       val lines = mutableListOf<ScreenLine>()
       collect(root, lines, 0)
@@ -1463,9 +1491,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         activeScanPlatform = platform
         scanStartedAt = android.os.SystemClock.uptimeMillis()
       }
-      findExpectedItemCountInDetail(lines, orderId)?.let { expectedItemCounts[orderId.uppercase(Locale.ROOT)] = it }
+      if (platform != "uber") findExpectedItemCountInDetail(lines, orderId)?.let { expectedItemCounts[orderId.uppercase(Locale.ROOT)] = it }
       mergeVisiblePage(lines)
       val candidate = parse(platform, scanLines, allowEstimatedTotal = true) ?: return false
+      if (platform == "uber" && (candidate.items.length() == 0 || totalItemUnits(candidate.items) <= 0)) return false
       candidate.json.put("detailCaptureTimedOut", true)
       Log.w(TAG, "Order $orderId reached the detail watchdog; dispatching the readable items captured before return")
       persistCompleteOrder(platform, candidate, scanLines, forceReprint = false)
@@ -1505,7 +1534,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
           .containsMatchIn(visible)
         val cardVisible = findPreparingCards(root, platform).any { it.orderId.equals(orderId, true) }
         val loading = idSeen && hasLoadingIndicator(root)
-        val detailSurface = isAutoOpenOrderDetailSurface(lines, orderId) || loading
+        val detailSurface = (isAutoOpenOrderDetailSurface(lines, orderId) &&
+          (platform != "uber" || !cardVisible || hasUberDetailOnlySignal(lines))) || loading
         isStillOnList = cardVisible && !detailSurface
         detailVisibleOrTransitioning = detailSurface || (idSeen && !cardVisible)
       } finally {
@@ -1523,6 +1553,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (platform == "uber") {
       val key = "uber|${orderId.uppercase(Locale.ROOT)}"
       if (detailVisibleOrTransitioning) {
+        if (elapsed >= detailContentTimeout(platform) && forceCaptureTimedOutOrderDetail(platform, orderId)) return
         val activeRoot = activeUberWindowRoot()
         if (activeRoot != null) {
           try { skipUberOrderAndReturn(activeRoot, orderId) } finally { runCatching { activeRoot.recycle() } }
@@ -1583,8 +1614,13 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     }
     if (now - (autoOpenLastAttemptAt[key] ?: 0L) < autoOpenRetryInterval(card.platform)) return false
     autoOpenLastAttemptAt[key] = now
-    if (!performPreparingCardTap(root, card)) return false
     if (card.platform == "uber") autoOpenAttempts[key] = attempts + 1
+    if (!performPreparingCardTap(root, card)) {
+      if (card.platform == "uber" && attempts + 1 >= UBER_MAX_AUTO_OPEN_ATTEMPTS) {
+        skippedOrderIds[key] = android.os.SystemClock.elapsedRealtime() + UBER_SKIPPED_COOLDOWN_MS
+      }
+      return false
+    }
     activeAutoOpenKey = key
     activeAutoOpenStartedAt = android.os.SystemClock.uptimeMillis()
     activeAutoOpenVerified = false
@@ -2281,7 +2317,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
     fun appendItem(quantity: Int, name: String, left: Int, top: Int): Boolean {
       val normalizedName = name.replace(trailingItemPrice, "").trim()
-      if (quantity <= 0 || normalizedName.isBlank() || normalizedName.length > 120 || isDeliveryUiNoise(normalizedName)) return false
+      if (quantity <= 0 || normalizedName.isBlank() || normalizedName.length > 120 || isDeliveryUiNoise(normalizedName) ||
+        (platform == "uber" && isUberDetailUiNoise(normalizedName))) return false
       val item = JSONObject().put("id", "delivery-${items.length()}").put("productId", "delivery-${items.length()}")
         .put("name", normalizedName).put("quantity", quantity).put("unitPrice", 0).put("price", 0)
         .put("customizations", JSONArray()).put("choices", JSONArray()).put("modifiers", JSONArray())
@@ -2317,7 +2354,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val normalized = line.text.trim()
       val lower = normalized.lowercase(Locale.ROOT)
       if (normalized.isBlank()) return@forEach
-      if (isDeliveryUiNoise(normalized) || (platform == "uber" && isUberCaptureNoise(normalized))) {
+      if (isDeliveryUiNoise(normalized) || (platform == "uber" && (isUberCaptureNoise(normalized) || isUberDetailUiNoise(normalized)))) {
         splitQuantityPending = null
         splitQuantityPendingTop = null
         pendingModifierGroup = null
@@ -2494,6 +2531,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     Regex("通知|提醒|公告|notification|announcement|internet\\s+(?:connection|warning)|網路(?:提醒|警告|異常)|連線提醒", RegexOption.IGNORE_CASE)
       .containsMatchIn(text.trim())
 
+  private fun isUberDetailUiNoise(text: String): Boolean =
+    Regex("調整訂單|已備妥|已備好|準備中|備餐中|mark\\s+as\\s+ready|\\bready\\b|\\bpreparing\\b", RegexOption.IGNORE_CASE)
+      .containsMatchIn(text.trim())
+
   private fun isModifierGroupHeader(text: String): Boolean {
     val normalized = text.trim().removeSuffix("：").removeSuffix(":")
     return normalized.length <= 40 && Regex("(?:選項|選擇|口味|甜度|冰塊|冰度|辣度|醬料|配料|加料|加購|份量|大小|溫度)$")
@@ -2540,6 +2581,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         platform !in setOf("uber", "foodpanda") || platformOrderId.isBlank()) return false
       service.handler.post {
         if (success) service.markPrintedOrder(platform, platformOrderId)
+        else if (platform == "uber") service.unmarkPrintedOrder(platform, platformOrderId)
         if (service.pendingAutoReturnPlatform == platform &&
           service.pendingAutoReturnPlatformOrderId.equals(platformOrderId, ignoreCase = true) &&
           !service.pendingManualCapturePrint) {
@@ -2604,7 +2646,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val AUTO_RETURN_LIST_SETTLE_MS = 2000L
     private const val INITIAL_UBER_CAPTURE_DELAY_MS = 200L
     private const val UBER_DETAIL_TRIGGER_DELAY_MS = 200L
-    private const val UBER_DETAIL_SCROLL_DELAY_MS = 200L
+    private const val UBER_DETAIL_SCROLL_DELAY_MS = 500L
     private const val UBER_LIST_RETURN_SETTLE_MS = 200L
     private const val UBER_X_CLOSE_VERIFY_MS = 1000L
     private const val UBER_BACK_VERIFY_TIMEOUT_MS = 2000L
@@ -2613,13 +2655,13 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val DETAIL_STABLE_POLL_COUNT = 2
     private const val DETAIL_OPEN_WATCHDOG_MS = 8_000L
     private const val DETAIL_CONTENT_LOAD_TIMEOUT_MS = 120_000L
-    private const val UBER_DETAIL_CONTENT_LOAD_TIMEOUT_MS = 3500L
-    private const val UBER_DETAIL_OPEN_WATCHDOG_MS = 3500L
+    private const val UBER_DETAIL_CONTENT_LOAD_TIMEOUT_MS = 4500L
+    private const val UBER_DETAIL_OPEN_WATCHDOG_MS = 500L
     private const val UBER_SCAN_SESSION_TIMEOUT_MS = 3500L
     private const val UBER_PERIODIC_SCAN_INTERVAL_MS = 400L
-    private const val UBER_AUTO_OPEN_RETRY_INTERVAL_MS = 1500L
-    private const val UBER_SKIPPED_COOLDOWN_MS = 60_000L
-    private const val UBER_MAX_AUTO_OPEN_ATTEMPTS = 2
+    private const val UBER_AUTO_OPEN_RETRY_INTERVAL_MS = 500L
+    private const val UBER_SKIPPED_COOLDOWN_MS = 8000L
+    private const val UBER_MAX_AUTO_OPEN_ATTEMPTS = 3
     private const val UBER_DETAIL_VERIFY_POLL_MS = 200L
     private const val UBER_CLICK_OPEN_VERIFY_TIMEOUT_MS = 3500L
     private const val UBER_AUTO_PRINT_POLL_INTERVAL_MS = 200L
@@ -2653,6 +2695,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private val READY_TAB_PATTERN = Regex("已備妥|\\bready\\b", RegexOption.IGNORE_CASE)
     private val PREPARING_READY_PATTERN = Regex("即將\\s*(?:備妥|備好|完成)|預計\\s*(?:備妥|備好)|備妥時間|\\bready\\s*soon\\b", RegexOption.IGNORE_CASE)
     private val UBER_UPCOMING_READY_PATTERN = Regex("即將\\s*備妥", RegexOption.IGNORE_CASE)
+    private val UBER_GREY_PREPARING_PATTERN = Regex("即將\\s*(?:備妥|備好)|準備中|備餐中|\\bpreparing\\b", RegexOption.IGNORE_CASE)
     private val UBER_AUTO_ACCEPT_MARKER_PATTERN = Regex("自動接受|自動接單|auto\\s*[- ]?accept(?:ance|ing)?", RegexOption.IGNORE_CASE)
     private val UBER_ACCEPT_BUTTON_PATTERN = Regex("^(?:接受(?:訂單)?|接單|accept(?:\\s+order)?)$", RegexOption.IGNORE_CASE)
     private val UBER_READY_BUTTON_PATTERN = Regex("^(?:已備妥|已備好|mark\\s+as\\s+ready|ready)$", RegexOption.IGNORE_CASE)
