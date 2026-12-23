@@ -3,6 +3,7 @@ import { printRasterBatch, printRawBatch, type PrinterTarget } from "./printer";
 import type { DailyOperationsSummary } from "./daily-report";
 
 const DEFAULT_TEMPLATE_KINDS: RasterTemplateKind[] = ["receipt", "hold", "kitchen", "callNumber", "label"];
+const CUT_WITH_FEED = "\n\u001b\u0064\u0006\u001d\u0056\u0000";
 function systemTemplate(kind: RasterTemplateKind): Record<string, unknown> {
   return {
     enabled: true,
@@ -93,6 +94,14 @@ export async function printTemplateRaster(
   documentId: string,
   options: { paperWidthMm?: 58 | 80; labelWidthMm?: 35 | 40 | 50; labelHeightMm?: 25 | 30 } = {},
 ) {
+  if (kind === "hold") {
+    const nativePayload = nativeHoldText(document, options.paperWidthMm ?? target.paperWidth ?? 80);
+    if (await canPrintNativeBig5(nativePayload)) {
+      const jobs = [{ id: `${documentId}-hold-big5`, payload: nativePayload, profile: target }];
+      if (document.autoCut === true) jobs.push({ id: `${documentId}-hold-cut`, payload: CUT_WITH_FEED, profile: target });
+      return printRawBatch(jobs);
+    }
+  }
   const rendered = await renderTemplateRasterPayload(kind, document, target, documentId, options);
   if (!rendered.ok || !rendered.payloadBase64) return [{ id: rendered.id, success: false, error: rendered.error }];
   return printRasterBatch([{ id: rendered.id, payloadBase64: rendered.payloadBase64, profile: target }]);
@@ -125,6 +134,7 @@ function padColumns(value: string, width: number, align: "left" | "center" | "ri
 
 function nativeCharWidth(char: string) {
   const code = char.codePointAt(0) ?? 0;
+  if (/\p{Mark}|\p{Cf}/u.test(char) || (code >= 0xfe00 && code <= 0xfe0f) || (code >= 0xe0100 && code <= 0xe01ef)) return 0;
   return (code >= 0x1100 && code <= 0x11ff)
     || (code >= 0x2e80 && code <= 0xa4cf)
     || (code >= 0xac00 && code <= 0xd7a3)
@@ -132,6 +142,8 @@ function nativeCharWidth(char: string) {
     || (code >= 0xfe10 && code <= 0xfe6f)
     || (code >= 0xff01 && code <= 0xff60)
     || (code >= 0xffe0 && code <= 0xffe6)
+    || (code >= 0x1f000 && code <= 0x1faff)
+    || (code >= 0x2600 && code <= 0x27bf)
     || (code >= 0x20000 && code <= 0x3fffd) ? 2 : 1;
 }
 
@@ -278,17 +290,16 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
   const divider = "-".repeat(Math.floor(width * 0.66));
   const visibleNumber = test ? "#001" : visibleOrderNumber(order);
   const serviceLabel = order.serviceMode === "instore_dinein"
-    ? selfOrderDisplayNumber(order, visibleNumber)
+    ? `內用  ${String(order.tableNumber || "").trim().replace(/\s*桌\s*$/, "") || "未標桌"}`
     : order.serviceMode === "instore_takeout" ? `現場外帶 ${visibleNumber}`
       : order.source === "qr_remote" ? `遠端預約 ${visibleNumber}` : `取餐 ${visibleNumber}`;
   const shop = storeName || printer.receiptHeader.trim() || "橘點門市";
   const items = order.items || [];
   const quantities = items.map((item) => String(Math.max(0, Number(item.quantity) || 0)));
   const amounts = items.map((item) => String(Math.round((Number(item.unitPrice) || 0) * Math.max(0, Number(item.quantity) || 0))));
-  const quantityWidth = width === 32 ? 3 : 4;
-  const minimumAmountWidth = width === 32 ? 5 : 7;
-  const amountWidth = Math.min(largeWidth - quantityWidth - 1, Math.max(minimumAmountWidth, ...amounts.map(nativeDisplayWidth)));
-  const nameWidth = largeWidth - quantityWidth - amountWidth;
+  const quantityWidth = width === 32 ? 4 : 6;
+  const amountWidth = width === 32 ? 8 : 12;
+  const nameWidth = width - quantityWidth - amountWidth;
   const columns = { nameWidth, quantityWidth, amountWidth };
   const centerLarge = (value: string) => wrapNativeReceiptLine(value, largeWidth).map((line) => padNativeColumns(line, largeWidth, "center"));
   const lines = ["\u001b@", "\u001bE\x01", "\u001d!\x11", "\u001ba\x01", ...centerLarge(shop), ...centerLarge(serviceLabel), "\u001d!\x00", "\u001ba\x00", divider];
@@ -306,11 +317,11 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
     order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? "【追加訂單】" : "",
   ].filter(Boolean);
   for (const entry of info) lines.push(...wrapNativeReceiptLine(entry, width));
-  lines.push(divider, padNativeColumns("商品名稱", nameWidth * 2) + padNativeColumns("數量", quantityWidth * 2, "center") + padNativeColumns("金額", amountWidth * 2, "right"), divider);
+  lines.push(divider, padNativeColumns("商品名稱", nameWidth) + padNativeColumns("數量", quantityWidth, "center") + padNativeColumns("金額", amountWidth, "right"), divider);
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
     const nameLines = wrapNativeReceiptLine(item.name, columns.nameWidth);
-    lines.push("\u001d!\x11", ...nameLines.map((name, row) => padNativeColumns(name, columns.nameWidth) + padNativeColumns(row === 0 ? quantities[index] : "", columns.quantityWidth, "center") + padNativeColumns(row === 0 ? amounts[index] : "", columns.amountWidth, "right")), "\u001d!\x00");
+    lines.push("\u001d!\x01", ...nameLines.map((name, row) => padNativeColumns(name, columns.nameWidth) + padNativeColumns(row === 0 ? quantities[index] : "", columns.quantityWidth, "center") + padNativeColumns(row === 0 ? amounts[index] : "", columns.amountWidth, "right")), "\u001d!\x00");
     const options = customizationEntries(item).map((choice) => {
       const amount = choice.price ? ` (${choice.price > 0 ? "+" : ""}${Math.round(choice.price)})` : "";
       return `${choice.group ? `${choice.group}：` : ""}${choice.name}${amount}`;
@@ -319,10 +330,13 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
   }
   const total = Math.round(Number(order.total) || 0);
   const units = items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
-  const statsLeftWidth = nameWidth * 2;
-  const statsRightWidth = width - statsLeftWidth;
-  const statRow = (left: string, right: string) => padNativeColumns(left, statsLeftWidth) + padNativeColumns(right, statsRightWidth, "right");
-  lines.push(divider, "\u001d!\x01", "\u001bE\x01", statRow(`應收：${total}`, `總數：${units}`), statRow(`實收：${total}`, "找零：0"), "\u001bE\x00", "\u001d!\x00", divider);
+  const statLabelWidth = nativeDisplayWidth("總數：");
+  const statRow = (left: string, rightLabel: string, rightValue: string) =>
+    padNativeColumns(left, Math.max(0, nameWidth - statLabelWidth))
+    + padNativeColumns(rightLabel, statLabelWidth)
+    + padNativeColumns(rightValue, quantityWidth, "center")
+    + " ".repeat(amountWidth);
+  lines.push(divider, "\u001d!\x01", "\u001bE\x01", statRow(`應收：${total}`, "總數：", String(units)), statRow(`實收：${total}`, "找零：", "0"), "\u001bE\x00", "\u001d!\x00", divider);
   const note = order.source && ["qr_remote", "qr", "online", "wifi_local"].includes(order.source) ? cleanSelfOrderNote(order.note || "") : String(order.note || "").trim();
   if (note) lines.push("\u001d!\x01", ...wrapNativeReceiptLine(`備註：${note}`, width), "\u001d!\x00");
   if (printer.receiptFooter.trim()) lines.push(...wrapNativeReceiptLine(printer.receiptFooter.trim(), width));
@@ -509,11 +523,11 @@ export async function printPrinterTemplateTest(profile: PrinterProfile, storeNam
   switch (profile.purpose) {
     case "kitchen":
       kind = "kitchen";
-      document = { id, orderNumber: "測試001", storeName, printerName: profile.printerName || "廚房", createdAt: now, pickupTime: "測試取餐時間", tableNumber: "", note: "版模測試", footerFreeText: storeName, items: [testItem] };
+      document = { id, orderNumber: "測試001", serviceLabel: "遠端預約 001", fourLayerKitchen: true, plainQuantity: true, includeTotalQuantity: true, storeName, printerName: profile.printerName || "廚房", createdAt: now, pickupTime: "測試取餐時間", tableNumber: "", note: "版模測試", footerFreeText: storeName, items: [testItem] };
       break;
     case "callNumber":
       kind = "callNumber";
-      document = { id, storeName, queueNumber: "001", orderNumber: "001", customerName: "版模測試", pickupName: "版模測試", pickupTime: "測試取餐時間", footerFreeText: profile.receiptFooter || "" };
+      document = { id, storeName, queueNumber: "001", orderNumber: "001", serviceLabel: "遠端預約 001", createdAt: now, total: 100, items: [testItem], fourLayerCallNumber: true, customerName: "版模測試", pickupName: "版模測試", pickupTime: "測試取餐時間", footerFreeText: profile.receiptFooter || "" };
       break;
     case "label":
       kind = "label";
@@ -524,12 +538,12 @@ export async function printPrinterTemplateTest(profile: PrinterProfile, storeNam
       document = { id, orderNumber: "測試001", storeName: storeName || profile.receiptHeader || "橘點門市", createdAt: now, pickupTime: "測試取餐時間", phone: "", customerName: "版模測試", tableNumber: "", total: 100, note: "版模測試", footerFreeText: profile.receiptFooter || "", items: [testItem] };
       break;
   }
-  const nativePayload = kind === "kitchen" ? kitchenText(testOrder, profile, storeName)
-    : kind === "callNumber" ? callNumberText("001", testOrder, storeName)
+  const nativePayload = kind === "kitchen" ? nativeKitchenText(testOrder, profile, storeName)
+    : kind === "callNumber" ? nativeCallNumberText("001", testOrder, storeName, profile.paperWidth)
       : kind === "receipt" ? nativeReceiptText(testOrder, fallbackPrinter, storeName || "橘點門市", true) : "";
   if (kind !== "label" && await canPrintNativeBig5(nativePayload)) {
     const jobs = [{ id: `${id}-big5-text`, payload: nativePayload, profile: target }];
-    if (profile.autoCut) jobs.push({ id: `${id}-cut`, payload: "\n\u001d\u0056\u0000", profile: target });
+    if (profile.autoCut) jobs.push({ id: `${id}-cut`, payload: CUT_WITH_FEED, profile: target });
     return printRawBatch(jobs);
   }
   const rendered = await renderTemplateRasterPayload(kind, document, target, id, {
@@ -539,7 +553,7 @@ export async function printPrinterTemplateTest(profile: PrinterProfile, storeNam
   });
   if (rendered.ok && rendered.payloadBase64) {
     const results = await printRasterBatch([{ id: rendered.id, payloadBase64: rendered.payloadBase64, profile: target }]);
-    if (profile.autoCut) results.push(...await printRawBatch([{ id: `${id}-cut`, payload: "\n\u001d\u0056\u0000", profile: target }]));
+    if (profile.autoCut) results.push(...await printRawBatch([{ id: `${id}-cut`, payload: CUT_WITH_FEED, profile: target }]));
     return results;
   }
   if (kind !== "label") return [{ id: `${id}-raster-failed`, success: false, error: `包含非 Big5 字元且光柵渲染失敗：${rendered.error || "未知錯誤"}` }];
@@ -595,8 +609,86 @@ function kitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: str
   return lines.join("\n") + "\n\n";
 }
 
+function orderServiceLabel(order: RemoteOrder, number: string) {
+  if (order.serviceMode === "instore_dinein") {
+    const table = String(order.tableNumber || "").trim().replace(/\s*桌\s*$/, "") || "未標桌";
+    return `內用 ${table}桌 ${number}`;
+  }
+  if (order.serviceMode === "instore_takeout") return `現場外帶 ${number}`;
+  if (order.source === "qr_remote" || order.serviceMode === "remote") return `遠端預約 ${number}`;
+  return `取餐 ${number}`;
+}
+
+function nativeKitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+  const width = profile.paperWidth === 58 ? 32 : 48;
+  const qtyWidth = width === 32 ? 4 : 6;
+  const nameWidth = width - qtyWidth;
+  const divider = "-".repeat(Math.floor(width * 0.66));
+  const number = visibleOrderNumber(order);
+  const modeLine = orderServiceLabel(order, number);
+  const lines = ["\u001b@", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11", ...wrapNativeReceiptLine(`【${profile.printerName || "廚房"}】`, Math.floor(width / 2)).map((line) => padNativeColumns(line, Math.floor(width / 2), "center")), "\u001d!\x00", "\u001d!\x01", ...wrapNativeReceiptLine(modeLine, width), "\u001d!\x00", "\u001ba\x00"];
+  if (order.createdAt) lines.push(...wrapNativeReceiptLine(`下單時間：${formatTaipeiDateTime(order.createdAt)}`, width));
+  if (order.pickupTime) lines.push(...wrapNativeReceiptLine(`取餐時間：${String(order.pickupTime)}`, width));
+  lines.push(divider, padNativeColumns("商品名稱", nameWidth) + padNativeColumns("數量", qtyWidth, "right"), divider);
+  let totalQuantity = 0;
+  for (const item of order.items || []) {
+    const quantity = Math.max(0, Number(item.quantity) || 0);
+    totalQuantity += quantity;
+    const nameLines = wrapNativeReceiptLine(item.name, nameWidth);
+    lines.push("\u001d!\x01", ...nameLines.map((line, index) => padNativeColumns(line, nameWidth) + padNativeColumns(index === 0 ? String(quantity) : "", qtyWidth, "right")), "\u001d!\x00");
+    const choices = customizationEntries(item).map((entry) => entry.name);
+    if (choices.length) lines.push("\u001d!\x01", ...wrapNativeWholeTokens(choices, width - 2).map((line) => `  ${line}`), "\u001d!\x00");
+  }
+  lines.push(divider, "\u001d!\x01", `總數量：${totalQuantity}`, "\u001d!\x00");
+  const note = cleanSelfOrderNote(order.note || "");
+  if (note) lines.push(...wrapNativeReceiptLine(`備註：${note}`, width));
+  if (storeName) lines.push(divider, ...wrapNativeReceiptLine(storeName, width));
+  lines.push("\u001bE\x00", "\u001d!\x00", "\n\n\n");
+  return lines.join("\n") + "\n";
+}
+
 function callNumberText(number: string, order: RemoteOrder, storeName: string) {
   return `\u001b@\u001ba\u0001${storeName || "橘點門市"}\n\u001d!\x11\u001bE\x01${number}\n\u001d!\x00\u001bE\x00${order.pickupName || order.customerName || ""}\n\n\n`;
+}
+
+function nativeCallNumberText(number: string, order: RemoteOrder, storeName: string, paperWidth: number) {
+  const width = paperWidth === 58 ? 32 : 48;
+  const half = Math.floor(width / 2);
+  const items = order.items || [];
+  const total = Math.round(Number(order.total) || 0);
+  const units = items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
+  const time = formatTaipeiDateTime(order.createdAt);
+  const divider = "-".repeat(Math.floor(width * 0.66));
+  const lines = [
+    "\u001b@", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11",
+    ...wrapNativeReceiptLine(storeName || "橘點門市", half).map((line) => padNativeColumns(line, half, "center")),
+    "\u001d!\x00", "\u001d!\x11",
+    ...wrapNativeReceiptLine(orderServiceLabel(order, number), half).map((line) => padNativeColumns(line, half, "center")),
+    "\u001d!\x00", divider, "\u001d!\x01",
+    padNativeColumns(`應收：${total}`, half) + padNativeColumns(`總數：${units}`, width - half, "right"),
+    "\u001d!\x00", "\u001ba\x01", ...wrapNativeReceiptLine(`時間：${time}`, width).map((line) => padNativeColumns(line, width, "center")),
+    "\u001bE\x00", "\u001d!\x00", "\n\n\n",
+  ];
+  return lines.join("\n") + "\n";
+}
+
+function nativeHoldText(document: Record<string, unknown>, paperWidth: number) {
+  const width = paperWidth === 58 ? 32 : 48;
+  const items = Array.isArray(document.items) ? document.items as Array<Record<string, unknown>> : [];
+  const number = String(document.orderNumber || document.holdNumber || document.id || "");
+  const lines = ["\u001b@", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11", ...wrapNativeReceiptLine(String(document.storeName || "橘點門市"), Math.floor(width / 2)).map((line) => padNativeColumns(line, Math.floor(width / 2), "center")), "\u001d!\x00", "\u001d!\x01", ...wrapNativeReceiptLine(`掛單：${number}`, width), "\u001d!\x00"];
+  if (document.createdAt) lines.push(...wrapNativeReceiptLine(`時間：${String(document.createdAt)}`, width));
+  lines.push("-".repeat(Math.floor(width * 0.66)));
+  let totalQuantity = 0;
+  for (const item of items) {
+    const quantity = Math.max(0, Number(item.quantity) || 0);
+    totalQuantity += quantity;
+    lines.push(...wrapNativeReceiptLine(`${String(item.name || "")} ${quantity}`, width));
+  }
+  lines.push("-".repeat(Math.floor(width * 0.66)), "\u001d!\x01", `總數量：${totalQuantity}`, "\u001d!\x00");
+  if (String(document.note || "").trim()) lines.push(...wrapNativeReceiptLine(`備註：${String(document.note).trim()}`, width));
+  lines.push("\u001d!\x00", "\n\n\n");
+  return lines.join("\n") + "\n";
 }
 
 export async function printOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, test = false, storeName = "橘點門市", kitchenStubCopies = false) {
@@ -611,14 +703,14 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
         const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
         for (let copy = 1; copy <= count; copy++) {
           jobs.push({ id: `${order.id}-receipt-${copy}`, payload: body, profile });
-          if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+          if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: CUT_WITH_FEED, profile });
         }
         return printRawBatch(jobs);
       }
       const results: Awaited<ReturnType<typeof printRawBatch>> = [];
       for (let copy = 1; copy <= count; copy++) {
         const jobs = [{ id: `${order.id}-receipt-${copy}`, payload: copy === 1 ? body : `${kitchenStubPrefix}${body}`, profile }];
-        if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+        if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: CUT_WITH_FEED, profile });
         results.push(...await printRawBatch(jobs));
         if (copy < count) await new Promise((resolve) => setTimeout(resolve, 400));
       }
@@ -633,7 +725,7 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
       const jobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[] = [];
       if (kitchenStubCopies && copy > 1) jobs.push({ id: `${order.id}-receipt-stub-${copy}`, payload: kitchenStubPrefix, profile });
       jobs.push({ id: `${order.id}-receipt-${copy}`, payloadBase64: rendered.payloadBase64, profile });
-      if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+      if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: CUT_WITH_FEED, profile });
       results.push(...await printRasterBatch(jobs));
       if (kitchenStubCopies && copy < count) await new Promise((resolve) => setTimeout(resolve, 400));
     }
@@ -643,7 +735,7 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
   const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
   for (let copy = 1; copy <= count; copy++) {
     jobs.push({ id: `${order.id}-receipt-${copy}`, payload: kitchenStubCopies && copy > 1 ? `${kitchenStubPrefix}${body}` : body, profile });
-    if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: "\n\u001d\u0056\u0000", profile });
+    if (printer.autoCut) jobs.push({ id: `${order.id}-receipt-cut-${copy}`, payload: CUT_WITH_FEED, profile });
   }
   if (!kitchenStubCopies) return printRawBatch(jobs);
   const results: Awaited<ReturnType<typeof printRawBatch>> = [];
@@ -692,15 +784,19 @@ async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, 
       createdAt: formatTaipeiDateTime(order.createdAt),
       pickupTime: String(order.pickupTime || ""),
       tableNumber: String(order.tableNumber || ""),
+      serviceLabel: orderServiceLabel(kitchenOrder, visibleOrderNumber(order)),
+      fourLayerKitchen: order.serviceMode !== "delivery",
+      plainQuantity: order.serviceMode !== "delivery",
+      includeTotalQuantity: order.serviceMode !== "delivery",
       note: cleanSelfOrderNote(order.note || ""),
       footerFreeText: storeName,
       items: batch.map((item) => ({ ...item, options: customizationEntries(item).map((entry) => entry.name) })),
     };
-    const textPayload = kitchenText(kitchenOrder, profile, storeName);
+    const textPayload = order.serviceMode === "delivery" ? kitchenText(kitchenOrder, profile, storeName) : nativeKitchenText(kitchenOrder, profile, storeName);
     const textId = `${order.id}-${profile.id}-kitchen-${batchIndex + 1}`;
     if (await canPrintNativeBig5(textPayload)) {
       const textJobs = [{ id: textId, payload: textPayload, profile: target }];
-      if (profile.autoCut) textJobs.push({ id: `${textId}-cut`, payload: "\n\u001d\u0056\u0000", profile: target });
+      if (profile.autoCut) textJobs.push({ id: `${textId}-cut`, payload: CUT_WITH_FEED, profile: target });
       allResults.push(...await printRawBatch(textJobs));
       continue;
     }
@@ -710,7 +806,7 @@ async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, 
       continue;
     }
     const ticketJobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[] = [{ id: textId, payloadBase64: rendered.payloadBase64, profile: target }];
-    if (profile.autoCut) ticketJobs.push({ id: `${order.id}-${profile.id}-kitchen-cut-${batchIndex + 1}`, payload: "\n\u001d\u0056\u0000", profile: target });
+      if (profile.autoCut) ticketJobs.push({ id: `${order.id}-${profile.id}-kitchen-cut-${batchIndex + 1}`, payload: CUT_WITH_FEED, profile: target });
     allResults.push(...await printRasterBatch(ticketJobs));
   }
   return allResults;
@@ -728,19 +824,24 @@ async function printCallNumberProfile(order: RemoteOrder, profile: PrinterProfil
     customerName: order.customerName || order.pickupName || "",
     pickupName: order.pickupName || order.customerName || "",
     pickupTime: String(order.pickupTime || ""),
+    serviceLabel: orderServiceLabel(order, number),
+    createdAt: formatTaipeiDateTime(order.createdAt),
+    total: Number(order.total) || 0,
+    items: (order.items || []).map((item) => ({ name: item.name, quantity: item.quantity, unitPrice: item.unitPrice })),
+    fourLayerCallNumber: order.serviceMode !== "delivery",
     footerFreeText: profile.receiptFooter || "",
   };
-  const textPayload = callNumberText(number, order, storeName);
+  const textPayload = order.serviceMode === "delivery" ? callNumberText(number, order, storeName) : nativeCallNumberText(number, order, storeName, profile.paperWidth);
   const textId = `${order.id}-${profile.id}-call-number-${number}`;
   if (await canPrintNativeBig5(textPayload)) {
     const textJobs = [{ id: textId, payload: textPayload, profile: target }];
-    if (profile.autoCut) textJobs.push({ id: `${textId}-cut`, payload: "\n\u001d\u0056\u0000", profile: target });
+    if (profile.autoCut) textJobs.push({ id: `${textId}-cut`, payload: CUT_WITH_FEED, profile: target });
     return printRawBatch(textJobs);
   }
   const rendered = await renderTemplateRasterPayload("callNumber", document, target, `${order.id}-${profile.id}`, { paperWidthMm: profile.paperWidth });
   if (!rendered.ok || !rendered.payloadBase64) return [{ id: textId, success: false, error: `內容含非 Big5 字元，且光柵渲染失敗：${rendered.error || "未知錯誤"}` }];
   const jobs: { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget }[] = [{ id: textId, payloadBase64: rendered.payloadBase64, profile: target }];
-  if (profile.autoCut) jobs.push({ id: `${order.id}-${profile.id}-call-number-cut`, payload: "\n\u001d\u0056\u0000", profile: target });
+  if (profile.autoCut) jobs.push({ id: `${order.id}-${profile.id}-call-number-cut`, payload: CUT_WITH_FEED, profile: target });
   return printRasterBatch(jobs);
 }
 
@@ -756,7 +857,7 @@ export async function printVoidKitchenNotification(order: RemoteOrder, settings:
     for (const item of items) lines.push(...wrapReceiptLine(`${item.name} x${item.quantity}`, width));
     lines.push("\n\n");
     jobs.push({ id: `${order.id}-${profile.id}-void-notice`, payload: lines.join("\n"), profile: target });
-    if (profile.autoCut) jobs.push({ id: `${order.id}-${profile.id}-void-cut`, payload: "\n\u001d\u0056\u0000", profile: target });
+    if (profile.autoCut) jobs.push({ id: `${order.id}-${profile.id}-void-cut`, payload: CUT_WITH_FEED, profile: target });
   }
   return printRawBatch(jobs);
 }
@@ -884,7 +985,7 @@ export async function printDailyOperationsReport(summary: DailyOperationsSummary
     const prefix = `daily-report-${summary.date}-${profile.id}-${Date.now()}`;
     const reportJob = { id: `${prefix}-body`, payload: dailyOperationsReportText(summary, receiptSettings, storeName), profile: target };
     return profile.autoCut
-      ? [reportJob, { id: `${prefix}-cut`, payload: "\n\u001d\u0056\u0000", profile: target }]
+      ? [reportJob, { id: `${prefix}-cut`, payload: CUT_WITH_FEED, profile: target }]
       : [reportJob];
   });
   const results = await printRawBatch(jobs);

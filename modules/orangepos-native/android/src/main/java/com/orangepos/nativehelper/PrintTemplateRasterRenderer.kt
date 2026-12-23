@@ -202,7 +202,8 @@ internal object PrintTemplateRasterRenderer {
       return out
     }
     fun addItems(showPrice: Boolean) {
-      if (!enabled("items")) return
+      val requiredKitchen = kind == "kitchen" && data.optBoolean("fourLayerKitchen", false)
+      if (!enabled("items") && !requiredKitchen) return
       val items = objArray(data.opt("items"))
       val itemsConfig = config("items")
       val nameSize = fontSize("items", 28f)
@@ -222,9 +223,10 @@ internal object PrintTemplateRasterRenderer {
         } else ""
         val itemPrefix = item.optString("prefix")
         lines += if (showPrice) PrintLine(text = "$itemPrefix$name", middleText = quantity, rightText = amount, align = "left", size = nameSize, bold = true, section = "items")
+          else if (data.optBoolean("plainQuantity", false)) PrintLine(text = "$itemPrefix$name", rightText = quantity, align = "left", size = nameSize, bold = true, section = "items")
           else PrintLine(text = "$itemPrefix$name x$quantity", align = "left", size = nameSize, bold = true, section = "items")
         val tokens = choices(item)
-        if (tokens.isNotEmpty() && enabled("customizations")) {
+        if (tokens.isNotEmpty() && (enabled("customizations") || requiredKitchen)) {
           val customSize = fontSize("customizations", fontSize("items", 22f)).coerceAtMost(28f)
           lines += PrintLine(text = "  " + tokens.joinToString("、"), size = customSize, bold = true, keepTokens = template.optString("modifierWrapMode", "whole_token") == "whole_token", section = "items")
         }
@@ -260,24 +262,51 @@ internal object PrintTemplateRasterRenderer {
         put("footer", data.optString("footerFreeText"), 20f, "center")
       }
       "kitchen", "hold" -> {
-        put("printer", data.optString("printerName"), 30f, "center", "【")
-        if (lines.isNotEmpty() && lines.last().text.startsWith("【")) lines[lines.lastIndex] = lines.last().copy(text = lines.last().text + "】")
-        put("order", data.optString("orderNumber").ifBlank { data.optString("id") }, 28f, "center", "單號：")
-        put("time", data.optString("createdAt"), 18f, prefix = "下單時間：")
-        put("pickup", data.optString("pickupTime"), 18f, prefix = "取餐時間：")
-        put("table", data.optString("tableNumber"), 20f, prefix = "桌號：")
-        rule()
-        addItems(false)
-        put("note", data.optString("note"), 24f, prefix = "備註：")
-        put("footer", data.optString("footerFreeText"), 18f, "center")
+        if (kind == "kitchen" && data.optBoolean("fourLayerKitchen", false)) {
+          lines += PrintLine(text = "【${data.optString("printerName").ifBlank { "廚房" }}】", align = "center", size = fontSize("printer", 30f), bold = true, section = "printer")
+          lines += PrintLine(text = data.optString("serviceLabel"), align = "center", size = fontSize("order", 28f), bold = true, section = "order")
+          lines += PrintLine(text = "下單時間：${data.optString("createdAt")}", size = fontSize("time", 18f), bold = true, section = "time")
+          if (data.optString("pickupTime").isNotBlank()) lines += PrintLine(text = "取餐時間：${data.optString("pickupTime")}", size = fontSize("pickup", 18f), bold = true, section = "pickup")
+          rule(0.66f)
+          lines += PrintLine(text = "商品名稱", rightText = "數量", size = 14f, bold = false, section = "items")
+          rule(0.66f)
+          addItems(false)
+          if (data.optBoolean("includeTotalQuantity", false)) {
+            val quantity = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
+            lines += PrintLine(text = "總數量：${quantity.toInt()}", size = fontSize("stats", 24f), bold = true, section = "stats")
+          }
+          if (data.optString("note").isNotBlank()) lines += PrintLine(text = "備註：${data.optString("note")}", size = fontSize("note", 24f), bold = true, section = "note")
+          put("footer", data.optString("footerFreeText"), 18f, "center")
+        } else {
+          put("printer", data.optString("printerName"), 30f, "center", "【")
+          if (lines.isNotEmpty() && lines.last().text.startsWith("【")) lines[lines.lastIndex] = lines.last().copy(text = lines.last().text + "】")
+          put("order", data.optString("orderNumber").ifBlank { data.optString("id") }, 28f, "center", "單號：")
+          put("time", data.optString("createdAt"), 18f, prefix = "下單時間：")
+          put("pickup", data.optString("pickupTime"), 18f, prefix = "取餐時間：")
+          put("table", data.optString("tableNumber"), 20f, prefix = "桌號：")
+          rule()
+          addItems(false)
+          put("note", data.optString("note"), 24f, prefix = "備註：")
+          put("footer", data.optString("footerFreeText"), 18f, "center")
+        }
       }
       "callnumber" -> {
-        put("store", data.optString("storeName"), 26f, "center")
-        put("order", data.optString("queueNumber").ifBlank { data.optString("orderNumber").ifBlank { data.optString("id") } }, 54f, "center")
-        put("customer", data.optString("pickupName").ifBlank { data.optString("customerName") }, 22f, "center")
-        put("pickup", data.optString("pickupTime"), 20f, "center", "取餐時間：")
-        rule()
-        put("footer", data.optString("footerFreeText"), 20f, "center")
+        if (data.optBoolean("fourLayerCallNumber", false)) {
+          lines += PrintLine(text = data.optString("storeName").ifBlank { "橘點門市" }, align = "center", size = fontSize("store", 32f), bold = true, section = "store")
+          lines += PrintLine(text = data.optString("serviceLabel").ifBlank { data.optString("queueNumber") }, align = "center", size = fontSize("order", 46f), bold = true, section = "order")
+          val total = data.optDouble("total", 0.0)
+          val units = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
+          rule(0.66f)
+          lines += PrintLine(text = "應收：${String.format(java.util.Locale.US, "%.0f", total)}", rightText = "總數：${units.toInt()}", size = fontSize("stats", 22f), bold = true, section = "stats")
+          lines += PrintLine(text = "時間：${data.optString("createdAt")}", align = "center", size = fontSize("time", 20f), bold = true, section = "time")
+        } else {
+          put("store", data.optString("storeName"), 26f, "center")
+          put("order", data.optString("queueNumber").ifBlank { data.optString("orderNumber").ifBlank { data.optString("id") } }, 54f, "center")
+          put("customer", data.optString("pickupName").ifBlank { data.optString("customerName") }, 22f, "center")
+          put("pickup", data.optString("pickupTime"), 20f, "center", "取餐時間：")
+          rule()
+          put("footer", data.optString("footerFreeText"), 20f, "center")
+        }
       }
       "label" -> {
         put("store", data.optString("storeName"), 18f, "left")
