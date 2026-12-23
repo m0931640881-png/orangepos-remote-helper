@@ -50,7 +50,7 @@ const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: st
   { key: "stealth", label: "深度隱形模式", detail: "桌面圖示／喚醒方式" },
 ];
 const DEFAULT_LABEL_PRINTER: LabelPrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", widthMm: 40, heightMm: 30, enabled: false };
-const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", labelPrinter: DEFAULT_LABEL_PRINTER };
+const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", printEngineMode: "auto", labelPrinter: DEFAULT_LABEL_PRINTER };
 
 type QrCodeProps = { value: string; size: number; color: string; backgroundColor: string };
 
@@ -997,9 +997,9 @@ export default function HomeScreen() {
         printerName: printerSettings.printerName, paperWidth: printerSettings.paperWidth, autoCut: printerSettings.autoCut, copies: 1,
         receiptHeader: printerSettings.receiptHeader, receiptFooter: printerSettings.receiptFooter, labelWidthMm: 40, labelHeightMm: 30,
       };
-      const results = await printPrinterTemplateTest(testProfile, storeName || "橘點門市");
+      const results = await printPrinterTemplateTest(testProfile, storeName || "橘點門市", printerSettings.printEngineMode || "auto");
       const failed = results.find((item) => !item.success);
-      setPrinterStatus(failed ? `測試列印失敗：${failed.error || "傳輸失敗"}` : "HQ 收據光柵版模測試資料已送出；請確認實際出紙與切刀。 ");
+      setPrinterStatus(failed ? `測試列印失敗：${failed.error || "傳輸失敗"}` : "收據測試資料已依目前列印引擎模式送出；請確認實際出紙與切刀。 ");
     } catch (error) { setPrinterStatus(`測試列印失敗：${errorText(error)}`); }
     finally { setPrinterBusy(false); }
   };
@@ -1026,10 +1026,10 @@ export default function HomeScreen() {
 
   const testPrinterProfile = async (profile: PrinterProfile) => {
     try {
-      const results = await printPrinterTemplateTest(profile, storeName || "橘點門市");
+      const results = await printPrinterTemplateTest(profile, storeName || "橘點門市", printerSettings.printEngineMode || "auto");
       const failed = results.find((result) => !result.success);
       const warning = results.find((result) => result.warning)?.warning;
-      setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}${warning ? `；${warning}` : ""}` : warning ? `${profile.id}：${warning}` : `${profile.id} HQ／系統預設光柵版模測試資料已送出；請確認實際出紙。`);
+      setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}${warning ? `；${warning}` : ""}` : warning ? `${profile.id}：${warning}` : `${profile.id} 測試資料已依目前列印引擎模式送出；請確認實際出紙。`);
     } catch (error) { setPrinterStatus(`${profile.id} 測試列印失敗：${errorText(error)}`); }
   };
 
@@ -2102,6 +2102,7 @@ function GeneralSettingsModal(props: {
     }).catch(() => setCategories([]));
   }, [props.visible]);
   const profiles = props.printerSettings.profiles || enabledProfiles;
+  const selectedEngineMode = props.printerSettings.printEngineMode || "auto";
   const updateProfile = (id: string, patch: Partial<PrinterProfile>) => {
     props.setPrinterSettings((current) => {
       const existing = current.profiles || migratePrinterProfiles(current);
@@ -2184,6 +2185,7 @@ function GeneralSettingsModal(props: {
         <Pressable accessibilityRole="button" accessibilityState={{ selected: !props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(false)} style={[extraStyles.modeChoice, !props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, !props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>手動接單</Text></Pressable>
       </View></View>
       <View style={styles.operationsCard}><Text style={styles.operationTitle}>單機自動接單收據份數</Text><Text style={styles.helpText}>僅套用單機模式自動接到的本地訂單；雙機模式維持原列印設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: 1, label: "1張（預設）" }, { value: 2, label: "2張（含廚房存根聯）" }, { value: 3, label: "3張" }] as const).map((option) => <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: props.receiptCopies === option.value }} onPress={() => { props.setReceiptCopies(option.value); setReceiptCopiesStatus(""); }} style={[extraStyles.modeChoice, { minWidth: 120 }, props.receiptCopies === option.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.receiptCopies === option.value && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View><Pressable style={styles.primaryButton} onPress={() => { void props.onSaveReceiptCopies().then(() => setReceiptCopiesStatus("收據份數設定已保存。"), (error) => setReceiptCopiesStatus(`設定保存失敗：${errorText(error)}`)); }}><Text style={styles.primaryButtonText}>儲存收據份數</Text></Pressable>{receiptCopiesStatus ? <Text style={styles.testResult}>{receiptCopiesStatus}</Text> : null}</View>
+      <View style={styles.operationsCard}><Text style={styles.operationTitle}>列印引擎模式</Text><Text style={styles.helpText}>套用於收據、廚房單及叫號單，選擇後自動保存至本機設定，更新 APK 會保留。標籤機維持各自的 TSPL／光柵設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "auto", label: "自動混合" }, { value: "raster", label: "手動光圖" }, { value: "big5", label: "手動 BIG5" }] as const).map((choice) => <Pressable key={choice.value} accessibilityRole="button" accessibilityState={{ selected: selectedEngineMode === choice.value }} onPress={() => props.setPrinterSettings((current) => ({ ...current, printEngineMode: choice.value }))} style={[extraStyles.modeChoice, selectedEngineMode === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selectedEngineMode === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View><Text style={styles.helpText}>{selectedEngineMode === "auto" ? "中文與英數走 BIG5；遇到 BIG5 無法編碼的字元自動改用光圖。" : selectedEngineMode === "raster" ? "固定使用光柵版模與 GS v 0，不論文字語言。" : "固定使用原生 BIG5 文字指令；非 BIG5 字元可能無法正確呈現。"}</Text></View>
       <View style={styles.operationsCard}><Text style={styles.operationTitle}>本機多台出單機</Text><Text style={styles.helpText}>依每台設備角色與分類在本機分單，不消耗雲端流量。廚房切紙、叫號流水號及標籤拆杯均各自套用。</Text>
         <View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "＋ 網口" }, { value: "bluetooth-spp", label: "＋ 藍牙" }, { value: "usb", label: "＋ USB" }] as const).map((choice) => <Pressable key={choice.value} style={extraStyles.modeChoice} onPress={() => addProfile(choice.value)}><Text style={extraStyles.modeChoiceText}>{choice.label}</Text></Pressable>)}</View>
         {profiles.map((profile) => renderCard(profile))}

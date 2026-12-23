@@ -44,7 +44,7 @@ jobs:
           app_version="$(grep -E '^[[:space:]]*version:[[:space:]]*"' app.config.ts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
           test -n "$app_version"
           build_number="$((26 + GITHUB_RUN_NUMBER))"
-          version_code=1112
+          version_code=1113
           build_time_taipei="$(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M')"
           {
             echo "ORANGEPOS_ANDROID_VERSION_CODE=$version_code"

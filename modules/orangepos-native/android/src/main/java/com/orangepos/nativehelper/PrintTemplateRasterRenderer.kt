@@ -21,7 +21,11 @@ internal object PrintTemplateRasterRenderer {
     val ruleRatio: Float = 0f,
     val keepTokens: Boolean = false,
     val section: String = "",
+    val itemIndex: Int? = null,
   )
+
+  private const val ITEM_LINE_GAP_PX = 24
+  private const val ITEM_GAP_PX = 24
 
   private val aliasGroups = mapOf(
     "store" to setOf("store", "storename", "shopname", "brand", "門市", "店名"),
@@ -83,13 +87,16 @@ internal object PrintTemplateRasterRenderer {
       }
     }
 
-    val naturalHeight = margin.toInt() * 2 + expanded.sumOf { max(lineHeight(it.size), (it.size * 1.25f).toInt()) } + 16
+    val naturalHeight = margin.toInt() * 2 + expanded.indices.sumOf { index ->
+      max(lineHeight(expanded[index].size), (expanded[index].size * 1.25f).toInt()) + itemSpacingAfter(expanded, index)
+    } + 16
     val height = if (fixedHeight > 0) fixedHeight else naturalHeight.coerceIn(96, 16_000)
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     canvas.drawColor(0xFFFFFFFF.toInt())
     var y = margin
-    for (line in expanded) {
+    for (index in expanded.indices) {
+      val line = expanded[index]
       if (y >= height - 4) break
       if (line.ruleRatio > 0f) {
         val ruleWidth = (contentWidth * line.ruleRatio.coerceIn(0.1f, 1f)).toInt()
@@ -103,7 +110,7 @@ internal object PrintTemplateRasterRenderer {
         }
         val base = y + max(6f, line.size / 2f)
         canvas.drawLine(startX, base, startX + ruleWidth, base, paint)
-        y += max(16, lineHeight(line.size)).toFloat()
+        y += max(16, lineHeight(line.size)).toFloat() + itemSpacingAfter(expanded, index)
         continue
       }
       val paint = textPaint(line.size, line.bold)
@@ -123,7 +130,7 @@ internal object PrintTemplateRasterRenderer {
         val rightPaint = textPaint(line.size, line.bold)
         canvas.drawText(line.rightText, (width - margin - rightPaint.measureText(line.rightText)).coerceAtLeast(0f), baseline, rightPaint)
       }
-      y += max(lineHeight(line.size), (line.size * 1.25f).toInt()).toFloat()
+      y += max(lineHeight(line.size), (line.size * 1.25f).toInt()).toFloat() + itemSpacingAfter(expanded, index)
     }
 
     val gsBytes = toGsV0(bitmap, normalizedKind != "label")
@@ -222,13 +229,13 @@ internal object PrintTemplateRasterRenderer {
           if (price == 0.0 && itemsConfig?.optBoolean("hideIfEmpty", false) == true) "" else String.format(java.util.Locale.US, "%.0f", price)
         } else ""
         val itemPrefix = item.optString("prefix")
-        lines += if (showPrice) PrintLine(text = "$itemPrefix$name", middleText = quantity, rightText = amount, align = "left", size = nameSize, bold = true, section = "items")
-          else if (data.optBoolean("plainQuantity", false)) PrintLine(text = "$itemPrefix$name", rightText = quantity, align = "left", size = nameSize, bold = true, section = "items")
-          else PrintLine(text = "$itemPrefix$name x$quantity", align = "left", size = nameSize, bold = true, section = "items")
+        lines += if (showPrice) PrintLine(text = "$itemPrefix$name", middleText = quantity, rightText = amount, align = "left", size = nameSize, bold = true, section = "items", itemIndex = i)
+          else if (data.optBoolean("plainQuantity", false)) PrintLine(text = "$itemPrefix$name", rightText = quantity, align = "left", size = nameSize, bold = true, section = "items", itemIndex = i)
+          else PrintLine(text = "$itemPrefix$name x$quantity", align = "left", size = nameSize, bold = true, section = "items", itemIndex = i)
         val tokens = choices(item)
         if (tokens.isNotEmpty() && (enabled("customizations") || requiredKitchen)) {
           val customSize = fontSize("customizations", fontSize("items", 22f)).coerceAtMost(28f)
-          lines += PrintLine(text = "  " + tokens.joinToString("、"), size = customSize, bold = true, keepTokens = template.optString("modifierWrapMode", "whole_token") == "whole_token", section = "items")
+          lines += PrintLine(text = "  " + tokens.joinToString("、"), size = customSize, bold = true, keepTokens = template.optString("modifierWrapMode", "whole_token") == "whole_token", section = "items", itemIndex = i)
         }
         if (itemDivider && i < items.length() - 1 && (kind == "kitchen" || kind == "hold")) rule(dividerRatio)
       }
@@ -254,9 +261,6 @@ internal object PrintTemplateRasterRenderer {
           val units = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
           val countText = if (template.optBoolean("totalQuantity", true)) "總數：${units.toInt()}" else ""
           lines += PrintLine(text = "應收：${String.format(java.util.Locale.US, "%.0f", total)}", rightText = countText, size = fontSize("stats", 24f), bold = true, section = "stats")
-          val paid = data.optDouble("paid", total)
-          val change = data.optDouble("change", max(0.0, paid - total))
-          lines += PrintLine(text = "實收  ${String.format(java.util.Locale.US, "%.0f", paid)}", rightText = "找零  ${String.format(java.util.Locale.US, "%.0f", change)}", size = fontSize("stats", 20f), bold = true, section = "stats")
         }
         put("note", cleanOrderNote(data.optString("note")), 28f, prefix = "備註：")
         put("footer", data.optString("footerFreeText"), 20f, "center")
@@ -345,9 +349,20 @@ internal object PrintTemplateRasterRenderer {
 
   private fun lineHeight(size: Float) = (size * 1.35f).toInt().coerceAtLeast(18)
 
+  private fun itemSpacingAfter(lines: List<PrintLine>, index: Int): Int {
+    val currentItem = lines[index].itemIndex ?: return 0
+    for (nextIndex in index + 1 until lines.size) {
+      val nextItem = lines[nextIndex].itemIndex ?: continue
+      return if (nextItem == currentItem) ITEM_LINE_GAP_PX else ITEM_GAP_PX
+    }
+    return 0
+  }
+
   private fun cleanOrderNote(value: String): String = value
     .replace(Regex("^\\s*【遠端預約】\\s*取餐人：[^；;\\n]*[；;]\\s*電話：[^；;\\n]*[；;]\\s*預計取餐：[^；;\\n]*[；;]\\s*"), "")
     .replace(Regex("\\bWorker\\s*#\\s*[A-Za-z0-9_-]+\\b", RegexOption.IGNORE_CASE), "")
+    .replace(Regex("^[\\s,，;；|｜]+|[\\s,，;；|｜]+$"), "")
+    .replace(Regex("\\s{2,}"), " ")
     .trim()
 
   private fun wrapText(text: String, maxWidth: Float, size: Float, bold: Boolean, keepTokens: Boolean): List<String> {

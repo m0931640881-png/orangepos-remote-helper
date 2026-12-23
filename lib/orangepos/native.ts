@@ -67,6 +67,7 @@ export type RemoteOrder = {
 export type DeliveryImportResult = { ok: boolean; order?: RemoteOrder; error?: string };
 export type OperationMode = "dual" | "single";
 export type ModuleModes = { single: boolean; dual: boolean; uber: boolean; foodpanda: boolean };
+export type PrintEngineMode = "auto" | "raster" | "big5";
 export type PrinterPurpose = "receipt" | "kitchen" | "callNumber" | "label" | "both";
 export type KitchenCutMode = "whole_order" | "per_item";
 export type PrinterProfile = {
@@ -101,6 +102,7 @@ export type PrinterSettings = {
   copies: number;
   receiptHeader: string;
   receiptFooter: string;
+  printEngineMode?: PrintEngineMode;
   printerName?: string;
   labelPrinter?: LabelPrinterSettings;
   profiles?: PrinterProfile[];
