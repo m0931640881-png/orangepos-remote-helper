@@ -2,6 +2,7 @@ package com.orangepos.nativehelper
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -455,20 +456,33 @@ internal class LocalHttpServer(private val context: Context) {
     }
     var sentByLan = false
     var savedFile: String? = null
-    if (LanPosSync.enabled(context)) sentByLan = LanPosSync.sendMenu(context, exported)
-    if (!sentByLan) {
-      val writeError = SafSync.writeMenuUpdate(context, exported)
-      if (writeError != null) return error(409, if (LanPosSync.enabled(context)) "lan_send_failed_and_$writeError" else writeError)
+    val lanEnabled = LanPosSync.enabled(context)
+    if (lanEnabled) sentByLan = LanPosSync.sendMenu(context, exported)
+    // In dual mode, always publish the SAF snapshot/event as well as trying LAN so a bound
+    // shared folder receives the same menu even when the direct host connection is available.
+    val writeError = SafSync.writeMenuUpdate(context, exported)
+    if (writeError != null && !sentByLan) {
+      return error(409, if (lanEnabled) "lan_send_failed_and_$writeError" else writeError)
+    }
+    if (writeError == null) {
       savedFile = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
         .getString("last_hq_menu_update_file", "")
     }
+    val target = when {
+      sentByLan && writeError == null -> "LAN+SAF"
+      sentByLan -> "LAN"
+      else -> "SAF"
+    }
     if (!store.saveMenuVersioned(exported, if (sentByLan) "hq_lan" else "hq_saf", "pending_host_confirmation",
-        if (sentByLan) "LAN" else "SAF", syncedAtMs = System.currentTimeMillis())) return error(409, "stale_menu_version")
+        target, syncedAtMs = System.currentTimeMillis())) return error(409, "stale_menu_version")
+    var templateError: String? = null
     printTemplates?.let { templates ->
-      persistPrintTemplates(templates)?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
+      templateError = persistPrintTemplates(templates)
+      templateError?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
     }
     return json(200, JSONObject().put("saved", true).put("lanSent", sentByLan)
-      .put("sharedFolderSaved", savedFile != null).put("sharedFolderFile", savedFile ?: "")
+      .put("sharedFolderSaved", savedFile != null && templateError == null)
+      .put("sharedFolderFile", savedFile ?: "").put("sharedFolderError", writeError ?: templateError ?: "")
       .put("menuVersion", exported.optLong("updatedAt")).put("menu", exported))
   }
 
@@ -489,17 +503,60 @@ internal class LocalHttpServer(private val context: Context) {
 
   private fun validatePrintTemplates(templates: JSONObject): String? {
     val supported = setOf("receipt", "hold", "kitchen", "callNumber", "label")
-    val keys = templates.keys().asSequence().toList()
-    if (keys.none { it in supported }) return "print_templates_required"
     for (key in supported) {
       if (templates.has(key) && templates.optJSONObject(key) == null) return "invalid_print_template_$key"
     }
     return null
   }
 
+  private fun defaultPrintTemplate(kind: String): JSONObject = JSONObject()
+    .put("enabled", true)
+    .put("cutMode", "whole_order")
+    .put("totalQuantity", true)
+    .put("itemDivider", false)
+    .put("dividerWidthRatio", if (kind == "kitchen" || kind == "hold") 0.66 else 1.0)
+    .put("hideIfEmpty", true)
+    .put("modifierWrapMode", "whole_token")
+    .put("footerFreeText", "")
+    .put("blocks", JSONArray())
+    .put("customFields", JSONArray())
+
+  private fun completePrintTemplates(templates: JSONObject): JSONObject {
+    val supported = listOf("receipt", "hold", "kitchen", "callNumber", "label")
+    val completed = JSONObject(templates.toString())
+    for (kind in supported) {
+      val supplied = templates.opt(kind)
+      if (templates.has(kind) && supplied !is JSONObject) throw IllegalArgumentException("invalid_print_template_$kind")
+      val template = if (supplied is JSONObject) JSONObject(supplied.toString()) else JSONObject()
+      val defaults = defaultPrintTemplate(kind)
+      val defaultKeys = defaults.keys()
+      while (defaultKeys.hasNext()) {
+        val key = defaultKeys.next()
+        if (!template.has(key) || template.isNull(key)) template.put(key, defaults.get(key))
+      }
+      when (val blocks = template.opt("blocks")) {
+        is JSONArray -> for (index in 0 until blocks.length()) {
+          blocks.optJSONObject(index)?.let { block -> if (!block.has("hideIfEmpty") || block.isNull("hideIfEmpty")) block.put("hideIfEmpty", true) }
+        }
+        is JSONObject -> {
+          val keys = blocks.keys()
+          while (keys.hasNext()) blocks.optJSONObject(keys.next())?.let { block ->
+            if (!block.has("hideIfEmpty") || block.isNull("hideIfEmpty")) block.put("hideIfEmpty", true)
+          }
+        }
+      }
+      completed.put(kind, template)
+    }
+    return completed
+  }
+
   private fun persistPrintTemplates(templates: JSONObject): String? {
-    if (!store.savePrintTemplates(JSONObject(templates.toString()))) return "print_templates_local_save_failed"
-    return SafSync.writePrintTemplates(context, templates)
+    val completed = try { completePrintTemplates(templates) } catch (error: Exception) {
+      return error.message ?: "invalid_print_templates"
+    }
+    validatePrintTemplates(completed)?.let { return it }
+    if (!store.savePrintTemplates(JSONObject(completed.toString()))) return "print_templates_local_save_failed"
+    return SafSync.writePrintTemplates(context, completed)
   }
 
   private fun updateHqSettings(req: Request): Response {
