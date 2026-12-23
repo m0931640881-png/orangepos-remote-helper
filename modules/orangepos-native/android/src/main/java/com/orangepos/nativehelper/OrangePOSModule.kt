@@ -76,6 +76,10 @@ class OrangePOSModule : Module() {
       LocalStore(context).printTemplates().toString()
     }
 
+    Function("canEncodeTraditionalBig5") { text: String ->
+      runCatching { java.nio.charset.Charset.forName("Big5").newEncoder().canEncode(text) }.getOrDefault(false)
+    }
+
     AsyncFunction("renderPrintTemplateRaster") { kind: String, templateJson: String, documentJson: String, paperWidthMm: Int, labelWidthMm: Int, labelHeightMm: Int, promise: Promise ->
       if (templateJson.toByteArray(Charsets.UTF_8).size > 1_000_000 || documentJson.toByteArray(Charsets.UTF_8).size > 1_000_000) {
         promise.resolve(mapOf("ok" to false, "error" to "template_or_document_too_large"))

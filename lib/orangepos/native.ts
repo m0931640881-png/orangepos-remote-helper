@@ -197,6 +197,7 @@ type NativeOrangePOS = {
   allocateDailyCallNumber(orderId: string): { date: string; number: string; reused?: boolean };
   resetDailyCallNumber(): { date: string; next: string };
   getPrintTemplates(): string;
+  canEncodeTraditionalBig5(text: string): boolean;
   renderPrintTemplateRaster(kind: RasterTemplateKind, templateJson: string, documentJson: string, paperWidthMm: number, labelWidthMm: number, labelHeightMm: number): Promise<RasterRenderResult>;
   getMenuEditorState(): string;
   saveMenuFromHelper(rawJson: string): string;
@@ -263,6 +264,7 @@ export const OrangePOSNative = {
   async allocateDailyCallNumber(orderId: string): Promise<{ date: string; number: string; reused?: boolean }> { return getNative()?.allocateDailyCallNumber(orderId) ?? { date: "", number: "001" }; },
   async resetDailyCallNumber(): Promise<{ date: string; next: string }> { return getNative()?.resetDailyCallNumber() ?? { date: "", next: "001" }; },
   async getPrintTemplates(): Promise<string> { return getNative()?.getPrintTemplates() ?? "{}"; },
+  async canEncodeTraditionalBig5(text: string): Promise<boolean> { return getNative()?.canEncodeTraditionalBig5(text) ?? false; },
   async renderPrintTemplateRaster(kind: RasterTemplateKind, template: Record<string, unknown>, document: Record<string, unknown>, paperWidthMm = 80, labelWidthMm = 40, labelHeightMm = 30): Promise<RasterRenderResult> {
     const native = getNative();
     if (!native) return { ok: false, error: "native_module_unavailable" };
