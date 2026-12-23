@@ -154,12 +154,13 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     }.onFailure { Log.w(TAG, "Could not apply delivery accessibility filters", it) }
     handler.removeCallbacks(periodicDeliveryInspectionRunnable)
     handler.postDelayed(periodicDeliveryInspectionRunnable, PERIODIC_DELIVERY_SCAN_INTERVAL_MS)
-    showSmartReprintOverlay()
+    refreshSmartReprintOverlay()
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-    val packageName = event?.packageName?.toString() ?: return
-    if (packageName !in allowedPackages) return
+    val packageName = event?.packageName?.toString() ?: run { refreshSmartReprintOverlay(); return }
+    if (packageName !in allowedPackages) { refreshSmartReprintOverlay(); return }
+    refreshSmartReprintOverlay()
     val now = android.os.SystemClock.elapsedRealtime()
     if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
       lastDeliveryContentEventUptime = android.os.SystemClock.uptimeMillis()
@@ -192,6 +193,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
   private fun inspectDeliveryScreenPeriodically() {
     if (activeService !== this) return
+    refreshSmartReprintOverlay()
     try {
       val root = deliveryWindowRoot()
       if (root != null) {
@@ -352,45 +354,97 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (smartReprintOverlay != null) return
     runCatching {
       val density = resources.displayMetrics.density
+      val screenWidth = resources.displayMetrics.widthPixels
+      val screenHeight = resources.displayMetrics.heightPixels
+      val margin = (8 * density).toInt()
+      val buttonWidth = (96 * density).toInt()
+      val buttonHeight = (36 * density).toInt()
+      val prefs = getSharedPreferences("delivery_order_overlay", Context.MODE_PRIVATE)
+      val windowManager = getSystemService(WindowManager::class.java)
       fun actionButton(label: String, color: Int, action: () -> Unit) = Button(this).apply {
         text = label
         contentDescription = label
         isAllCaps = false
         textSize = 12f
         setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
         minWidth = 0
         minHeight = 0
-        setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+        setPadding((4 * density).toInt(), 0, (4 * density).toInt(), 0)
         background = GradientDrawable().apply {
           shape = GradientDrawable.RECTANGLE
           cornerRadius = 20 * density
           setColor(color)
         }
-        setOnClickListener { handler.post { action() } }
       }
       val buttons = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
+        orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
-        addView(actionButton("掃描列印", Color.rgb(28, 105, 80), ::performScanPrintAction),
-          LinearLayout.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, (36 * density).toInt()).apply {
-            marginEnd = (4 * density).toInt()
-          })
+        addView(actionButton("重掃此單", Color.rgb(28, 105, 80), ::performScanPrintAction),
+          LinearLayout.LayoutParams(buttonWidth, buttonHeight).apply { bottomMargin = (4 * density).toInt() })
         addView(actionButton("補印上單", Color.rgb(66, 83, 111), ::performLatestOrderReprint),
-          LinearLayout.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, (36 * density).toInt()).apply {
-            marginStart = (4 * density).toInt()
-          })
+          LinearLayout.LayoutParams(buttonWidth, buttonHeight))
       }
       val params = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.WRAP_CONTENT,
-        (42 * density).toInt(),
+        buttonWidth,
+        buttonHeight * 2 + (4 * density).toInt(),
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
         PixelFormat.TRANSLUCENT,
       ).apply {
-        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        y = (28 * density).toInt()
+        gravity = Gravity.TOP or Gravity.RIGHT
+        x = prefs.getInt("x", margin).coerceIn(margin, (screenWidth - buttonWidth - margin).coerceAtLeast(margin))
+        y = prefs.getInt("y", (screenHeight * 0.52f - 40 * density).toInt())
+          .coerceIn(margin, (screenHeight - buttonHeight * 2 - (8 * density).toInt()).coerceAtLeast(margin))
       }
-      getSystemService(WindowManager::class.java).addView(buttons, params)
+      fun bindDrag(button: Button, action: () -> Unit) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        button.setOnTouchListener { _, event ->
+          when (event.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+              downX = event.rawX
+              downY = event.rawY
+              startX = params.x
+              startY = params.y
+              dragging = false
+              true
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+              val dx = event.rawX - downX
+              val dy = event.rawY - downY
+              if (!dragging && kotlin.math.hypot(dx.toDouble(), dy.toDouble()) > 10.0) dragging = true
+              if (dragging) {
+                val width = buttons.width.takeIf { it > 0 } ?: buttonWidth
+                val height = buttons.height.takeIf { it > 0 } ?: buttonHeight * 2
+                params.x = (startX - dx.toInt()).coerceIn(margin, (screenWidth - width - margin).coerceAtLeast(margin))
+                params.y = (startY + dy.toInt()).coerceIn(margin, (screenHeight - height - margin).coerceAtLeast(margin))
+                runCatching { windowManager.updateViewLayout(buttons, params) }
+              }
+              true
+            }
+            android.view.MotionEvent.ACTION_UP -> {
+              if (!dragging) handler.post { action() } else {
+                prefs.edit().putInt("x", params.x).putInt("y", params.y).apply()
+              }
+              dragging = false
+              true
+            }
+            android.view.MotionEvent.ACTION_CANCEL -> {
+              if (dragging) prefs.edit().putInt("x", params.x).putInt("y", params.y).apply()
+              dragging = false
+              true
+            }
+            else -> true
+          }
+        }
+      }
+      buttons.getChildAt(0).let { if (it is Button) bindDrag(it, ::performScanPrintAction) }
+      buttons.getChildAt(1).let { if (it is Button) bindDrag(it, ::performLatestOrderReprint) }
+      windowManager.addView(buttons, params)
       smartReprintOverlay = buttons
     }.onFailure { Log.w(TAG, "Could not show the accessibility delivery buttons", it) }
   }
@@ -400,6 +454,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     smartReprintOverlay = null
     runCatching { getSystemService(WindowManager::class.java).removeView(button) }
       .onFailure { Log.w(TAG, "Could not remove the accessibility reprint button", it) }
+  }
+
+  private fun refreshSmartReprintOverlay() {
+    val root = runCatching { rootInActiveWindow }.getOrNull()
+    val foregroundPackage = try { root?.packageName?.toString().orEmpty() } finally { root?.let { runCatching { it.recycle() } } }
+    if (foregroundPackage in allowedPackages) showSmartReprintOverlay() else removeSmartReprintOverlay()
   }
 
   private fun activeUberWindowRoot(): AccessibilityNodeInfo? {
@@ -418,28 +478,46 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     return null
   }
 
+  private fun activeMerchantWindowRoot(): AccessibilityNodeInfo? {
+    val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+    if (root.packageName?.toString().orEmpty() in allowedPackages) return root
+    runCatching { root.recycle() }
+    return null
+  }
+
   private fun performScanPrintAction() {
-    val root = activeUberWindowRoot()
+    val root = activeMerchantWindowRoot()
     if (root == null) {
-      Toast.makeText(applicationContext, "請先切換至 Uber Eats 訂單畫面", Toast.LENGTH_LONG).show()
+      Toast.makeText(applicationContext, "請先切換至 Uber Eats 或 foodpanda 商家訂單畫面。", Toast.LENGTH_LONG).show()
       return
     }
     try {
+      val platform = platformForPackage(root.packageName?.toString().orEmpty())
+      if (platform == null) {
+        Toast.makeText(applicationContext, "目前前景不是支援的外送商家 App。", Toast.LENGTH_LONG).show()
+        return
+      }
       val lines = mutableListOf<ScreenLine>()
       collect(root, lines, 0)
       lines.sortWith(compareBy<ScreenLine> { it.top }.thenBy { it.left })
-      lines.removeAll { isUberCaptureNoise(it.text) }
+      if (platform == "uber") lines.removeAll { isUberCaptureNoise(it.text) }
       val visibleText = lines.joinToString("\n") { it.text }
-      val cards = findPreparingCards(root, "uber")
+      val cards = findPreparingCards(root, platform)
       if (PREPARING_LIST_PATTERN.containsMatchIn(visibleText) && !HISTORICAL_LIST_PATTERN.containsMatchIn(visibleText)) {
         if (cards.isEmpty()) {
           Toast.makeText(applicationContext, "目前準備中列表沒有可見訂單卡片。", Toast.LENGTH_SHORT).show()
           return
         }
-        scanPrintMode = true
-        skippedOrderIds.clear()
-        autoOpenAttempts.clear()
-        autoOpenLastAttemptAt.clear()
+        cards.forEach { card ->
+          val key = stableCardKey(card)
+          printedOrderIds.remove(key)
+          skippedOrderIds.remove(key)
+          autoOpenAttempts.remove(key)
+          autoOpenLastAttemptAt.remove(key)
+          recentAutomaticClicks.remove(key)
+          readinessSince.remove(key)
+          readinessAlerts.remove(key)?.let { handler.removeCallbacks(it) }
+        }
         captureNotBeforeAt = 0L
         manualOperationPauseUntil = 0L
         resetScan()
@@ -448,38 +526,42 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         capturePending.set(true)
         handler.removeCallbacks(captureRunnable)
         handler.post(captureRunnable)
-        Toast.makeText(applicationContext, "開始掃描尚未列印的 Uber 準備中訂單。", Toast.LENGTH_SHORT).show()
+        val platformName = if (platform == "uber") "Uber Eats" else "foodpanda"
+        Toast.makeText(applicationContext, "開始強制重掃 $platformName 目前準備中列表。", Toast.LENGTH_SHORT).show()
         return
       }
-      if (hasUberBottomAction(lines, UBER_ACCEPT_BUTTON_PATTERN)) {
+      if (platform == "uber" && hasUberBottomAction(lines, UBER_ACCEPT_BUTTON_PATTERN)) {
         Toast.makeText(applicationContext, "訂單尚未接受，為避免誤印，未執行列印。", Toast.LENGTH_LONG).show()
         return
       }
-      val possibleOrderId = findOrderId("uber", lines)
-      val isOrderDetail = possibleOrderId != null && hasAnyDetailCaptureTrigger(lines)
+      val possibleOrderId = findOrderId(platform, lines)
+      val isOrderDetail = possibleOrderId != null && (hasAnyDetailCaptureTrigger(lines) || hasReadableOrderItem(lines))
       if (!isOrderDetail) {
-        Toast.makeText(applicationContext, "請先切換至 Uber Eats 訂單畫面", Toast.LENGTH_LONG).show()
+        Toast.makeText(applicationContext, "請先開啟 Uber Eats 或 foodpanda 的訂單列表或明細。", Toast.LENGTH_LONG).show()
         return
       }
-      val candidate = parse("uber", lines)
-      if (candidate == null || candidate.orderId.isBlank() || !candidate.orderId.equals(possibleOrderId, true) || candidate.items.length() == 0 ||
-        totalItemUnits(candidate.items) <= 0 || candidate.json.optDouble("total", 0.0) <= 0.0 || !hasGrandTotal(lines)) {
-        Toast.makeText(applicationContext, "目前 Uber 明細尚未完整，未送出補印。", Toast.LENGTH_LONG).show()
-        return
-      }
-      candidate.json.put("platform", "uber")
-        .put("historicalReprint", true)
-        .put("reprintFlag", true)
+      val orderId = possibleOrderId ?: return
+      val orderKey = printedOrderKey(platform, orderId)
+      printedOrderIds.remove(orderKey)
+      skippedOrderIds.remove(orderKey)
+      autoOpenAttempts.remove(orderKey)
+      autoOpenLastAttemptAt.remove(orderKey)
+      recentAutomaticClicks.remove(orderKey)
+      resetPreparingListState()
+      resetScan()
       scanPrintMode = false
-      manualCaptureKeepDetail = true
-      if (startManualCapturePrintTask("uber", candidate, true)) {
-        Toast.makeText(applicationContext, "正在原生列印目前 Uber 訂單…", Toast.LENGTH_SHORT).show()
-      } else {
-        Toast.makeText(applicationContext, "目前訂單原生列印未能啟動。", Toast.LENGTH_LONG).show()
-      }
-      manualCaptureKeepDetail = false
+      manualCaptureActive = true
+      manualCaptureKeepDetail = platform == "uber"
+      activeScanOrderId = orderId
+      activeScanPlatform = platform
+      scanStartedAt = android.os.SystemClock.uptimeMillis()
+      capturePending.set(true)
+      handler.removeCallbacks(captureRunnable)
+      handler.post(captureRunnable)
+      Toast.makeText(applicationContext, "正在強制讀取目前 ${if (platform == "uber") "Uber Eats" else "foodpanda"} 明細並送印…", Toast.LENGTH_SHORT).show()
     } catch (error: Exception) {
       Log.w(TAG, "Scan-and-print action failed safely", error)
+      manualCaptureActive = false
       manualCaptureKeepDetail = false
       Toast.makeText(applicationContext, "目前畫面擷取失敗，請確認 Uber 訂單明細。", Toast.LENGTH_LONG).show()
     } finally {
@@ -551,7 +633,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         if (manual) finishManualCapture("請回到 Uber Eats 或 foodpanda 訂單明細畫面後再補印。")
         resetScan(); return
       }
-      if (!manual && !LocalStore(applicationContext).deliveryPlatformEnabled(platform)) { resetScan(); return }
+      if (!manual && !scanPrintMode && !LocalStore(applicationContext).deliveryPlatformEnabled(platform)) { resetScan(); return }
       if (activeScanOrderId.isNotBlank() && android.os.SystemClock.uptimeMillis() - scanLastTouchedAt > scanSessionTimeout(platform)) {
         val keepManualCapture = manualCaptureActive
         resetScan()
@@ -590,7 +672,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       }
       val observedOrderIdForDwell = findOrderId(platform, lines)
       val hasDetailTrigger = hasAnyDetailCaptureTrigger(lines)
-      val visiblePreparingCards = if (platform == "uber") findPreparingCards(root, platform).isNotEmpty() else false
+      val visiblePreparingCards = if (platform == "uber" || scanPrintMode) findPreparingCards(root, platform).isNotEmpty() else false
       val isUberOrderDetail = platform == "uber" && observedOrderIdForDwell != null && hasDetailTrigger &&
         !(PREPARING_LIST_PATTERN.containsMatchIn(visibleText) && visiblePreparingCards)
       if (isUberOrderDetail) {
@@ -627,8 +709,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         val readyTabVisible = platform == "uber" && READY_TAB_PATTERN.containsMatchIn(visibleText)
         val readyTabActive = platform == "uber" && (isReadyTabSelected(root) || (readyTabVisible && preparingIds.isEmpty()))
         if (readyTabActive || historicalTab) { resetScan(); return }
-        if (preparingTab && !historicalTab && isAutoAcceptPreparingList(platform, root, lines, visibleText)) {
-          if (platform == "uber" || isAutoOpenDeliveryDetailsEnabled()) handlePreparingOrderList(root, platform, lines)
+        val manualPreparingList = scanPrintMode && visiblePreparingCards &&
+          !hasAnyDetailCaptureTrigger(lines) && !hasReadableOrderItem(lines)
+        if (preparingTab && !historicalTab && (manualPreparingList || isAutoAcceptPreparingList(platform, root, lines, visibleText))) {
+          if (manualPreparingList || platform == "uber" || isAutoOpenDeliveryDetailsEnabled()) handlePreparingOrderList(root, platform, lines)
           else resetScan()
           return
         }
@@ -687,7 +771,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
             totalItemUnits(timedOutCandidate.items) > 0 && !hasUberBottomAction(scanLines, UBER_ACCEPT_BUTTON_PATTERN)) {
             timedOutCandidate.json.put("detailCaptureTimedOut", true)
             Log.w(TAG, "Uber order $orderId reached the ${detailTimeoutMs}ms read limit; dispatching readable product rows captured so far")
-            persistCompleteOrder(platform, timedOutCandidate, scanLines, manual)
+            persistCompleteOrder(platform, timedOutCandidate, scanLines, manual || scanPrintMode)
           } else {
             Log.w(TAG, "Uber order $orderId reached the ${detailTimeoutMs}ms read limit without readable product rows; cooling down this card")
             skipUberOrderAndReturn(root, orderId)
@@ -699,7 +783,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         if (candidate != null) {
           candidate.json.put("detailCaptureTimedOut", true)
           Log.w(TAG, "Order $orderId reached the ${detailTimeoutMs / 1000}-second detail limit; printing the product rows parsed so far")
-          persistCompleteOrder(platform, candidate, scanLines, manual)
+          persistCompleteOrder(platform, candidate, scanLines, manual || scanPrintMode)
         } else {
           Log.w(TAG, "Order $orderId reached the ${detailTimeoutMs / 1000}-second detail limit without readable product rows; refusing to fabricate a print")
           if (manual) finishManualCapture("明細等待逾時，尚無可辨識商品，未產生假單。")
@@ -720,7 +804,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         candidate.items.length() > 0 && capturedCount > 0 && candidate.amountAvailable &&
         hasGrandTotal(scanLines) && !hasUberBottomAction(scanLines, UBER_ACCEPT_BUTTON_PATTERN)) {
         Log.i(TAG, "Uber order ${orderId.takeLast(5)} has readable product rows and a grand total; immediately dispatching the merged active-window snapshot")
-        persistCompleteOrder(platform, candidate, scanLines, manual)
+        persistCompleteOrder(platform, candidate, scanLines, manual || scanPrintMode)
         resetScan()
         return
       }
@@ -789,7 +873,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         }
         Log.w(TAG, "Order $orderId could not reach its expected item count ($capturedCount/$expectedCount); refusing to print an incomplete order")
       } else {
-        persistCompleteOrder(platform, candidate, scanLines, manualCaptureActive)
+        persistCompleteOrder(platform, candidate, scanLines, manualCaptureActive || scanPrintMode)
       }
     } else {
       val rawSnippet = rawTextSnippet(scanLines)
@@ -1729,8 +1813,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     preparingCardQueue.clear()
     preparingCardQueue.addAll(visibleCards.filter { card ->
       val cardKey = stableCardKey(card)
-        (card.platform != "uber" || !isUberOrderSkipped(card.orderId, now)) && cardKey !in printedOrderIds &&
-        (!store.isDeliveryCaptureKnown(card.platform, card.orderId) ||
+        (scanPrintMode || card.platform != "uber" || !isUberOrderSkipped(card.orderId, now)) && cardKey !in printedOrderIds &&
+        (scanPrintMode || !store.isDeliveryCaptureKnown(card.platform, card.orderId) ||
           store.hasRetryableDeliveryCapture(card.platform, card.orderId))
     })
     if (scanPrintMode && preparingCardQueue.isEmpty()) scanPrintMode = false
@@ -1739,10 +1823,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       scheduleCapture(manualWait)
       return true
     }
-    val canOpen = (platform == "uber" || isAutoOpenDeliveryDetailsEnabled()) &&
+    val canOpen = (scanPrintMode || platform == "uber" || isAutoOpenDeliveryDetailsEnabled()) &&
       now >= manualOperationPauseUntil && activeAutoOpenKey.isBlank()
     if (canOpen) {
-      val retryableCards = preparingCardQueue.filter { !snapshotPrintedRecently(findSnapshotForCard(it)) }
+      val retryableCards = preparingCardQueue.filter { scanPrintMode || !snapshotPrintedRecently(findSnapshotForCard(it)) }
       val firstCard = retryableCards.firstOrNull { card ->
         now - (autoOpenLastAttemptAt[stableCardKey(card)] ?: 0L) >= autoOpenRetryInterval(platform)
       }
