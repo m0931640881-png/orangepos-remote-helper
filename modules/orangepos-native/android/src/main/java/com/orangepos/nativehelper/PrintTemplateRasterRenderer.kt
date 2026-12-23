@@ -141,7 +141,7 @@ internal object PrintTemplateRasterRenderer {
 
   private fun buildLines(kind: String, template: JSONObject, data: JSONObject): List<PrintLine> {
     val lines = mutableListOf<PrintLine>()
-    val dividerRatio = template.optDouble("dividerWidthRatio", if (kind == "kitchen" || kind == "hold") 0.66 else 1.0).toFloat().coerceIn(0.1f, 1f)
+    val dividerRatio = 1.0f
     val blockEntries = mutableListOf<Pair<String, JSONObject>>()
     when (val rawBlocks = template.opt("blocks")) {
       is JSONArray -> for (index in 0 until rawBlocks.length()) rawBlocks.optJSONObject(index)?.let { block ->
@@ -213,11 +213,11 @@ internal object PrintTemplateRasterRenderer {
       if (!enabled("items") && !requiredKitchen) return
       val items = objArray(data.opt("items"))
       val itemsConfig = config("items")
-      val nameSize = fontSize("items", 28f)
+      val nameSize = (fontSize("items", 28f) + 4f).coerceAtMost(64f)
       if (showPrice && items.length() > 0) {
-        rule(0.66f)
-        lines += PrintLine(text = "商品名稱", middleText = "數量", rightText = "金額", size = 14f, bold = false, section = "items")
-        rule(0.66f)
+        rule(1f)
+        lines += PrintLine(text = "商品名稱", middleText = "數量", rightText = "金額", size = 16f, bold = false, section = "items")
+        rule(1f)
       }
       for (i in 0 until items.length()) {
         val item = items.optJSONObject(i) ?: continue
@@ -234,7 +234,7 @@ internal object PrintTemplateRasterRenderer {
           else PrintLine(text = "$itemPrefix$name x$quantity", align = "left", size = nameSize, bold = true, section = "items", itemIndex = i)
         val tokens = choices(item)
         if (tokens.isNotEmpty() && (enabled("customizations") || requiredKitchen)) {
-          val customSize = fontSize("customizations", fontSize("items", 22f)).coerceAtMost(28f)
+          val customSize = (fontSize("customizations", fontSize("items", 22f)) + 4f).coerceAtMost(32f)
           lines += PrintLine(text = "  " + tokens.joinToString("、"), size = customSize, bold = true, keepTokens = template.optString("modifierWrapMode", "whole_token") == "whole_token", section = "items", itemIndex = i)
         }
         if (itemDivider && i < items.length() - 1 && (kind == "kitchen" || kind == "hold")) rule(dividerRatio)
@@ -271,15 +271,16 @@ internal object PrintTemplateRasterRenderer {
           lines += PrintLine(text = data.optString("serviceLabel"), align = "center", size = fontSize("order", 28f), bold = true, section = "order")
           lines += PrintLine(text = "下單時間：${data.optString("createdAt")}", size = fontSize("time", 18f), bold = true, section = "time")
           if (data.optString("pickupTime").isNotBlank()) lines += PrintLine(text = "取餐時間：${data.optString("pickupTime")}", size = fontSize("pickup", 18f), bold = true, section = "pickup")
-          rule(0.66f)
-          lines += PrintLine(text = "商品名稱", rightText = "數量", size = 14f, bold = false, section = "items")
-          rule(0.66f)
+          rule(1f)
+          lines += PrintLine(text = "商品名稱", rightText = "數量", size = 16f, bold = false, section = "items")
+          rule(1f)
           addItems(false)
           if (data.optBoolean("includeTotalQuantity", false)) {
             val quantity = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
             lines += PrintLine(text = "總數量：${quantity.toInt()}", size = fontSize("stats", 24f), bold = true, section = "stats")
           }
-          if (data.optString("note").isNotBlank()) lines += PrintLine(text = "備註：${data.optString("note")}", size = fontSize("note", 24f), bold = true, section = "note")
+          val note = cleanOrderNote(data.optString("note"))
+          if (note.isNotBlank()) lines += PrintLine(text = "備註：$note", size = fontSize("note", 24f), bold = true, section = "note")
           put("footer", data.optString("footerFreeText"), 18f, "center")
         } else {
           put("printer", data.optString("printerName"), 30f, "center", "【")
@@ -290,7 +291,7 @@ internal object PrintTemplateRasterRenderer {
           put("table", data.optString("tableNumber"), 20f, prefix = "桌號：")
           rule()
           addItems(false)
-          put("note", data.optString("note"), 24f, prefix = "備註：")
+          put("note", cleanOrderNote(data.optString("note")), 24f, prefix = "備註：")
           put("footer", data.optString("footerFreeText"), 18f, "center")
         }
       }
@@ -300,7 +301,7 @@ internal object PrintTemplateRasterRenderer {
           lines += PrintLine(text = data.optString("serviceLabel").ifBlank { data.optString("queueNumber") }, align = "center", size = fontSize("order", 46f), bold = true, section = "order")
           val total = data.optDouble("total", 0.0)
           val units = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
-          rule(0.66f)
+          rule(1f)
           lines += PrintLine(text = "應收：${String.format(java.util.Locale.US, "%.0f", total)}", rightText = "總數：${units.toInt()}", size = fontSize("stats", 22f), bold = true, section = "stats")
           lines += PrintLine(text = "時間：${data.optString("createdAt")}", align = "center", size = fontSize("time", 20f), bold = true, section = "time")
         } else {
@@ -359,7 +360,7 @@ internal object PrintTemplateRasterRenderer {
   }
 
   private fun cleanOrderNote(value: String): String = value
-    .replace(Regex("^\\s*【遠端預約】\\s*取餐人：[^；;\\n]*[；;]\\s*電話：[^；;\\n]*[；;]\\s*預計取餐：[^；;\\n]*[；;]\\s*"), "")
+    .replace(Regex("^\\s*【遠端預約】\\s*取餐人\\s*[:：][^；;\\n]*[；;]\\s*(?:電話|聯絡電話)\\s*[:：][^；;\\n]*[；;]\\s*(?:預計取餐|預約取餐)(?:時間)?\\s*[:：][^；;\\n]*[；;]\\s*"), "")
     .replace(Regex("\\bWorker\\s*#\\s*[A-Za-z0-9_-]+\\b", RegexOption.IGNORE_CASE), "")
     .replace(Regex("^[\\s,，;；|｜]+|[\\s,，;；|｜]+$"), "")
     .replace(Regex("\\s{2,}"), " ")

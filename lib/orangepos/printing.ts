@@ -10,7 +10,7 @@ function systemTemplate(kind: RasterTemplateKind): Record<string, unknown> {
     cutMode: "whole_order",
     totalQuantity: true,
     itemDivider: false,
-    dividerWidthRatio: kind === "kitchen" || kind === "hold" ? 0.66 : 1,
+    dividerWidthRatio: 1,
     hideIfEmpty: true,
     modifierWrapMode: "whole_token",
     footerFreeText: "",
@@ -202,7 +202,7 @@ async function useNativeBig5(mode: PrintEngineMode | undefined, text: string) {
 }
 
 function receiptRow(name: string, quantity: string, amount: string, width: number) {
-  const nameWidth = width === 32 ? 15 : 25; const qtyWidth = 6; const amountWidth = width - nameWidth - qtyWidth;
+  const logicalWidth = Math.floor(width / 2); const nameWidth = Math.floor((width === 32 ? 15 : 25) / 2); const qtyWidth = 3; const amountWidth = logicalWidth - nameWidth - qtyWidth;
   const names = wrapReceiptLine(name, nameWidth);
   return names.map((line, index) => `${padColumns(line, nameWidth)}${padColumns(index === 0 ? quantity : "", qtyWidth, "center")}${index === 0 ? padColumns(amount, amountWidth, "right") : " ".repeat(amountWidth)}`);
 }
@@ -239,7 +239,7 @@ function selfOrderReceiptCountRow(units: number, columns: SelfOrderReceiptColumn
 
 function cleanSelfOrderNote(value: string) {
   return value
-    .replace(/^\s*【遠端預約】\s*取餐人：[^；;\n]*[；;]\s*電話：[^；;\n]*[；;]\s*預計取餐：[^；;\n]*[；;]\s*/u, "")
+    .replace(/^\s*【遠端預約】\s*取餐人\s*[:：][^；;\n]*[；;]\s*(?:電話|聯絡電話)\s*[:：][^；;\n]*[；;]\s*(?:預計取餐|預約取餐)(?:時間)?\s*[:：][^；;\n]*[；;]\s*/u, "")
     .replace(/\bWorker\s*#\s*[A-Za-z0-9_-]+\b/gi, "")
     .replace(/^\s*\+[-=]{3,}\+\s*$/gm, "")
     .replace(/\+[-=─]{3,}\+/g, "")
@@ -293,7 +293,7 @@ function selfOrderPickupDescription(order: RemoteOrder) {
 function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeName: string, test = false) {
   const width = printer.paperWidth === 58 ? 32 : 48;
   const largeWidth = Math.floor(width / 2);
-  const divider = "-".repeat(Math.floor(width * 0.66));
+  const divider = "-".repeat(width);
   const visibleNumber = test ? "#001" : visibleOrderNumber(order);
   const serviceLabel = order.serviceMode === "instore_dinein"
     ? `內用  ${String(order.tableNumber || "").trim().replace(/\s*桌\s*$/, "") || "未標桌"}`
@@ -306,7 +306,10 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
   const quantityWidth = width === 32 ? 4 : 6;
   const amountWidth = width === 32 ? 8 : 12;
   const nameWidth = width - quantityWidth - amountWidth;
-  const columns = { nameWidth, quantityWidth, amountWidth };
+  const logicalWidth = Math.floor(width / 2);
+  const itemQuantityWidth = Math.floor(quantityWidth / 2);
+  const itemAmountWidth = Math.min(logicalWidth - itemQuantityWidth - 1, Math.max(Math.floor(amountWidth / 2), ...amounts.map(charColumns)));
+  const itemColumns = { nameWidth: logicalWidth - itemQuantityWidth - itemAmountWidth, quantityWidth: itemQuantityWidth, amountWidth: itemAmountWidth };
   const centerLarge = (value: string) => wrapNativeReceiptLine(value, largeWidth).map((line) => padNativeColumns(line, largeWidth, "center"));
   const lines = ["\u001b@", "\u001b3\x18", "\u001bE\x01", "\u001d!\x11", "\u001ba\x01", ...centerLarge(shop), ...centerLarge(serviceLabel), "\u001d!\x00", "\u001ba\x00", divider];
   const source = order.sourceLabel || ({ qr_remote: "遠端預約", qr: "現場掃碼", online: "線上點餐", wifi_local: "店內 Wi-Fi" } as Record<string, string>)[String(order.source || "")] || String(order.source || "");
@@ -323,16 +326,16 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
     order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? "【追加訂單】" : "",
   ].filter(Boolean);
   for (const entry of info) lines.push(...wrapNativeReceiptLine(entry, width));
-  lines.push(divider, padNativeColumns("商品名稱", nameWidth) + padNativeColumns("數量", quantityWidth, "center") + padNativeColumns("金額", amountWidth, "right"), divider);
+  lines.push(divider, "\u001d!\x10", padNativeColumns("商品名稱", nameWidth) + padNativeColumns("數量", quantityWidth, "center") + padNativeColumns("金額", amountWidth, "right"), "\u001d!\x00", divider);
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
-    const nameLines = wrapNativeReceiptLine(item.name, columns.nameWidth);
-    lines.push("\u001d!\x01", ...nameLines.map((name, row) => padNativeColumns(name, columns.nameWidth) + padNativeColumns(row === 0 ? quantities[index] : "", columns.quantityWidth, "center") + padNativeColumns(row === 0 ? amounts[index] : "", columns.amountWidth, "right")), "\u001d!\x00");
+    const nameLines = wrapNativeReceiptLine(item.name, itemColumns.nameWidth);
+    lines.push("\u001d!\x11", ...nameLines.map((name, row) => padNativeColumns(name, itemColumns.nameWidth) + padNativeColumns(row === 0 ? quantities[index] : "", itemColumns.quantityWidth, "center") + padNativeColumns(row === 0 ? amounts[index] : "", itemColumns.amountWidth, "right")), "\u001d!\x00");
     const options = customizationEntries(item).map((choice) => {
       const amount = choice.price ? ` (${choice.price > 0 ? "+" : ""}${Math.round(choice.price)})` : "";
       return `${choice.group ? `${choice.group}：` : ""}${choice.name}${amount}`;
     });
-    if (options.length) lines.push("\u001d!\x01", ...wrapNativeWholeTokens(options, width - 2).map((line) => `  ${line}`), "\u001d!\x00");
+    if (options.length) lines.push("\u001d!\x11", ...wrapNativeWholeTokens(options, Math.floor(width / 2) - 2).map((line) => `  ${line}`), "\u001d!\x00");
   }
   const total = Math.round(Number(order.total) || 0);
   const units = items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
@@ -370,13 +373,13 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
     ? (order.note || "").replace(/取得協助|get\s+help|help\s+center/gi, "").replace(/[\s；;，,]+$/g, "").trim()
     : isSelfOrder ? cleanSelfOrderNote(order.note || "") : order.note || "";
   const printWidth = isDelivery ? Math.max(1, width - 2) : width;
-  const divider = "-".repeat(printWidth);
+  const divider = "-".repeat(width);
   const number = test ? "001" : visibleOrderNumber(order);
   const time = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
   const selfOrderTime = formatTaipeiDateTime(order.createdAt);
   const selfNumber = test ? "#001" : selfOrderDisplayNumber(order, number);
   const selfOrderTitle = order.serviceMode === "instore_dinein" ? selfNumber : `取餐單號：${selfNumber}`;
-  const selfOrderItemDivider = "-".repeat(Math.max(1, Math.floor(width * 0.66)));
+  const selfOrderItemDivider = "-".repeat(width);
   const selfOrderColumns = isSelfOrder ? selfOrderReceiptColumns(width, (order.items || []).map((item) => String(Math.round((Number(item.unitPrice) || 0) * Math.max(0, Number(item.quantity) || 0))))) : null;
   const customerName = String(order.customerName || order.pickupName || order.name || "").trim();
   const customerPhone = String(order.phone || "").trim();
@@ -391,7 +394,7 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
       ...(customerName ? [`取餐姓名：${customerName}`] : []),
       ...(order.reprintFlag ? ["【補印】"] : []),
       ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
-      "\u001d!\x00", selfOrderItemDivider, selfOrderReceiptHeader(selfOrderColumns!), selfOrderItemDivider]
+      "\u001d!\x00", selfOrderItemDivider, "\u001d!\x10", selfOrderReceiptHeader(selfOrderColumns!), "\u001d!\x00", selfOrderItemDivider]
     : ["\u001b@", ...(isDelivery ? ["\u001dL\x18\x00"] : []), "\u001ba\u0001", "\u001b!\x30", ...wrapReceiptLine(order.serviceMode === "delivery" ? deliveryPlatform : storeName || printer.receiptHeader.trim() || "橘點門市", printWidth / 2),
       ...wrapReceiptLine(order.serviceMode === "delivery" ? `單號：${order.platformOrderId || number}` : `${mode} ${number}`, printWidth / 2),
       "\u001b!\x00", "\u001ba\u0000", "\u001d!\x01", `時間：${time}`,
@@ -408,15 +411,15 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
       : isDelivery ? deliveryReceiptRow(item.name, `x${qty}`, printWidth) : receiptRow(item.name, String(qty), money(lineTotal), width);
     if (isSelfOrder) lines.push("\u001d!\x11", ...itemRows, "\u001d!\x01");
     else if (isDelivery) lines.push(`\u001d!\x11\u001bE\x01${itemRows.join("\n")}\u001bE\x00\u001d!\x01`);
-    else lines.push("\u001d!\x01", ...itemRows, "\u001d!\x01");
+    else lines.push("\u001d!\x11", ...itemRows, "\u001d!\x11");
     for (const choice of customizationEntries(item)) {
       const rawOptionName = choice.name.trim();
       const optionName = isDelivery ? rawOptionName.replace(/^\s*(?:客製化|客製選項)\s*[:：]\s*/, "").trim() : rawOptionName;
       if (!optionName) continue;
       const optionText = `  ${isDelivery ? optionName : `${isSelfOrder ? "+ " : ""}${choice.group ? `${choice.group}：` : ""}${optionName}${choice.price ? ` (+${isSelfOrder ? String(Math.round(choice.price)) : money(choice.price)})` : ""}`}`;
-      if (isSelfOrder) lines.push("\u001d!\x01", ...wrapReceiptLine(optionText, width), "\u001d!\x01");
+      if (isSelfOrder) lines.push("\u001d!\x11", ...wrapReceiptLine(optionText, Math.max(1, Math.floor(width / 2) - 2)), "\u001d!\x11");
       else if (isDelivery) lines.push(`\u001d!\x01${wrapReceiptLine(optionText, printWidth).join("\n")}\u001d!\x01`);
-      else lines.push("\u001d!\x01", ...wrapReceiptLine(optionText, width), "\u001d!\x01");
+      else lines.push("\u001d!\x11", ...wrapReceiptLine(optionText, Math.max(1, Math.floor(width / 2) - 2)), "\u001d!\x11");
     }
   }
   const units = (order.items || []).reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
@@ -629,7 +632,10 @@ function nativeKitchenText(order: RemoteOrder, profile: PrinterProfile, storeNam
   const width = profile.paperWidth === 58 ? 32 : 48;
   const qtyWidth = width === 32 ? 4 : 6;
   const nameWidth = width - qtyWidth;
-  const divider = "-".repeat(Math.floor(width * 0.66));
+  const itemWidth = Math.floor(width / 2);
+  const itemQtyWidth = Math.max(1, Math.floor(qtyWidth / 2));
+  const itemNameWidth = Math.max(1, itemWidth - itemQtyWidth);
+  const divider = "-".repeat(width);
   const number = visibleOrderNumber(order);
   const modeLine = orderServiceLabel(order, number);
   const lines = ["\u001b@", "\u001b3\x18", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11", ...wrapNativeReceiptLine(`【${profile.printerName || "廚房"}】`, Math.floor(width / 2)).map((line) => padNativeColumns(line, Math.floor(width / 2), "center")), "\u001d!\x00", "\u001d!\x01", ...wrapNativeReceiptLine(modeLine, width), "\u001d!\x00", "\u001ba\x00"];
@@ -640,10 +646,10 @@ function nativeKitchenText(order: RemoteOrder, profile: PrinterProfile, storeNam
   for (const item of order.items || []) {
     const quantity = Math.max(0, Number(item.quantity) || 0);
     totalQuantity += quantity;
-    const nameLines = wrapNativeReceiptLine(item.name, nameWidth);
-    lines.push("\u001d!\x01", ...nameLines.map((line, index) => padNativeColumns(line, nameWidth) + padNativeColumns(index === 0 ? String(quantity) : "", qtyWidth, "right")), "\u001d!\x00");
+    const nameLines = wrapNativeReceiptLine(item.name, itemNameWidth);
+    lines.push("\u001d!\x11", ...nameLines.map((line, index) => padNativeColumns(line, itemNameWidth) + padNativeColumns(index === 0 ? String(quantity) : "", itemQtyWidth, "right")), "\u001d!\x00");
     const choices = customizationEntries(item).map((entry) => entry.name);
-    if (choices.length) lines.push("\u001d!\x01", ...wrapNativeWholeTokens(choices, width - 2).map((line) => `  ${line}`), "\u001d!\x00");
+    if (choices.length) lines.push("\u001d!\x11", ...wrapNativeWholeTokens(choices, itemWidth - 2).map((line) => `  ${line}`), "\u001d!\x00");
   }
   lines.push(divider, "\u001d!\x01", `總數量：${totalQuantity}`, "\u001d!\x00");
   const note = cleanSelfOrderNote(order.note || "");
@@ -664,7 +670,7 @@ function nativeCallNumberText(number: string, order: RemoteOrder, storeName: str
   const total = Math.round(Number(order.total) || 0);
   const units = items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
   const time = formatTaipeiDateTime(order.createdAt);
-  const divider = "-".repeat(Math.floor(width * 0.66));
+  const divider = "-".repeat(width);
   const lines = [
     "\u001b@", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11",
     ...wrapNativeReceiptLine(storeName || "橘點門市", half).map((line) => padNativeColumns(line, half, "center")),
@@ -684,14 +690,14 @@ function nativeHoldText(document: Record<string, unknown>, paperWidth: number) {
   const number = String(document.orderNumber || document.holdNumber || document.id || "");
   const lines = ["\u001b@", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11", ...wrapNativeReceiptLine(String(document.storeName || "橘點門市"), Math.floor(width / 2)).map((line) => padNativeColumns(line, Math.floor(width / 2), "center")), "\u001d!\x00", "\u001d!\x01", ...wrapNativeReceiptLine(`掛單：${number}`, width), "\u001d!\x00"];
   if (document.createdAt) lines.push(...wrapNativeReceiptLine(`時間：${String(document.createdAt)}`, width));
-  lines.push("-".repeat(Math.floor(width * 0.66)));
+  lines.push("-".repeat(width));
   let totalQuantity = 0;
   for (const item of items) {
     const quantity = Math.max(0, Number(item.quantity) || 0);
     totalQuantity += quantity;
     lines.push(...wrapNativeReceiptLine(`${String(item.name || "")} ${quantity}`, width));
   }
-  lines.push("-".repeat(Math.floor(width * 0.66)), "\u001d!\x01", `總數量：${totalQuantity}`, "\u001d!\x00");
+  lines.push("-".repeat(width), "\u001d!\x01", `總數量：${totalQuantity}`, "\u001d!\x00");
   if (String(document.note || "").trim()) lines.push(...wrapNativeReceiptLine(`備註：${String(document.note).trim()}`, width));
   lines.push("\u001d!\x00", "\n\n\n");
   return lines.join("\n") + "\n";
