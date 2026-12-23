@@ -279,7 +279,7 @@ internal object SafSync {
         val optionId = option.optString("id").trim(); val optionName = option.optString("name").trim()
         val rawPrice = option.opt("price")
         val price = (rawPrice as? Number)?.toDouble() ?: return null
-        if (optionId.isBlank() || optionId.length > 200 || optionName.isBlank() || !optionIds.add(optionId) || !price.isFinite() || price < 0 || price > 100_000_000 || price % 1.0 != 0.0) return null
+        if (optionId.isBlank() || optionId.length > 200 || optionName.isBlank() || !optionIds.add(optionId) || !price.isFinite() || price < -100_000_000 || price > 100_000_000 || price % 1.0 != 0.0) return null
         options.put(JSONObject().put("id", optionId).put("name", optionName).put("price", price.toLong()))
       }
       val canonical = JSONObject().put("id", id).put("name", name).put("required", group.optBoolean("required"))
