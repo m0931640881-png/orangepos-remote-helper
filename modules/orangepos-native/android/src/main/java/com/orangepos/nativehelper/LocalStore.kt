@@ -779,6 +779,7 @@ internal class LocalStore(private val context: Context) {
     (0 until all.length()).count { index ->
       val order = all.optJSONObject(index) ?: return@count false
       if (order.optBoolean("reprintFlag", false)) return@count false
+      if (order.optString("status") in setOf("rejected", "cancelled", "canceled", "voided", "void")) return@count false
       val createdAt = order.optString("createdAt", "")
       runCatching { java.time.Instant.parse(createdAt).atZone(ZoneId.of("Asia/Taipei")).toLocalDate() == today }.getOrDefault(false)
     }
@@ -789,7 +790,7 @@ internal class LocalStore(private val context: Context) {
     for (index in 0 until all.length()) {
       val order = all.optJSONObject(index) ?: continue
       if (order.optBoolean("reprintFlag", false)) continue
-      if (order.optString("status") in setOf("rejected", "cancelled", "canceled")) continue
+      if (order.optString("status") in setOf("rejected", "cancelled", "canceled", "voided", "void")) continue
       val createdAt = runCatching { java.time.Instant.parse(order.optString("createdAt")) }.getOrNull() ?: continue
       if (createdAt.atZone(ZoneId.of("Asia/Taipei")).toLocalDate() != today) continue
       total += order.optDouble("total", order.optDouble("amount", 0.0))

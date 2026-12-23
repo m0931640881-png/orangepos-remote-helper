@@ -19,7 +19,7 @@ import {
 import type { DeliveryReport, EngineerConfig, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterPurpose, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
-import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printPrinterTemplateTest, printTemplateRaster, printerTarget } from "@/lib/orangepos/printing";
+import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printPrinterTemplateTest, printTemplateRaster, printVoidKitchenNotification, printerTarget } from "@/lib/orangepos/printing";
 import { summarizeTodayOrders, type DailyOperationsSummary } from "@/lib/orangepos/daily-report";
 import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
@@ -32,7 +32,7 @@ const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
-const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.11";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.12";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
@@ -1018,7 +1018,8 @@ export default function HomeScreen() {
       };
       const results = await printPrinterTemplateTest(testProfile, storeName || "橘點門市");
       const failed = results.find((item) => !item.success);
-      setPrinterStatus(failed ? `光柵標籤測試失敗：${failed.error || "傳輸失敗"}` : "HQ 標籤光柵版模測試資料已送出；請確認實際出紙與標籤尺寸。 ");
+      const warning = results.find((item) => item.warning)?.warning;
+      setPrinterStatus(failed ? `光柵標籤測試失敗：${failed.error || "傳輸失敗"}${warning ? `；${warning}` : ""}` : warning ? `${warning} 請確認標籤實際出紙與尺寸。` : "HQ／系統預設標籤光柵測試資料已送出；請確認實際出紙與標籤尺寸。 ");
     } catch (error) { setPrinterStatus(`光柵標籤測試失敗：${errorText(error)}`); }
     finally { labelPrintInProgress.current = false; setIsPrintingLabel(false); }
   };
@@ -1027,7 +1028,8 @@ export default function HomeScreen() {
     try {
       const results = await printPrinterTemplateTest(profile, storeName || "橘點門市");
       const failed = results.find((result) => !result.success);
-      setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}` : `${profile.id} HQ 光柵版模測試資料已送出；請確認實際出紙。`);
+      const warning = results.find((result) => result.warning)?.warning;
+      setPrinterStatus(failed ? `${profile.id} 測試列印失敗：${failed.error || "傳輸失敗"}${warning ? `；${warning}` : ""}` : warning ? `${profile.id}：${warning}` : `${profile.id} HQ／系統預設光柵版模測試資料已送出；請確認實際出紙。`);
     } catch (error) { setPrinterStatus(`${profile.id} 測試列印失敗：${errorText(error)}`); }
   };
 
@@ -1189,7 +1191,7 @@ export default function HomeScreen() {
     setLicenseFeedback(next.licensed ? "永久授權已啟用。" : next.valid ? "授權碼不符合，仍可使用目前試用期限。" : "授權碼不符合，請聯絡客服人員。");
   };
 
-  const performReprint = async (order: RemoteOrder, kind: "receipt" | "label") => {
+  const performReprint = async (order: RemoteOrder, kind: "receipt" | "kitchen" | "callNumber" | "label") => {
     try {
       let sourceOrder = order;
       if (order.serviceMode === "delivery") {
@@ -1204,7 +1206,8 @@ export default function HomeScreen() {
       const result = await printConfiguredOrder(sourceOrder, printerSettings, storeName || "橘點門市", 1, kind);
       const failed = result.allResults.find((item) => !item.success);
       if (failed) await keepForReprint(sourceOrder, printerSettings, storeName || "橘點門市", failed.error || "歷史補印傳輸失敗");
-      setPrinterStatus(failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${kind === "receipt" ? "收據" : "商品標籤"}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : "此單沒有啟用標籤的商品，沒有可列印的標籤。 ");
+      const names = { receipt: "收據", kitchen: "廚房單", callNumber: "叫號單", label: "商品標籤" };
+      setPrinterStatus(failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${names[kind]}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : kind === "label" ? "此單沒有啟用標籤的商品，沒有可列印的標籤。" : `沒有可送印的${names[kind]}，請確認已啟用對應出單機與商品分類。`);
       if (failed) Alert.alert("補印失敗", failed.error || "印表機傳輸失敗");
     } catch (error) { Alert.alert("補印失敗", errorText(error)); }
   };
@@ -1217,14 +1220,40 @@ export default function HomeScreen() {
     Alert.alert("選擇補印內容", `訂單牌號 ${visibleOrderNumber(order)}`, [
     { text: "取消", style: "cancel" },
     { text: "收據", onPress: () => void performReprint(order, "receipt") },
+    { text: "廚房單", onPress: () => void performReprint(order, "kitchen") },
+    { text: "叫號單", onPress: () => void performReprint(order, "callNumber") },
     { text: "商品標籤", onPress: () => void performReprint(order, "label") },
     ]);
   };
 
-  const deleteOrder = (order: RemoteOrder) => Alert.alert("刪除此訂單？", `牌號 ${visibleOrderNumber(order)} 將標記為作廢，並從有效銷售統計排除。`, [
-    { text: "取消", style: "cancel" },
-    { text: "刪除／作廢", style: "destructive", onPress: () => void changeOrderStatus(order.id, "cancelled") },
-  ]);
+  const reverseCheckout = (order: RemoteOrder) => {
+    const extended = order as RemoteOrder & { invoiceNo?: string; invoice?: { invoiceNumber?: string } };
+    const invoiceNumber = String(order.invoiceNumber || extended.invoiceNo || extended.invoice?.invoiceNumber || "").trim();
+    const invoicePrompt = invoiceNumber ? `\n\n此單有電子發票 ${invoiceNumber}，確認後會呼叫既有 ECPay／AMEGO 作廢接口。` : "\n\n若此單已開立電子發票，系統會依本機發票 ledger 呼叫既有作廢接口。";
+    Alert.alert("確認反結帳？", `訂單 ${visibleOrderNumber(order)} 將標記為已作廢、從有效營收與單數排除，並通知廚房停止製作。${invoicePrompt}`, [
+      { text: "返回", style: "cancel" },
+      { text: "確認反結帳", style: "destructive", onPress: () => void (async () => {
+        try {
+          const result = await (await loadNativeBridge()).setOrderStatus(order.id, "cancelled");
+          if (!result.ok) throw new Error(result.error || "訂單狀態更新失敗");
+          const noticeResults = await printVoidKitchenNotification(order, printerSettings, storeName || "橘點門市");
+          const printFailure = noticeResults.find((item) => !item.success);
+          await refresh();
+          const invoiceVoid = result.invoiceVoid;
+          const invoiceVoidFailed = invoiceVoid?.ok === false || ["void_unknown", "void_failed"].includes(String(invoiceVoid?.invoiceStatus || ""));
+          if (invoiceVoidFailed) {
+            Alert.alert("訂單已作廢；發票作廢未確認", `${invoiceVoid?.error || "供應商未確認作廢結果。"}\n請勿盲目重送，請向電子發票平台查詢，並由人工開立折讓單。`);
+          } else if (printFailure) {
+            Alert.alert("訂單已反結帳", `營收與有效單數已排除。廚房作廢通知列印失敗：${printFailure.error || "傳輸失敗"}`);
+          } else if (!noticeResults.length) {
+            Alert.alert("訂單已反結帳", "營收與有效單數已排除；未找到已啟用且有對應商品的廚房出單機，請立即口頭通知廚房。 ");
+          } else {
+            Alert.alert("反結帳完成", invoiceVoid?.invoiceStatus === "voided" ? "訂單已作廢，營收與有效單數已排除，發票已作廢，廚房作廢通知已送出。" : "訂單已作廢，營收與有效單數已排除，廚房作廢通知已送出。請確認實際出紙。");
+          }
+        } catch (error) { Alert.alert("反結帳失敗", errorText(error)); }
+      })() },
+    ]);
+  };
 
   const loadDeliveryReport = async () => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(deliveryReportFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(deliveryReportTo)) {
@@ -1581,7 +1610,7 @@ export default function HomeScreen() {
         }} />
         <FixedLinksCard status={tunnelReportStatus} message={tunnelReportMessage} reconnecting={tunnelReconnectBusy} onReconnect={() => void reconnectTunnel()} />
         <View style={styles.sectionHeading}><Text style={styles.sectionTitle}>{operationMode === "dual" ? "已轉發至主機・今日訂單明細" : "今日訂單明細"}</Text>{pendingCount ? <View style={styles.badge}><Text style={styles.badgeText}>待確認 {pendingCount}</Text></View> : null}</View>
-        {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onNotify={() => void changeOrderStatus(order.id, "ready")} onDelete={() => deleteOrder(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
+        {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onNotify={() => void changeOrderStatus(order.id, "ready")} onReverse={() => reverseCheckout(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
         <Text style={styles.footer}>橘點遠端接單助手 v{APP_VERSION}・Build {APP_BUILD_NUMBER}・編譯 {APP_BUILD_TIME_TAIPEI}（台北）</Text>
       </ScrollView>
       <Modal visible={showEngineerAuth} transparent animationType="fade" onRequestClose={() => setShowEngineerAuth(false)}>
@@ -1732,7 +1761,7 @@ function FixedLinksCard(props: {
 
 function HistoryOrder(props: {
   order: RemoteOrder; singleMode: boolean;
-  onNotify: () => void; onDelete: () => void; onReprint: () => void; onAccept: () => void; onReject: () => void;
+  onNotify: () => void; onReverse: () => void; onReprint: () => void; onAccept: () => void; onReject: () => void;
 }) {
   const { order } = props;
   const ready = order.status === "ready";
@@ -1756,7 +1785,8 @@ function HistoryOrder(props: {
         </View>;
       })}</View>
       <View style={extraStyles.historyTotalRow}><Text style={extraStyles.historyTotalLabel}>合計</Text><Text style={extraStyles.historyTotalValue}>{money(order.total)}</Text></View>
-      <Text style={[styles.historyStatus, cancelled ? extraStyles.cancelledStatus : ready ? styles.readyStatus : pending ? extraStyles.pendingStatus : styles.preparingStatus]}>{cancelled ? "已作廢／取消" : ready ? "綠燈可取餐" : pending ? "待確認・尚未列印" : "製作中・已接單"}</Text>
+      <Text style={[styles.historyStatus, cancelled ? extraStyles.cancelledStatus : ready ? styles.readyStatus : pending ? extraStyles.pendingStatus : styles.preparingStatus]}>{cancelled ? "已反結帳（已作廢）" : ready ? "綠燈可取餐" : pending ? "待確認・尚未列印" : "製作中・已接單"}</Text>
+      {order.invoiceStatus === "voided" ? <Text style={extraStyles.cancelledStatus}>發票已作廢</Text> : order.invoiceError ? <Text style={extraStyles.cancelledStatus}>發票作廢未確認：{order.invoiceError}</Text> : null}
       {pending ? <View style={extraStyles.pendingActions}>
         <Pressable accessibilityRole="button" style={extraStyles.acceptPendingButton} onPress={props.onAccept}><Text style={extraStyles.acceptPendingText}>確認接單並出單</Text></Pressable>
         <Pressable accessibilityRole="button" style={extraStyles.rejectPendingButton} onPress={props.onReject}><Text style={extraStyles.rejectPendingText}>拒絕／取消</Text></Pressable>
@@ -1764,7 +1794,7 @@ function HistoryOrder(props: {
       {props.singleMode && !pending ? <View style={extraStyles.orderActionRow}>
         {!cancelled ? <Pressable style={extraStyles.orderActionPrimary} onPress={props.onNotify}><Text style={extraStyles.orderActionPrimaryText}>通知客人取餐</Text></Pressable> : null}
         {!cancelled ? <Pressable style={extraStyles.orderActionSecondary} onPress={props.onReprint}><Text style={extraStyles.orderActionText}>補單</Text></Pressable> : null}
-        {!cancelled ? <Pressable style={extraStyles.orderActionDanger} onPress={props.onDelete}><Text style={extraStyles.orderActionDangerText}>刪除</Text></Pressable> : null}
+        {!cancelled ? <Pressable accessibilityRole="button" style={extraStyles.orderActionDanger} onPress={props.onReverse}><Text style={extraStyles.orderActionDangerText}>反結帳</Text></Pressable> : null}
       </View> : null}
     </View>
   </View>;

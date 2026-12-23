@@ -58,6 +58,9 @@ export type RemoteOrder = {
   units?: number;
   totalEstimated?: boolean;
   amountAvailable?: boolean;
+  invoiceNumber?: string;
+  invoiceStatus?: string;
+  invoiceError?: string;
   capturedText?: string;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[];
 };
@@ -203,7 +206,7 @@ type NativeOrangePOS = {
   markReprintPrintSubmitted(id: string): boolean;
   acceptOrder(id: string): boolean;
   rejectOrder(id: string, blockPhone: boolean): boolean;
-  setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">): { ok: boolean; order?: RemoteOrder; error?: string };
+  setOrderStatus(id: string, status: Exclude<OrderStatus, "pending">): { ok: boolean; order?: RemoteOrder; error?: string; invoiceVoid?: { ok?: boolean; invoiceStatus?: string; error?: string } };
   pickSharedFolder(): FolderPickerResult;
   pickUsbBackupFolder(): FolderPickerResult;
   exportBackupToUsb(): BackupResult;

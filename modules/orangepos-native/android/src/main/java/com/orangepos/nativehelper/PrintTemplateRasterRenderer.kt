@@ -13,6 +13,7 @@ import kotlin.math.max
 internal object PrintTemplateRasterRenderer {
   private data class PrintLine(
     val text: String = "",
+    val middleText: String = "",
     val rightText: String = "",
     val align: String = "left",
     val size: Float = 22f,
@@ -68,6 +69,11 @@ internal object PrintTemplateRasterRenderer {
     for (line in lines) {
       if (line.ruleRatio > 0f) {
         expanded += line.copy(text = "", rightText = "", size = max(8f, line.size))
+      } else if (line.middleText.isNotEmpty()) {
+        val middleWidth = textPaint(line.size, line.bold).measureText(line.middleText)
+        val rightWidth = textPaint(line.size, line.bold).measureText(line.rightText)
+        val leftLines = wrapText(line.text, minOf(contentWidth * 0.60f, contentWidth - middleWidth - rightWidth - 24f), line.size, line.bold, false)
+        leftLines.forEachIndexed { index, value -> expanded += line.copy(text = value, middleText = if (index == 0) line.middleText else "", rightText = if (index == 0) line.rightText else "") }
       } else if (line.rightText.isNotEmpty()) {
         val rightWidth = textPaint(line.size, line.bold).measureText(line.rightText)
         val leftLines = wrapText(line.text, contentWidth - rightWidth - 12f, line.size, line.bold, false)
@@ -108,6 +114,11 @@ internal object PrintTemplateRasterRenderer {
         else -> margin
       }
       if (line.text.isNotEmpty()) canvas.drawText(line.text, left.coerceAtLeast(0f), baseline, paint)
+      if (line.middleText.isNotEmpty()) {
+        val middlePaint = textPaint(line.size, line.bold)
+        val middleCenter = margin + contentWidth * 0.70f
+        canvas.drawText(line.middleText, (middleCenter - middlePaint.measureText(line.middleText) / 2f).coerceAtLeast(0f), baseline, middlePaint)
+      }
       if (line.rightText.isNotEmpty()) {
         val rightPaint = textPaint(line.size, line.bold)
         canvas.drawText(line.rightText, (width - margin - rightPaint.measureText(line.rightText)).coerceAtLeast(0f), baseline, rightPaint)
@@ -115,7 +126,7 @@ internal object PrintTemplateRasterRenderer {
       y += max(lineHeight(line.size), (line.size * 1.25f).toInt()).toFloat()
     }
 
-    val gsBytes = toGsV0(bitmap)
+    val gsBytes = toGsV0(bitmap, normalizedKind != "label")
     bitmap.recycle()
     require(gsBytes.size <= 4 * 1024 * 1024) { "版模點陣資料超過 4 MiB 上限。" }
     return gsBytes
@@ -195,6 +206,11 @@ internal object PrintTemplateRasterRenderer {
       val items = objArray(data.opt("items"))
       val itemsConfig = config("items")
       val nameSize = fontSize("items", 28f)
+      if (showPrice && items.length() > 0) {
+        rule(0.66f)
+        lines += PrintLine(text = "商品名稱", middleText = "數量", rightText = "金額", size = 14f, bold = false, section = "items")
+        rule(0.66f)
+      }
       for (i in 0 until items.length()) {
         val item = items.optJSONObject(i) ?: continue
         val name = item.optString("name").trim()
@@ -205,7 +221,8 @@ internal object PrintTemplateRasterRenderer {
           if (price == 0.0 && itemsConfig?.optBoolean("hideIfEmpty", false) == true) "" else String.format(java.util.Locale.US, "%.0f", price)
         } else ""
         val itemPrefix = item.optString("prefix")
-        lines += PrintLine(text = "$itemPrefix$name x$quantity", rightText = amount, align = "left", size = nameSize, bold = true, section = "items")
+        lines += if (showPrice) PrintLine(text = "$itemPrefix$name", middleText = quantity, rightText = amount, align = "left", size = nameSize, bold = true, section = "items")
+          else PrintLine(text = "$itemPrefix$name x$quantity", align = "left", size = nameSize, bold = true, section = "items")
         val tokens = choices(item)
         if (tokens.isNotEmpty() && enabled("customizations")) {
           val customSize = fontSize("customizations", fontSize("items", 22f)).coerceAtMost(28f)
@@ -233,13 +250,13 @@ internal object PrintTemplateRasterRenderer {
         if (enabled("stats")) {
           val total = data.optDouble("total", 0.0)
           val units = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
-          val countText = if (template.optBoolean("totalQuantity", true)) "總數  ${units.toInt()}" else ""
-          lines += PrintLine(text = "應收  ${String.format(java.util.Locale.US, "%.0f", total)}", rightText = countText, size = fontSize("stats", 24f), bold = true, section = "stats")
+          val countText = if (template.optBoolean("totalQuantity", true)) "總數：${units.toInt()}" else ""
+          lines += PrintLine(text = "應收：${String.format(java.util.Locale.US, "%.0f", total)}", rightText = countText, size = fontSize("stats", 24f), bold = true, section = "stats")
           val paid = data.optDouble("paid", total)
           val change = data.optDouble("change", max(0.0, paid - total))
           lines += PrintLine(text = "實收  ${String.format(java.util.Locale.US, "%.0f", paid)}", rightText = "找零  ${String.format(java.util.Locale.US, "%.0f", change)}", size = fontSize("stats", 20f), bold = true, section = "stats")
         }
-        put("note", data.optString("note"), 28f, prefix = "備註：")
+        put("note", cleanOrderNote(data.optString("note")), 28f, prefix = "備註：")
         put("footer", data.optString("footerFreeText"), 20f, "center")
       }
       "kitchen", "hold" -> {
@@ -299,6 +316,11 @@ internal object PrintTemplateRasterRenderer {
 
   private fun lineHeight(size: Float) = (size * 1.35f).toInt().coerceAtLeast(18)
 
+  private fun cleanOrderNote(value: String): String = value
+    .replace(Regex("^\\s*【遠端預約】\\s*取餐人：[^；;\\n]*[；;]\\s*電話：[^；;\\n]*[；;]\\s*預計取餐：[^；;\\n]*[；;]\\s*"), "")
+    .replace(Regex("\\bWorker\\s*#\\s*[A-Za-z0-9_-]+\\b", RegexOption.IGNORE_CASE), "")
+    .trim()
+
   private fun wrapText(text: String, maxWidth: Float, size: Float, bold: Boolean, keepTokens: Boolean): List<String> {
     if (text.isEmpty()) return listOf("")
     val paint = textPaint(size, bold)
@@ -334,7 +356,7 @@ internal object PrintTemplateRasterRenderer {
     return result
   }
 
-  private fun toGsV0(bitmap: Bitmap): ByteArray {
+  private fun toGsV0(bitmap: Bitmap, feedBeforeCut: Boolean): ByteArray {
     val width = bitmap.width
     val height = bitmap.height
     val bytesPerRow = (width + 7) / 8
@@ -350,9 +372,17 @@ internal object PrintTemplateRasterRenderer {
       }
     }
     val widthBytes = bytesPerRow
-    val output = ByteArrayOutputStream(packed.size + 8)
-    output.write(byteArrayOf(0x1D, 0x76, 0x30, 0x00, (widthBytes and 0xFF).toByte(), ((widthBytes shr 8) and 0xFF).toByte(), (height and 0xFF).toByte(), ((height shr 8) and 0xFF).toByte()))
-    output.write(packed)
+    val bandHeight = 32
+    val bandCount = (height + bandHeight - 1) / bandHeight
+    val output = ByteArrayOutputStream(packed.size + bandCount * 8 + if (feedBeforeCut) 3 else 0)
+    var startY = 0
+    while (startY < height) {
+      val rows = minOf(bandHeight, height - startY)
+      output.write(byteArrayOf(0x1D, 0x76, 0x30, 0x00, (widthBytes and 0xFF).toByte(), ((widthBytes shr 8) and 0xFF).toByte(), (rows and 0xFF).toByte(), ((rows shr 8) and 0xFF).toByte()))
+      output.write(packed, startY * bytesPerRow, rows * bytesPerRow)
+      startY += rows
+    }
+    if (feedBeforeCut) output.write(byteArrayOf(0x1B, 0x64, 0x05))
     return output.toByteArray()
   }
 }

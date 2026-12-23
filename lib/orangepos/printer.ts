@@ -24,7 +24,7 @@ export type PrinterDevice = {
 };
 
 type PrinterJob = { id: string; payload?: string; payloadBase64?: string; profile: PrinterTarget };
-export type PrinterResult = { id: string; success: boolean; bytesWritten?: number; error?: string };
+export type PrinterResult = { id: string; success: boolean; bytesWritten?: number; error?: string; warning?: string };
 type PrinterModule = {
   getPairedBluetoothDevices(): Promise<{ devices: PrinterDevice[]; bluetoothEnabled?: boolean }>;
   scanUsbDevices(): Promise<{ devices: PrinterDevice[] }>;
