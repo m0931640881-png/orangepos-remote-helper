@@ -220,6 +220,7 @@ internal class LocalHttpServer(private val context: Context) {
       when (req.path) {
         "/api/lan/menu-sync" -> if (req.method == "GET") return json(200, SafSync.canonicalMenu(store.menu(), "pos") ?: JSONObject())
         "/api/hq/config" -> if (req.method == "GET") return json(200, store.hqStatus()) else if (req.method == "POST") return updateHqSettings(req)
+        "/api/hq/print-template" -> if (req.method == "POST") return updateHqPrintTemplates(req)
         "/api/hq/menu" -> if (req.method == "GET") {
           if (store.operationMode() == "dual") runCatching { SafSync.importMenuIfPresent(context, force = true) }
             .onFailure { Log.w(TAG, "menu refresh before HQ editor response failed", it) }
@@ -436,10 +437,20 @@ internal class LocalHttpServer(private val context: Context) {
   private fun updateHqMenu(req: Request): Response {
     val body = parseBody(req) ?: return error(400, "invalid_json")
     if (!body.has("categories") || body.optJSONArray("categories") == null) return error(400, "categories_required")
+    val printTemplates = if (body.has("printTemplates")) {
+      body.optJSONObject("printTemplates") ?: return error(400, "invalid_print_templates")
+    } else null
+    if (printTemplates != null) {
+      val templateError = validatePrintTemplates(printTemplates)
+      if (templateError != null) return error(400, templateError)
+    }
     val exported = SafSync.menuSyncPayload(body, store.settings(), store.menu())
       ?: return error(400, "invalid_menu")
     if (store.operationMode() == "single") {
       if (!store.saveMenuVersioned(exported, "hq_lan", "local_only", "HQ 本機")) return error(409, "stale_menu_version")
+      printTemplates?.let { templates ->
+        persistPrintTemplates(templates)?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
+      }
       return json(200, JSONObject().put("ok", true).put("saved", true).put("menu", exported))
     }
     var sentByLan = false
@@ -453,10 +464,44 @@ internal class LocalHttpServer(private val context: Context) {
     }
     if (!store.saveMenuVersioned(exported, if (sentByLan) "hq_lan" else "hq_saf", "pending_host_confirmation",
         if (sentByLan) "LAN" else "SAF", syncedAtMs = System.currentTimeMillis())) return error(409, "stale_menu_version")
+    printTemplates?.let { templates ->
+      persistPrintTemplates(templates)?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
+    }
     return json(200, JSONObject().put("saved", true).put("lanSent", sentByLan)
       .put("sharedFolderSaved", savedFile != null).put("sharedFolderFile", savedFile ?: "")
       .put("menuVersion", exported.optLong("updatedAt")).put("menu", exported))
   }
+
+  private fun updateHqPrintTemplates(req: Request): Response {
+    val body = parseBody(req) ?: return error(400, "invalid_json")
+    val templates = if (body.has("printTemplates")) {
+      body.optJSONObject("printTemplates") ?: return error(400, "invalid_print_templates")
+    } else body
+    validatePrintTemplates(templates)?.let { return error(400, it) }
+    val persistenceError = persistPrintTemplates(templates)
+    if (persistenceError != null) {
+      return json(409, JSONObject().put("ok", false).put("savedLocally", persistenceError != "print_templates_local_save_failed")
+        .put("sharedFolderSaved", false).put("error", persistenceError))
+    }
+    return json(200, JSONObject().put("ok", true).put("saved", true)
+      .put("sharedFolderSaved", true).put("sharedFolderFile", "print_templates.json"))
+  }
+
+  private fun validatePrintTemplates(templates: JSONObject): String? {
+    val supported = setOf("receipt", "hold", "kitchen", "callNumber", "label")
+    val keys = templates.keys().asSequence().toList()
+    if (keys.none { it in supported }) return "print_templates_required"
+    for (key in supported) {
+      if (templates.has(key) && templates.optJSONObject(key) == null) return "invalid_print_template_$key"
+    }
+    return null
+  }
+
+  private fun persistPrintTemplates(templates: JSONObject): String? {
+    if (!store.savePrintTemplates(JSONObject(templates.toString()))) return "print_templates_local_save_failed"
+    return SafSync.writePrintTemplates(context, templates)
+  }
+
   private fun updateHqSettings(req: Request): Response {
     val body = parseBody(req) ?: return error(400, "invalid_json")
     val merged = store.settings()

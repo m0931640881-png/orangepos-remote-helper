@@ -540,6 +540,24 @@ internal object SafSync {
     }
   }
 
+  fun writePrintTemplates(context: Context, templates: JSONObject): String? {
+    return try {
+      val bytes = (templates.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
+      if (bytes.size > MAX_MENU_BYTES) return "print_templates_too_large"
+      val root = folder(context) ?: return "shared_folder_permission_unavailable"
+      if (!root.canWrite()) return "shared_folder_read_only"
+      val matches = root.listFiles().filter { it.name == "print_templates.json" }
+      if (matches.size > 1) return "print_templates_duplicate_files"
+      val existing = matches.singleOrNull()
+      if (existing != null && !existing.isFile) return "print_templates_invalid_file"
+      if (!atomicSafWrite(context, root, "print_templates.json", bytes)) return "print_templates_atomic_write_failed"
+      null
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not publish print_templates.json to SAF directory", error)
+      "print_templates_write_failed"
+    }
+  }
+
   fun writeIncomingOrder(context: Context, order: JSONObject): Boolean {
     return try {
     val root = folder(context) ?: return false

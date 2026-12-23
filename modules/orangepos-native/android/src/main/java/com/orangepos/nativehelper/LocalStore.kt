@@ -130,6 +130,10 @@ internal class LocalStore(private val context: Context) {
     saved
   }
   fun saveMenu(menu: JSONObject) = synchronized(lock) { putObj("menu", menu) }
+  fun printTemplates(): JSONObject = synchronized(lock) { obj("hq_print_templates") }
+  fun savePrintTemplates(templates: JSONObject): Boolean = synchronized(lock) {
+    prefs.edit().putString("hq_print_templates", templates.toString()).commit()
+  }
   fun menuSyncInfo(): JSONObject = synchronized(lock) { obj("menu_sync_metadata") }
   fun menuUpdatedAt(): Long = synchronized(lock) {
     prefs.getLong("menu_updated_at_ms", obj("menu").optLong("updatedAt", 0L))
