@@ -1,5 +1,5 @@
-import type { LabelPrinterSettings, PrinterSettings, RemoteOrder } from "./native";
-import { printRawBatch, type PrinterTarget } from "./printer";
+import { OrangePOSNative, type LabelPrinterSettings, type PrinterSettings, type RasterTemplateKind, type RemoteOrder } from "./native";
+import { printRasterBatch, printRawBatch, type PrinterTarget } from "./printer";
 import type { DailyOperationsSummary } from "./daily-report";
 
 function money(value: number) {
@@ -38,6 +38,33 @@ function customizationEntries(item: RemoteOrder["items"][number]) {
     result.push({ group, name, price: typeof object?.price === "number" ? object.price : 0 });
   }
   return result;
+}
+
+export async function printTemplateRaster(
+  kind: RasterTemplateKind,
+  document: Record<string, unknown>,
+  target: PrinterTarget,
+  documentId: string,
+  options: { paperWidthMm?: 58 | 80; labelWidthMm?: 35 | 40 | 50; labelHeightMm?: 25 | 30 } = {},
+) {
+  const failure = (error: string) => [{ id: `${documentId}-${kind}`, success: false, error }];
+  try {
+    const saved = JSON.parse(await OrangePOSNative.getPrintTemplates()) as Record<string, Record<string, unknown>>;
+    const template = saved[kind];
+    if (!template || template.enabled === false) return failure("此類版模尚未由總部設定或已停用。");
+    const rendered = await OrangePOSNative.renderPrintTemplateRaster(
+      kind,
+      template,
+      document,
+      options.paperWidthMm ?? target.paperWidth ?? 80,
+      options.labelWidthMm ?? 40,
+      options.labelHeightMm ?? 30,
+    );
+    if (!rendered.ok || !rendered.payloadBase64) return failure(rendered.error || "Canvas 版模渲染失敗。");
+    return printRasterBatch([{ id: `${documentId}-${kind}-raster`, payloadBase64: rendered.payloadBase64, profile: target }]);
+  } catch (error) {
+    return failure(error instanceof Error ? error.message : "點陣版模讀取或傳送失敗。");
+  }
 }
 
 function wrapReceiptLine(value: string, width: number) {

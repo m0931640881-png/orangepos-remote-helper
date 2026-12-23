@@ -175,6 +175,8 @@ export type FolderTestResult = {
   menuProductCount?: number;
   menuGroupCount?: number;
 };
+export type RasterTemplateKind = "receipt" | "hold" | "kitchen" | "callNumber" | "label";
+export type RasterRenderResult = { ok: boolean; payloadBase64?: string; bytes?: number; error?: string };
 
 type NativeOrangePOS = {
   startServer(): boolean;
@@ -182,6 +184,8 @@ type NativeOrangePOS = {
   reconnectTunnel(): boolean;
   getPendingOrders(): RemoteOrder[];
   getOrderHistory(): RemoteOrder[];
+  getPrintTemplates(): string;
+  renderPrintTemplateRaster(kind: RasterTemplateKind, templateJson: string, documentJson: string, paperWidthMm: number, labelWidthMm: number, labelHeightMm: number): Promise<RasterRenderResult>;
   getMenuEditorState(): string;
   saveMenuFromHelper(rawJson: string): string;
   importDeliveryOrder(rawJson: string): DeliveryImportResult;
@@ -244,6 +248,12 @@ export const OrangePOSNative = {
   async reconnectTunnel(): Promise<boolean> { return getNative()?.reconnectTunnel() ?? false; },
   async getOrders(): Promise<RemoteOrder[]> { return getNative()?.getOrderHistory() ?? []; },
   async getPendingOrders(): Promise<RemoteOrder[]> { return getNative()?.getPendingOrders() ?? []; },
+  async getPrintTemplates(): Promise<string> { return getNative()?.getPrintTemplates() ?? "{}"; },
+  async renderPrintTemplateRaster(kind: RasterTemplateKind, template: Record<string, unknown>, document: Record<string, unknown>, paperWidthMm = 80, labelWidthMm = 40, labelHeightMm = 30): Promise<RasterRenderResult> {
+    const native = getNative();
+    if (!native) return { ok: false, error: "native_module_unavailable" };
+    return native.renderPrintTemplateRaster(kind, JSON.stringify(template), JSON.stringify(document), paperWidthMm, labelWidthMm, labelHeightMm);
+  },
   async getMenuEditorState(): Promise<string> { return getNative()?.getMenuEditorState() ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
   async saveMenuFromHelper(rawJson: string): Promise<string> { return getNative()?.saveMenuFromHelper(rawJson) ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
   async importDeliveryOrder(rawJson: string): Promise<DeliveryImportResult> { return getNative()?.importDeliveryOrder(rawJson) ?? { ok: false, error: "native_module_unavailable" }; },

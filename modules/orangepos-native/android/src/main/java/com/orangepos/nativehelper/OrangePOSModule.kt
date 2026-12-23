@@ -8,16 +8,23 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.Collections
 
 class OrangePOSModule : Module() {
+  private val rasterScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private val context get() = appContext.reactContext?.applicationContext
     ?: throw IllegalStateException("React application context is unavailable")
 
@@ -55,6 +62,25 @@ class OrangePOSModule : Module() {
 
     Function("getOrderHistory") {
       jsonArrayToList(LocalStore(context).history())
+    }
+
+    Function("getPrintTemplates") {
+      LocalStore(context).printTemplates().toString()
+    }
+
+    AsyncFunction("renderPrintTemplateRaster") { kind: String, templateJson: String, documentJson: String, paperWidthMm: Int, labelWidthMm: Int, labelHeightMm: Int, promise: Promise ->
+      if (templateJson.toByteArray(Charsets.UTF_8).size > 1_000_000 || documentJson.toByteArray(Charsets.UTF_8).size > 1_000_000) {
+        promise.resolve(mapOf("ok" to false, "error" to "template_or_document_too_large"))
+      } else {
+        rasterScope.launch {
+          try {
+            val bytes = PrintTemplateRasterRenderer.render(kind, templateJson, documentJson, paperWidthMm, labelWidthMm, labelHeightMm)
+            promise.resolve(mapOf("ok" to true, "payloadBase64" to Base64.encodeToString(bytes, Base64.NO_WRAP), "bytes" to bytes.size))
+          } catch (error: Exception) {
+            promise.resolve(mapOf("ok" to false, "error" to (error.message ?: "raster_render_failed")))
+          }
+        }
+      }
     }
 
     Function("getMenuEditorState") {
