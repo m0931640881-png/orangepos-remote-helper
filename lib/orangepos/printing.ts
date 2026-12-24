@@ -348,7 +348,8 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
   const note = cleanSelfOrderNote(order.note || "");
   if (note) lines.push("\u001d!\x01", ...wrapNativeReceiptLine(`備註：${note}`, width), "\u001d!\x00");
   if (printer.receiptFooter.trim()) lines.push(...wrapNativeReceiptLine(printer.receiptFooter.trim(), width));
-  lines.push("\u001bE\x00", "\u001d!\x00", "\u001b2", "\n\n\n");
+  lines.push("\u001bE\x00", "\u001d!\x00", "\u001b2");
+  if (!isSelfOrder(order)) lines.push("\n\n\n");
   return lines.join("\n") + "\n";
 }
 
@@ -456,7 +457,7 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
   }
   if (printer.receiptFooter.trim()) lines.push(...wrapReceiptLine(printer.receiptFooter.trim(), printWidth));
   if (isSelfOrder) lines.push("\u001d!\x00", "\u001bE\x00");
-  lines.push("\n\n\n");
+  if (!isSelfOrder) lines.push("\n\n\n");
   const output = lines.join("\n") + "\n";
   return output;
 }
@@ -506,6 +507,65 @@ function categoryMatches(item: RemoteOrder["items"][number], categoryIds: string
   if (!categoryIds.length) return true;
   const values = [item.categoryId, item.categoryName, item.category, item.productId].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean);
   return categoryIds.some((id) => values.includes(id.trim().toLowerCase()));
+}
+
+type KitchenRouteCategory = { id: string; name: string; sortOrder: number; kitchenKeywords: string; kitchenPrinterProfileId: string };
+type KitchenRouteItem = RemoteOrder["items"][number] & { routeCategoryId?: string; routeKitchenPrinterProfileId?: string };
+
+function normalizeRouteName(value: unknown) {
+  return String(value || "").replace(/【[^】]*】/gu, "").replace(/[\s\u3000]+/gu, "").trim().toLocaleLowerCase("zh-TW");
+}
+
+function splitCategoryKeywords(value: string) {
+  const positive: string[] = [];
+  const excluded: string[] = [];
+  for (const raw of value.split(/[,，、]/u).map((entry) => entry.trim()).filter(Boolean)) {
+    const isExcluded = raw.startsWith("-");
+    const keyword = normalizeRouteName(isExcluded ? raw.slice(1) : raw);
+    if (!keyword) continue;
+    (isExcluded ? excluded : positive).push(keyword);
+  }
+  return { positive, excluded };
+}
+
+function resolveKitchenRouteItems(order: RemoteOrder, categories: KitchenRouteCategory[], menuItems: Record<string, unknown>[]): KitchenRouteItem[] {
+  const normalizedCategories = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
+  return (order.items || []).map((item) => {
+    const itemIds = [item.productId, item.itemId, item.id].map((value) => String(value || "").trim()).filter(Boolean);
+    const normalizedName = normalizeRouteName(item.name);
+    // Priority 1: an exact menu product id or normalized exact product name.
+    const exactMenuItemById = menuItems.find((candidate) => {
+      const menuId = String(candidate.id ?? candidate.itemId ?? candidate.productId ?? "").trim();
+      return Boolean(menuId && itemIds.includes(menuId));
+    });
+    const exactMenuItem = exactMenuItemById || menuItems.find((candidate) => normalizedName && normalizeRouteName(candidate.name ?? candidate.productName) === normalizedName);
+    let category = exactMenuItem
+      ? normalizedCategories.find((candidate) => candidate.id === String(exactMenuItem.categoryId ?? exactMenuItem.category ?? "").trim())
+      : undefined;
+
+    // Priority 2: category core-word suffixes (e.g. 湯類 matches 冬瓜排骨湯).
+    if (!category && normalizedName) {
+      category = normalizedCategories
+        .map((candidate) => ({ candidate, core: normalizeRouteName(candidate.name).replace(/類$/u, "") }))
+        .filter(({ core }) => core.length > 0 && normalizedName.endsWith(core))
+        .sort((a, b) => b.core.length - a.core.length || a.candidate.sortOrder - b.candidate.sortOrder)[0]?.candidate;
+    }
+
+    // Priority 3: positive category keywords, with any matching exclusion vetoing that category.
+    if (!category && normalizedName) {
+      category = normalizedCategories.find((candidate) => {
+        const { positive, excluded } = splitCategoryKeywords(candidate.kitchenKeywords);
+        return positive.some((keyword) => normalizedName.includes(keyword)) && !excluded.some((keyword) => normalizedName.includes(keyword));
+      });
+    }
+
+    // Preserve a valid upstream category only when no higher-priority resolver matched.
+    if (!category) {
+      const existingId = String(item.categoryId || "").trim();
+      category = normalizedCategories.find((candidate) => candidate.id === existingId || normalizeRouteName(candidate.name) === normalizeRouteName(item.categoryName || item.category));
+    }
+    return { ...item, ...(category ? { routeCategoryId: category.id, routeKitchenPrinterProfileId: category.kitchenPrinterProfileId } : {}) };
+  });
 }
 
 async function savedTemplate(kind: RasterTemplateKind) {
@@ -581,6 +641,7 @@ function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: P
   const displayNumber = isSelfOrder(order) ? selfOrderDisplayNumber(order, test ? "001" : visibleOrderNumber(order)) : visibleOrderNumber(order);
   return {
     id: order.id,
+    compactSelfOrder: isSelfOrder(order),
     orderNumber: test ? "#001" : displayNumber,
     storeName: storeName || printer.receiptHeader || "橘點門市",
     createdAt: formatTaipeiDateTime(order.createdAt),
@@ -601,9 +662,10 @@ function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: P
   };
 }
 
-function kitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+function kitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: string, includeSource = false) {
   const width = profile.paperWidth === 58 ? 32 : 48;
   const lines = ["\u001b@", "\u001ba\u0001", `【${profile.printerName || "廚房"}】`, selfOrderDisplayNumber(order, visibleOrderNumber(order)), "\u001ba\u0000"];
+  if (includeSource && orderSourceLabel(order)) lines.push(`來源：${orderSourceLabel(order)}`);
   if (order.tableNumber) lines.push(`桌號：${order.tableNumber}`);
   if (order.createdAt) lines.push(`下單時間：${formatTaipeiDateTime(order.createdAt)}`);
   lines.push("-".repeat(width));
@@ -627,7 +689,11 @@ function orderServiceLabel(order: RemoteOrder, number: string) {
   return `取餐 ${number}`;
 }
 
-function nativeKitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
+function orderSourceLabel(order: RemoteOrder) {
+  return String(order.sourceLabel || ({ uber: "Uber Eats", foodpanda: "foodpanda", qr_remote: "遠端預約", qr: "現場掃碼", online: "線上點餐", wifi_local: "店內 Wi-Fi" } as Record<string, string>)[String(order.source || "")] || order.source || "").trim();
+}
+
+function nativeKitchenText(order: RemoteOrder, profile: PrinterProfile, storeName: string, includeSource = false) {
   const width = profile.paperWidth === 58 ? 32 : 48;
   const qtyWidth = width === 32 ? 4 : 6;
   const nameWidth = width - qtyWidth;
@@ -638,6 +704,7 @@ function nativeKitchenText(order: RemoteOrder, profile: PrinterProfile, storeNam
   const number = visibleOrderNumber(order);
   const modeLine = orderServiceLabel(order, number);
   const lines = ["\u001b@", "\u001b3\x18", "\u001ba\x01", "\u001bE\x01", "\u001d!\x11", ...wrapNativeReceiptLine(`【${profile.printerName || "廚房"}】`, Math.floor(width / 2)).map((line) => padNativeColumns(line, Math.floor(width / 2), "center")), "\u001d!\x00", "\u001d!\x01", ...wrapNativeReceiptLine(modeLine, width), "\u001d!\x00", "\u001ba\x00"];
+  if (includeSource && orderSourceLabel(order)) lines.push(...wrapNativeReceiptLine(`來源：${orderSourceLabel(order)}`, width));
   if (order.createdAt) lines.push(...wrapNativeReceiptLine(`下單時間：${formatTaipeiDateTime(order.createdAt)}`, width));
   if (order.pickupTime) lines.push(...wrapNativeReceiptLine(`取餐時間：${String(order.pickupTime)}`, width));
   lines.push(divider, padNativeColumns("商品名稱", nameWidth) + padNativeColumns("數量", qtyWidth, "right"), divider);
@@ -772,8 +839,8 @@ export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSe
   return printRawBatch(jobs);
 }
 
-async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string, engineMode: PrintEngineMode = "auto") {
-  const items = (order.items || []).filter((item) => categoryMatches(item, profile.categoryIds));
+async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string, engineMode: PrintEngineMode = "auto", routedItems?: RemoteOrder["items"], includeSource = false) {
+  const items = routedItems || (order.items || []).filter((item) => categoryMatches(item, profile.categoryIds));
   if (!items.length) return [];
   const target = printerTarget({ ...profile, connection: profile.connection }, "receipt", profile.paperWidth);
   const template = await savedTemplate("kitchen");
@@ -789,13 +856,13 @@ async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, 
     const kitchenOrder = { ...order, items: batch, total: batch.reduce((sum, item) => sum + (Number(item.unitPrice) || 0) * Math.max(0, Number(item.quantity) || 0), 0) };
     const document = {
       id: order.id,
-      orderNumber: visibleOrderNumber(order),
+      orderNumber: includeSource && order.serviceMode === "delivery" && orderSourceLabel(order) ? `${orderSourceLabel(order)} ${visibleOrderNumber(order)}` : visibleOrderNumber(order),
       storeName,
       printerName: profile.printerName || "廚房",
       createdAt: formatTaipeiDateTime(order.createdAt),
       pickupTime: String(order.pickupTime || ""),
       tableNumber: String(order.tableNumber || ""),
-      serviceLabel: orderServiceLabel(kitchenOrder, visibleOrderNumber(order)),
+      serviceLabel: `${includeSource && orderSourceLabel(order) ? `來源：${orderSourceLabel(order)} · ` : ""}${orderServiceLabel(kitchenOrder, visibleOrderNumber(order))}`,
       fourLayerKitchen: order.serviceMode !== "delivery",
       plainQuantity: order.serviceMode !== "delivery",
       includeTotalQuantity: order.serviceMode !== "delivery",
@@ -803,7 +870,7 @@ async function printKitchenProfile(order: RemoteOrder, profile: PrinterProfile, 
       footerFreeText: storeName,
       items: batch.map((item) => ({ ...item, options: customizationEntries(item).map((entry) => entry.name) })),
     };
-    const textPayload = order.serviceMode === "delivery" ? kitchenText(kitchenOrder, profile, storeName) : nativeKitchenText(kitchenOrder, profile, storeName);
+    const textPayload = order.serviceMode === "delivery" ? kitchenText(kitchenOrder, profile, storeName, includeSource) : nativeKitchenText(kitchenOrder, profile, storeName, includeSource);
     const textId = `${order.id}-${profile.id}-kitchen-${batchIndex + 1}`;
     if (order.serviceMode === "delivery" ? await canPrintNativeBig5(textPayload) : await useNativeBig5(engineMode, textPayload)) {
       const textJobs = [{ id: textId, payload: textPayload, profile: target }];
@@ -910,6 +977,17 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
   const labelResults: Awaited<ReturnType<typeof printOrderLabels>> = [];
   const roleResults: Awaited<ReturnType<typeof printRawBatch>> = [];
   const profiles = settings.profiles?.filter((profile) => profile.enabled && (!only || profile.purpose === only || profile.purpose === "both")) || [];
+  let routedKitchenItems: KitchenRouteItem[] | null = null;
+  if ((!only || only === "kitchen") && profiles.some((profile) => profile.purpose === "kitchen")) {
+    try {
+      const state = JSON.parse(await OrangePOSNative.getMenuEditorState()) as { menu?: { categories?: Record<string, unknown>[]; items?: Record<string, unknown>[] } };
+      const categories = (state.menu?.categories || []).map((entry, index) => ({
+        id: String(entry.id ?? "").trim(), name: String(entry.name ?? "").trim(), sortOrder: Number(entry.sortOrder ?? index + 1),
+        kitchenKeywords: String(entry.kitchenKeywords ?? ""), kitchenPrinterProfileId: String(entry.kitchenPrinterProfileId ?? "").trim(),
+      })).filter((entry) => entry.id && entry.name);
+      if (categories.length) routedKitchenItems = resolveKitchenRouteItems(order, categories, state.menu?.items || []);
+    } catch { routedKitchenItems = null; }
+  }
   if (!settings.profiles) {
     if (only === "kitchen" || only === "callNumber") {
       const missing = { id: `${order.id}-${only}-printer-unconfigured`, success: false, error: `尚未設定${only === "kitchen" ? "廚房單" : "叫號單"}印表機。` };
@@ -944,7 +1022,14 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
       if (profile.purpose === "label") labelResults.push(...await printLabelProfile(order, profile, storeName));
       else labelResults.push(...await printOrderLabels(order, label, storeName));
     }
-    if ((!only || only === "kitchen") && profile.purpose === "kitchen") roleResults.push(...await printKitchenProfile(order, profile, storeName, settings.printEngineMode || "auto"));
+    if ((!only || only === "kitchen") && profile.purpose === "kitchen") {
+      const categoryBindingsExist = Boolean(routedKitchenItems?.some((item) => item.routeKitchenPrinterProfileId));
+      const receivesCategorySplit = Boolean(categoryBindingsExist && routedKitchenItems?.some((item) => item.routeKitchenPrinterProfileId === profile.id));
+      const assignedItems = categoryBindingsExist && routedKitchenItems
+        ? routedKitchenItems.filter((item) => item.routeKitchenPrinterProfileId ? item.routeKitchenPrinterProfileId === profile.id : categoryMatches(item, profile.categoryIds))
+        : undefined;
+      roleResults.push(...await printKitchenProfile(order, profile, storeName, settings.printEngineMode || "auto", assignedItems, receivesCategorySplit));
+    }
     if (only === "callNumber" || (!only && !order.reprintFlag)) if (profile.purpose === "callNumber") roleResults.push(...await printCallNumberProfile(order, profile, storeName, settings.printEngineMode || "auto"));
   }
   return { receiptResults, labelResults, roleResults, allResults: [...receiptResults, ...labelResults, ...roleResults] };

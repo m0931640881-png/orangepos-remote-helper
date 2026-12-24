@@ -1,8 +1,9 @@
 export const MENU_EXCEL_HEADERS = [
   "資料列類型", "分類代碼", "分類名稱", "商品代碼", "商品名稱", "售價", "商品狀態", "商品價格類型", "出單機代碼", "列印貼紙",
   "客製化群組代碼", "客製化群組名稱", "群組必選", "群組最多選", "選項代碼", "選項名稱", "加減價符號", "加減價金額",
-  "整單選項代碼", "整單選項名稱", "整單加減價符號", "整單加減價金額", "桌號設定（JSON）", "廚房印表機設定（JSON）",
+  "整單選項代碼", "整單選項名稱", "整單加減價符號", "整單加減價金額", "桌號設定（JSON）", "廚房印表機設定（JSON）", "廚房分單關鍵字", "指定廚房機 Profile 代碼",
 ] as const;
+const LEGACY_MENU_EXCEL_HEADERS = MENU_EXCEL_HEADERS.slice(0, 24);
 
 const asArray = (value: unknown): Record<string, unknown>[] => Array.isArray(value) ? value.filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry)) : [];
 const text = (value: unknown) => value == null ? "" : String(value);
@@ -34,7 +35,7 @@ export function menuToExcelCsv(menu: Record<string, unknown>): string {
   const rows: unknown[][] = [];
   const row = (...values: unknown[]) => rows.push(Array.from({ length: MENU_EXCEL_HEADERS.length }, (_, index) => values[index] ?? ""));
 
-  categories.forEach((category, index) => row("分類", category.id ?? category.categoryId ?? `category-${index + 1}`, category.name ?? category.label ?? ""));
+  categories.forEach((category, index) => row("分類", category.id ?? category.categoryId ?? `category-${index + 1}`, category.name ?? category.label ?? "", ...Array(21).fill(""), category.kitchenKeywords ?? "", category.kitchenPrinterProfileId ?? ""));
   for (const item of items) {
     const itemId = text(item.id ?? item.itemId ?? item.productId ?? item.code);
     const categoryId = text(item.categoryId ?? item.category);
@@ -122,8 +123,9 @@ const parseJsonList = (value: string, label: string): unknown[] => {
 
 export function excelCsvToMenu(source: string): Record<string, unknown> {
   const rows = parseCsv(source);
-  if (!rows.length || rows[0].length !== MENU_EXCEL_HEADERS.length || MENU_EXCEL_HEADERS.some((header, index) => rows[0][index]?.trim() !== header)) throw new Error("欄位標題不符 OrangePOS 共用 Excel 菜單格式；請使用匯出的範本，不要加入成本／庫存欄位。");
-  const categories = new Map<string, { id: string; name: string; sortOrder: number }>();
+  const isLegacy = rows.length > 0 && rows[0].length === LEGACY_MENU_EXCEL_HEADERS.length && LEGACY_MENU_EXCEL_HEADERS.every((header, index) => rows[0][index]?.trim() === header);
+  if (!rows.length || (!isLegacy && (rows[0].length !== MENU_EXCEL_HEADERS.length || MENU_EXCEL_HEADERS.some((header, index) => rows[0][index]?.trim() !== header)))) throw new Error("欄位標題不符 OrangePOS 共用 Excel 菜單格式；請使用匯出的範本，不要加入成本／庫存欄位。");
+  const categories = new Map<string, { id: string; name: string; sortOrder: number; kitchenKeywords: string; kitchenPrinterProfileId: string }>();
   const items = new Map<string, Record<string, unknown> & { modifierGroupIds: string[] }>();
   const groups = new Map<string, { id: string; name: string; required: boolean; maxSelect: number | null; options: Array<{ id: string; name: string; price: number }> }>();
   const extras = new Map<string, { id: string; name: string; price: number }>();
@@ -134,7 +136,7 @@ export function excelCsvToMenu(source: string): Record<string, unknown> {
     if (kind === "分類") {
       const id = categoryIdRaw.trim(), name = categoryNameRaw.trim();
       if (!id || !name || categories.has(id)) throw new Error("分類列的代碼／名稱不可空白，分類代碼不可重複。");
-      categories.set(id, { id, name, sortOrder: categories.size + 1 });
+      categories.set(id, { id, name, sortOrder: categories.size + 1, kitchenKeywords: cells[24]?.trim() || "", kitchenPrinterProfileId: cells[25]?.trim() || "" });
     } else if (kind === "商品") {
       const categoryId = categoryIdRaw.trim(), itemId = itemIdRaw.trim(), name = itemNameRaw.trim();
       const category = categories.get(categoryId);

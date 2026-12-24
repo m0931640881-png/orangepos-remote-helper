@@ -3,10 +3,10 @@ import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View 
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
-import { OrangePOSNative } from "@/lib/orangepos/native";
+import { OrangePOSNative, type PrinterProfile } from "@/lib/orangepos/native";
 import { excelCsvToMenu, menuToExcelCsv } from "@/lib/orangepos/menu-excel";
 
-type Category = { id: string; name: string; sortOrder: number };
+type Category = { id: string; name: string; sortOrder: number; kitchenKeywords?: string; kitchenPrinterProfileId?: string };
 type MenuOption = { id: string; name: string; price: number };
 type ModifierGroup = { id: string; name: string; required: boolean; maxSelect: number | null; options: MenuOption[] };
 type MenuItem = {
@@ -23,11 +23,13 @@ type Draft = { id?: string; name: string; price: string; categoryId: string; ava
 const emptyMenu = (): MenuDocument => ({ updatedAt: 0, updatedBy: "hq", tables: [], kitchenPrinters: [], categories: [], items: [], modifierGroups: [], addons: [] });
 const id = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-export function MenuManagementModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+export function MenuManagementModal({ visible, onClose, printerProfiles = [] }: { visible: boolean; onClose: () => void; printerProfiles?: PrinterProfile[] }) {
   const [menu, setMenu] = useState<MenuDocument>(emptyMenu);
   const [syncInfo, setSyncInfo] = useState<SyncInfo>({});
   const [activeCategoryId, setActiveCategoryId] = useState("");
   const [categoryDraft, setCategoryDraft] = useState("");
+  const [categoryKeywordsDraft, setCategoryKeywordsDraft] = useState("");
+  const [categoryPrinterDraft, setCategoryPrinterDraft] = useState("");
   const [editingCategoryId, setEditingCategoryId] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [notice, setNotice] = useState("");
@@ -58,19 +60,23 @@ export function MenuManagementModal({ visible, onClose }: { visible: boolean; on
   function saveCategory() {
     const name = categoryDraft.trim();
     if (!name) { setNotice("分類名稱不可空白。"); return; }
+    const printerId = categoryPrinterDraft.trim();
+    if (printerId && !printerProfiles.some((profile) => profile.id === printerId && profile.enabled && profile.purpose === "kitchen")) {
+      setNotice("指定廚房機必須是目前已啟用的廚房印表機。"); return;
+    }
     setMenu((current) => {
-      const categories = current.categories.map((category) => category.id === editingCategoryId ? { ...category, name } : category);
+      const categories = current.categories.map((category) => category.id === editingCategoryId ? { ...category, name, kitchenKeywords: categoryKeywordsDraft.trim(), kitchenPrinterProfileId: printerId } : category);
       if (!editingCategoryId) {
-        const created = { id: id("category"), name, sortOrder: categories.length + 1 };
+        const created = { id: id("category"), name, sortOrder: categories.length + 1, kitchenKeywords: categoryKeywordsDraft.trim(), kitchenPrinterProfileId: printerId };
         categories.push(created);
         setActiveCategoryId(created.id);
       }
       return { ...current, categories };
     });
-    setCategoryDraft(""); setEditingCategoryId(""); setNotice("分類已在本機草稿更新；請按下方「儲存並同步」。");
+    setCategoryDraft(""); setCategoryKeywordsDraft(""); setCategoryPrinterDraft(""); setEditingCategoryId(""); setNotice("分類與廚房分單設定已在本機草稿更新；請按下方「儲存並同步」。");
   }
 
-  function beginEditCategory(category: Category) { setEditingCategoryId(category.id); setCategoryDraft(category.name); }
+  function beginEditCategory(category: Category) { setEditingCategoryId(category.id); setCategoryDraft(category.name); setCategoryKeywordsDraft(category.kitchenKeywords || ""); setCategoryPrinterDraft(category.kitchenPrinterProfileId || ""); }
 
   function removeCategory(category: Category) {
     Alert.alert("刪除分類", `確定刪除「${category.name}」及所屬商品？`, [
@@ -214,8 +220,10 @@ export function MenuManagementModal({ visible, onClose }: { visible: boolean; on
       <View style={s.syncCard}><Text style={s.syncTitle}>同步資訊</Text><Text style={s.syncLine}>來源：{syncInfo.sourceLabel || "尚未同步"}</Text><Text style={s.syncLine}>最後更新：{syncInfo.updatedAt || "—"}{syncInfo.updatedAtMs ? `（${syncInfo.updatedAtMs}）` : ""}</Text><Text style={s.syncLine}>最後同步／送出：{syncInfo.syncedAt || "—"}{syncInfo.syncedAtMs ? `（${syncInfo.syncedAtMs}）` : ""}</Text><Text selectable style={s.syncLine}>SHA-256：{syncInfo.contentHash || "尚無"}</Text><Text style={[s.syncLine, { color: statusColor }]}>狀態：{syncInfo.statusLabel || syncInfo.status || "待載入"}{syncInfo.target ? ` · ${syncInfo.target}` : ""}</Text>{syncInfo.error ? <Text style={s.error}>{syncInfo.error}</Text> : null}</View>
       {notice ? <Text style={s.notice}>{notice}</Text> : null}
       <ScrollView style={s.scroll} contentContainerStyle={s.content} keyboardShouldPersistTaps="handled">
-        <View style={s.card}><Text style={s.sectionTitle}>分類</Text><View style={s.row}><TextInput value={categoryDraft} onChangeText={setCategoryDraft} style={[s.input, { flex: 1 }]} placeholder={editingCategoryId ? "編輯分類名稱" : "新增分類名稱"} maxLength={120} /><Pressable style={s.smallPrimary} onPress={saveCategory}><Text style={s.smallPrimaryText}>{editingCategoryId ? "儲存" : "新增"}</Text></Pressable>{editingCategoryId ? <Pressable style={s.smallButton} onPress={() => { setEditingCategoryId(""); setCategoryDraft(""); }}><Text style={s.smallText}>取消</Text></Pressable> : null}</View>
-          {menu.categories.map((category) => <View key={category.id} style={[s.categoryRow, activeCategory?.id === category.id && s.selectedRow]}><Pressable style={{ flex: 1 }} onPress={() => { setActiveCategoryId(category.id); setDraft(null); }}><Text style={s.itemName}>{category.name}</Text></Pressable><Pressable style={s.smallButton} onPress={() => beginEditCategory(category)}><Text style={s.smallText}>編輯</Text></Pressable><Pressable style={s.smallDanger} onPress={() => removeCategory(category)}><Text style={s.dangerText}>刪除</Text></Pressable></View>)}
+        <View style={s.card}><Text style={s.sectionTitle}>分類</Text><View style={s.row}><TextInput value={categoryDraft} onChangeText={setCategoryDraft} style={[s.input, { flex: 1 }]} placeholder={editingCategoryId ? "編輯分類名稱" : "新增分類名稱"} maxLength={120} /><Pressable style={s.smallPrimary} onPress={saveCategory}><Text style={s.smallPrimaryText}>{editingCategoryId ? "儲存" : "新增"}</Text></Pressable>{editingCategoryId ? <Pressable style={s.smallButton} onPress={() => { setEditingCategoryId(""); setCategoryDraft(""); setCategoryKeywordsDraft(""); setCategoryPrinterDraft(""); }}><Text style={s.smallText}>取消</Text></Pressable> : null}</View>
+          <Text style={s.label}>分單關鍵字（逗號分隔；前綴 - 表示排除詞）</Text><TextInput value={categoryKeywordsDraft} onChangeText={setCategoryKeywordsDraft} style={s.input} placeholder="例如：冬瓜, 檸檬, -湯" maxLength={500} />
+          <Text style={s.label}>指定廚房印表機（未指定不額外分單）</Text><View style={s.chips}><Pressable onPress={() => setCategoryPrinterDraft("")} style={[s.chip, !categoryPrinterDraft && s.chipSelected]}><Text style={[s.chipText, !categoryPrinterDraft && s.chipTextSelected]}>不指定</Text></Pressable>{printerProfiles.filter((profile) => profile.enabled && profile.purpose === "kitchen").map((profile) => <Pressable key={profile.id} onPress={() => setCategoryPrinterDraft(profile.id)} style={[s.chip, categoryPrinterDraft === profile.id && s.chipSelected]}><Text style={[s.chipText, categoryPrinterDraft === profile.id && s.chipTextSelected]}>{profile.printerName || profile.host || profile.bluetoothAddress || profile.usbDeviceId || "廚房機"}</Text></Pressable>)}</View>
+          {menu.categories.map((category) => <View key={category.id} style={[s.categoryRow, activeCategory?.id === category.id && s.selectedRow]}><Pressable style={{ flex: 1 }} onPress={() => { setActiveCategoryId(category.id); setDraft(null); }}><Text style={s.itemName}>{category.name}</Text><Text style={s.help}>{category.kitchenKeywords ? `關鍵字：${category.kitchenKeywords}` : "未設關鍵字"} · {category.kitchenPrinterProfileId ? printerProfiles.find((profile) => profile.id === category.kitchenPrinterProfileId)?.printerName || "已指定廚房機" : "未指定廚房機"}</Text></Pressable><Pressable style={s.smallButton} onPress={() => beginEditCategory(category)}><Text style={s.smallText}>編輯</Text></Pressable><Pressable style={s.smallDanger} onPress={() => removeCategory(category)}><Text style={s.dangerText}>刪除</Text></Pressable></View>)}
         </View>
         <View style={s.card}><View style={s.sectionHeader}><Text style={s.sectionTitle}>{activeCategory ? `${activeCategory.name}・商品` : "商品"}</Text><Pressable style={s.smallPrimary} onPress={beginNewItem}><Text style={s.smallPrimaryText}>＋ 新增商品</Text></Pressable></View>
           {!activeCategory ? <Text style={s.help}>請先新增分類。</Text> : visibleItems.length === 0 ? <Text style={s.help}>此分類尚無商品。</Text> : visibleItems.map((item) => <View key={item.id} style={s.productRow}><View style={{ flex: 1 }}><Text style={s.itemName}>{item.name}</Text><Text style={s.help}>NT$ {item.price} · {item.available ? "上架" : "下架"} · 客製選項 {item.modifierGroupIds.length} 組</Text></View><Pressable style={s.smallButton} onPress={() => beginEditItem(item)}><Text style={s.smallText}>編輯</Text></Pressable><Pressable style={s.smallDanger} onPress={() => removeItem(item)}><Text style={s.dangerText}>刪除</Text></Pressable></View>)}

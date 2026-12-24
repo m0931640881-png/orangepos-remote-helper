@@ -52,6 +52,7 @@ export type RemoteOrder = {
   reprintFlag?: boolean;
   reprintTarget?: "local" | "host";
   reprintPrintSubmitted?: boolean;
+  printed?: boolean;
   printSubmitted?: boolean;
   nativePrintPending?: boolean;
   isTestOrder?: boolean;

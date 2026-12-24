@@ -278,7 +278,7 @@ export default function HomeScreen() {
           });
         }
         {
-          const printCandidates = added.filter((order) => order.status === "preparing" && !order.nativePrintPending && !autoPrintedOrderIds.current.has(order.id) &&
+          const printCandidates = added.filter((order) => order.status === "preparing" && !order.printed && !order.printSubmitted && !order.nativePrintPending && !autoPrintedOrderIds.current.has(order.id) &&
             (order.reprintFlag ? order.reprintTarget === "local" && !order.reprintPrintSubmitted : order.source === "uber" ? tunnelConfig.autoPrint !== false : autoAcceptOrdersRef.current) && shouldPrintLocally(order));
           printCandidates.forEach((order) => {
             autoPrintedOrderIds.current.add(order.id);
@@ -1619,7 +1619,7 @@ export default function HomeScreen() {
       <EngineerModal {...engineerModalProps} />
       <DeliveryReportModal {...deliveryReportModalProps} />
       <GeneralSettingsModal {...generalSettingsModalProps} />
-      <MenuManagementModal visible={showMenuManagement && moduleModes.single} onClose={() => setShowMenuManagement(false)} />
+      <MenuManagementModal visible={showMenuManagement && moduleModes.single} onClose={() => setShowMenuManagement(false)} printerProfiles={printerSettings.profiles || []} />
       <Modal visible={showSupportQr} transparent animationType="fade" onRequestClose={() => setShowSupportQr(false)}>
         <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>遠端預約與現場雲端掃碼使用分店固定網址；店內同 Wi-Fi QR 則直連本機 Port 8080，訂單不經雲端。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
           {customerQrUrls.map((item) => <View key={item.id} style={styles.customerQrItem}><Text style={styles.customerQrTitle}>{item.title}</Text><Text style={styles.helpText}>{item.description}</Text>{QRCodeView ? <View style={styles.qrFrame}><QRCodeView value={item.url} size={136} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.emptyText}>QR Code 元件載入中…</Text>}<Text selectable style={styles.qrUrl}>{item.url}</Text></View>)}

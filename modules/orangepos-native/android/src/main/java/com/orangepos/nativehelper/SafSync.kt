@@ -200,7 +200,10 @@ internal object SafSync {
       val sort = category.optInt("sortOrder", index + 1)
       if (id.isBlank() || name.isBlank() || sort < 0 || !categoryIds.add(id)) return null
       val color = category.optString("color").ifBlank { "#F15A24" }
-      remoteCategories.put(JSONObject().put("id", id).put("name", name).put("color", color).put("sort", sort))
+      val remoteCategory = JSONObject().put("id", id).put("name", name).put("color", color).put("sort", sort)
+      category.optString("kitchenKeywords").trim().takeIf { it.isNotEmpty() }?.let { remoteCategory.put("kitchenKeywords", it) }
+      category.optString("kitchenPrinterProfileId").trim().takeIf { it.isNotEmpty() }?.let { remoteCategory.put("kitchenPrinterProfileId", it) }
+      remoteCategories.put(remoteCategory)
     }
     val remoteProducts = JSONArray()
     val productIds = mutableSetOf<String>()
@@ -259,7 +262,10 @@ internal object SafSync {
       val sort = sortNumber.toInt()
       if (id.isBlank() || id.length > 200 || name.isBlank() || category.optString("color").isBlank()
         || sortNumber.toDouble() != sort.toDouble() || sort < 0 || !categoryIds.add(id)) return null
-      categories.put(JSONObject().put("id", id).put("name", name).put("sortOrder", sort).put("color", category.optString("color")))
+      val canonicalCategory = JSONObject().put("id", id).put("name", name).put("sortOrder", sort).put("color", category.optString("color"))
+      category.optString("kitchenKeywords").trim().takeIf { it.isNotEmpty() }?.let { canonicalCategory.put("kitchenKeywords", it) }
+      category.optString("kitchenPrinterProfileId").trim().takeIf { it.isNotEmpty() }?.let { canonicalCategory.put("kitchenPrinterProfileId", it) }
+      categories.put(canonicalCategory)
     }
     val groups = JSONArray(); val groupsById = linkedMapOf<String, JSONObject>()
     for (index in 0 until remoteGroups.length()) {
@@ -381,6 +387,8 @@ internal object SafSync {
         val category = JSONObject().put("id", id).put("name", name).put("sortOrder", sort)
         val color = original.optString("color").trim().ifBlank { previousCategoryColors[id].orEmpty() }
         if (color.isNotBlank()) category.put("color", color)
+        original.optString("kitchenKeywords").trim().takeIf { it.isNotEmpty() }?.let { category.put("kitchenKeywords", it) }
+        original.optString("kitchenPrinterProfileId").trim().takeIf { it.isNotEmpty() }?.let { category.put("kitchenPrinterProfileId", it) }
         categories.put(category)
       }
       val items = JSONArray()

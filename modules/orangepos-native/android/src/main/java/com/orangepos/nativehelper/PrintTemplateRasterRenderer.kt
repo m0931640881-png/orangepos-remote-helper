@@ -67,6 +67,7 @@ internal object PrintTemplateRasterRenderer {
     }
     val fixedHeight = if (normalizedKind == "label") (labelHeightMm.coerceIn(20, 50) * 8).coerceIn(160, 400) else 0
     val lines = buildLines(normalizedKind, template, data)
+    val compactSelfOrder = normalizedKind == "receipt" && data.optBoolean("compactSelfOrder", false)
     val margin = max(10f, width * 0.035f)
     val contentWidth = width - margin * 2
     val expanded = mutableListOf<PrintLine>()
@@ -88,7 +89,7 @@ internal object PrintTemplateRasterRenderer {
     }
 
     val naturalHeight = margin.toInt() * 2 + expanded.indices.sumOf { index ->
-      max(lineHeight(expanded[index].size), (expanded[index].size * 1.25f).toInt()) + itemSpacingAfter(expanded, index)
+      max(lineHeight(expanded[index].size), (expanded[index].size * 1.25f).toInt()) + itemSpacingAfter(expanded, index, compactSelfOrder)
     } + 16
     val height = if (fixedHeight > 0) fixedHeight else naturalHeight.coerceIn(96, 16_000)
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -110,7 +111,7 @@ internal object PrintTemplateRasterRenderer {
         }
         val base = y + max(6f, line.size / 2f)
         canvas.drawLine(startX, base, startX + ruleWidth, base, paint)
-        y += max(16, lineHeight(line.size)).toFloat() + itemSpacingAfter(expanded, index)
+        y += max(16, lineHeight(line.size)).toFloat() + itemSpacingAfter(expanded, index, compactSelfOrder)
         continue
       }
       val paint = textPaint(line.size, line.bold)
@@ -130,7 +131,7 @@ internal object PrintTemplateRasterRenderer {
         val rightPaint = textPaint(line.size, line.bold)
         canvas.drawText(line.rightText, (width - margin - rightPaint.measureText(line.rightText)).coerceAtLeast(0f), baseline, rightPaint)
       }
-      y += max(lineHeight(line.size), (line.size * 1.25f).toInt()).toFloat() + itemSpacingAfter(expanded, index)
+      y += max(lineHeight(line.size), (line.size * 1.25f).toInt()).toFloat() + itemSpacingAfter(expanded, index, compactSelfOrder)
     }
 
     val gsBytes = toGsV0(bitmap, normalizedKind != "label")
@@ -253,7 +254,7 @@ internal object PrintTemplateRasterRenderer {
         put("invoice", data.optString("invoiceNumber"), 20f, prefix = "發票號碼：")
         put("carrier", data.optString("carrier"), 20f, prefix = "載具：")
         put("taxid", data.optString("taxId"), 20f, prefix = "統編：")
-        rule()
+        if (!data.optBoolean("compactSelfOrder", false)) rule()
         addItems(true)
         rule()
         if (enabled("stats")) {
@@ -350,8 +351,9 @@ internal object PrintTemplateRasterRenderer {
 
   private fun lineHeight(size: Float) = (size * 1.35f).toInt().coerceAtLeast(18)
 
-  private fun itemSpacingAfter(lines: List<PrintLine>, index: Int): Int {
+  private fun itemSpacingAfter(lines: List<PrintLine>, index: Int, compactSelfOrder: Boolean = false): Int {
     val currentItem = lines[index].itemIndex ?: return 0
+    if (compactSelfOrder) return 0
     for (nextIndex in index + 1 until lines.size) {
       val nextItem = lines[nextIndex].itemIndex ?: continue
       return if (nextItem == currentItem) ITEM_LINE_GAP_PX else ITEM_GAP_PX
