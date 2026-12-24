@@ -19,6 +19,11 @@ export type OrderLine = {
   customizations?: { group: string; groupId?: string; name: string; optionId?: string; price: number; quantity?: number }[];
   choices?: ({ group?: string; name?: string; label?: string; price?: number } | string)[];
   modifiers?: { name: string; left?: number; top?: number }[];
+  routeCategoryId?: string;
+  routeMenuCategoryId?: string;
+  routeCategoryName?: string;
+  routeKitchenPrinterProfileId?: string;
+  routePrintLabel?: boolean;
 };
 export type RemoteOrder = {
   id: string;
@@ -71,6 +76,8 @@ export type ModuleModes = { single: boolean; dual: boolean; uber: boolean; foodp
 export type PrintEngineMode = "auto" | "raster" | "big5";
 export type PrinterPurpose = "receipt" | "kitchen" | "callNumber" | "label" | "both";
 export type KitchenCutMode = "whole_order" | "per_item";
+export type KitchenSmartSplitCategory = { id: string; name: string; kitchenKeywords: string; kitchenPrinterProfileId: string; printLabel: boolean };
+export type KitchenSmartSplitSettings = { labelUsesComboSplit: boolean; categories: KitchenSmartSplitCategory[] };
 export type PrinterProfile = {
   id: string;
   connection: "network" | "bluetooth-spp" | "usb";
@@ -107,6 +114,7 @@ export type PrinterSettings = {
   printerName?: string;
   labelPrinter?: LabelPrinterSettings;
   profiles?: PrinterProfile[];
+  smartSplit?: KitchenSmartSplitSettings;
 };
 export type LabelPrinterSettings = {
   connection: "network" | "bluetooth-spp" | "usb";

@@ -25,6 +25,8 @@ import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
 import { createPrinterProfile, emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
 import { MenuManagementModal } from "@/app/menu-management-modal";
+import { SmartSplitSettingsModal } from "@/app/smart-split-settings-modal";
+import { createDefaultKitchenSmartSplitSettings, isKitchenSmartSplitCustomized, normalizeKitchenSmartSplitSettings } from "@/lib/orangepos/kitchen-routing";
 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
@@ -32,7 +34,7 @@ const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
-const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.12";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.19";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
@@ -50,7 +52,7 @@ const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: st
   { key: "stealth", label: "深度隱形模式", detail: "桌面圖示／喚醒方式" },
 ];
 const DEFAULT_LABEL_PRINTER: LabelPrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", widthMm: 40, heightMm: 30, enabled: false };
-const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", printEngineMode: "auto", labelPrinter: DEFAULT_LABEL_PRINTER };
+const DEFAULT_PRINTER: PrinterSettings = { connection: "network", host: "", port: 9100, bluetoothAddress: "", usbDeviceId: "", paperWidth: 80, autoCut: true, copies: 1, receiptHeader: "", receiptFooter: "謝謝光臨，歡迎再次蒞臨！", printEngineMode: "auto", labelPrinter: DEFAULT_LABEL_PRINTER, smartSplit: createDefaultKitchenSmartSplitSettings() };
 
 type QrCodeProps = { value: string; size: number; color: string; backgroundColor: string };
 
@@ -102,6 +104,7 @@ function engineerModuleSelectionFromConfig(config: EngineerConfig): EngineerModu
 export default function HomeScreen() {
   const [showAssistant, setShowAssistant] = useState(true);
   const [showGeneralSettings, setShowGeneralSettings] = useState(false);
+  const [showSmartSplitSettings, setShowSmartSplitSettings] = useState(false);
   const [showMenuManagement, setShowMenuManagement] = useState(false);
   const [autoAcceptOrders, setAutoAcceptOrders] = useState(true);
   const [deliveryAccessibilityEnabled, setDeliveryAccessibilityEnabled] = useState(false);
@@ -596,7 +599,7 @@ export default function HomeScreen() {
           setModuleModes(restoredModes);
           setOperationMode(restoredModes.dual ? "dual" : "single");
           setDeliveryBigOrderThreshold(String(saved.deliveryBigOrderThreshold ?? 1000));
-          const loadedPrinter = { ...DEFAULT_PRINTER, ...(saved.printer || {}), labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(saved.printer?.labelPrinter || {}) } };
+          const loadedPrinter = { ...DEFAULT_PRINTER, ...(saved.printer || {}), labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(saved.printer?.labelPrinter || {}) }, smartSplit: normalizeKitchenSmartSplitSettings(saved.printer?.smartSplit) };
           setPrinterSettings({ ...loadedPrinter, profiles: saved.printer?.profiles || migratePrinterProfiles(loadedPrinter) });
           setTicketStartNumber(String(saved.ticketStartNumber || 1));
           setOrderSoundEnabled(saved.orderSoundEnabled !== false);
@@ -923,7 +926,7 @@ export default function HomeScreen() {
           setStoreId(restoredConfig.storeId || DEFAULT_STORE_ID);
           setStoreName(restoredConfig.storeName);
           setOperationMode(restoredConfig.operationMode || "dual");
-          const restoredPrinter = { ...DEFAULT_PRINTER, ...(restoredConfig.printer || {}) };
+          const restoredPrinter = { ...DEFAULT_PRINTER, ...(restoredConfig.printer || {}), smartSplit: normalizeKitchenSmartSplitSettings(restoredConfig.printer?.smartSplit) };
           setPrinterSettings({ ...restoredPrinter, profiles: restoredConfig.printer?.profiles || migratePrinterProfiles(restoredPrinter) });
           setConfig(restoredConfig);
           setBackupFolderUri(restoredConfig.backupFolderUri || "");
@@ -1493,13 +1496,16 @@ export default function HomeScreen() {
     search: deliveryReportSearch, setSearch: setDeliveryReportSearch, report: deliveryReport, busy: deliveryReportBusy,
     onRun: () => void loadDeliveryReport(), onExport: () => void exportDeliveryReport(), onPrint: () => void printDeliveryReport(),
   };
+  const kitchenSmartSplit = normalizeKitchenSmartSplitSettings(printerSettings.smartSplit);
+  const smartSplitStatus = isKitchenSmartSplitCustomized(kitchenSmartSplit) ? "已設定" : "預設全出";
   const generalSettingsModalProps = {
     visible: showGeneralSettings, onClose: () => setShowGeneralSettings(false),
     autoAcceptOrders, setAutoAcceptOrders: changeAutoAcceptMode,
     printerSettings, setPrinterSettings, receiptCopies, setReceiptCopies,
     receiptDevices, labelDevices, receiptPrinterStatus, labelPrinterStatus,
     receiptPrinterBusy, labelPrinterBusy, onLoadDevices: loadGeneralPrinterDevices,
-    isPrintingLabel,
+    isPrintingLabel, smartSplitStatus,
+    onOpenSmartSplit: () => { setShowGeneralSettings(false); setTimeout(() => setShowSmartSplitSettings(true), 180); },
     onSelectPrinterDevice: selectPrinterDevice, onSavePrinterSettings: saveGeneralPrinterSettings, onSaveReceiptCopies: saveGeneralPrinterSettings,
     onTestPrinter: printTestReceipt, onTestLabel: printTestLabel, onTestProfile: testPrinterProfile,
   };
@@ -1619,6 +1625,7 @@ export default function HomeScreen() {
       <EngineerModal {...engineerModalProps} />
       <DeliveryReportModal {...deliveryReportModalProps} />
       <GeneralSettingsModal {...generalSettingsModalProps} />
+      <SmartSplitSettingsModal visible={showSmartSplitSettings} value={kitchenSmartSplit} profiles={printerSettings.profiles || []} onChange={(smartSplit) => setPrinterSettings((current) => ({ ...current, smartSplit }))} onClose={() => { setShowSmartSplitSettings(false); setShowGeneralSettings(true); }} onSave={saveGeneralPrinterSettings} />
       <MenuManagementModal visible={showMenuManagement && moduleModes.single} onClose={() => setShowMenuManagement(false)} printerProfiles={printerSettings.profiles || []} />
       <Modal visible={showSupportQr} transparent animationType="fade" onRequestClose={() => setShowSupportQr(false)}>
         <View style={styles.modalShade}><View style={styles.qrCard}><Text style={styles.modalTitle}>顧客點餐 QR Code 專區</Text><Text style={styles.modalText}>遠端預約與現場雲端掃碼使用分店固定網址；店內同 Wi-Fi QR 則直連本機 Port 8080，訂單不經雲端。</Text><ScrollView style={styles.qrScroll} contentContainerStyle={styles.customerQrList}>
@@ -2073,6 +2080,7 @@ function EngineerModal(props: {
 function GeneralSettingsModal(props: {
   visible: boolean; onClose: () => void; autoAcceptOrders: boolean; setAutoAcceptOrders: (value: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
+  smartSplitStatus: string; onOpenSmartSplit: () => void;
   receiptCopies: 1 | 2 | 3; setReceiptCopies: (value: 1 | 2 | 3) => void;
   onSavePrinterSettings: () => Promise<boolean>; onSaveReceiptCopies: () => Promise<boolean>; onTestProfile: (profile: PrinterProfile) => Promise<void>;
 }) {
@@ -2187,6 +2195,7 @@ function GeneralSettingsModal(props: {
       <View style={styles.operationsCard}><Text style={styles.operationTitle}>單機自動接單收據份數</Text><Text style={styles.helpText}>僅套用單機模式自動接到的本地訂單；雙機模式維持原列印設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: 1, label: "1張（預設）" }, { value: 2, label: "2張（含廚房存根聯）" }, { value: 3, label: "3張" }] as const).map((option) => <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: props.receiptCopies === option.value }} onPress={() => { props.setReceiptCopies(option.value); setReceiptCopiesStatus(""); }} style={[extraStyles.modeChoice, { minWidth: 120 }, props.receiptCopies === option.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.receiptCopies === option.value && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View><Pressable style={styles.primaryButton} onPress={() => { void props.onSaveReceiptCopies().then(() => setReceiptCopiesStatus("收據份數設定已保存。"), (error) => setReceiptCopiesStatus(`設定保存失敗：${errorText(error)}`)); }}><Text style={styles.primaryButtonText}>儲存收據份數</Text></Pressable>{receiptCopiesStatus ? <Text style={styles.testResult}>{receiptCopiesStatus}</Text> : null}</View>
       <View style={styles.operationsCard}><Text style={styles.operationTitle}>列印引擎模式</Text><Text style={styles.helpText}>套用於收據、廚房單及叫號單，選擇後自動保存至本機設定，更新 APK 會保留。標籤機維持各自的 TSPL／光柵設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "auto", label: "自動混合" }, { value: "raster", label: "手動光圖" }, { value: "big5", label: "手動 BIG5" }] as const).map((choice) => <Pressable key={choice.value} accessibilityRole="button" accessibilityState={{ selected: selectedEngineMode === choice.value }} onPress={() => props.setPrinterSettings((current) => ({ ...current, printEngineMode: choice.value }))} style={[extraStyles.modeChoice, selectedEngineMode === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selectedEngineMode === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View><Text style={styles.helpText}>{selectedEngineMode === "auto" ? "中文與英數走 BIG5；遇到 BIG5 無法編碼的字元自動改用光圖。" : selectedEngineMode === "raster" ? "固定使用光柵版模與 GS v 0，不論文字語言。" : "固定使用原生 BIG5 文字指令；非 BIG5 字元可能無法正確呈現。"}</Text></View>
       <View style={styles.operationsCard}><Text style={styles.operationTitle}>本機多台出單機</Text><Text style={styles.helpText}>依每台設備角色與分類在本機分單，不消耗雲端流量。廚房切紙、叫號流水號及標籤拆杯均各自套用。</Text>
+        <Pressable accessibilityRole="button" onPress={props.onOpenSmartSplit} style={[styles.outlineButton, { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }]}><Text style={[styles.outlineButtonText, { flexShrink: 1 }]}>🍳 廚房智慧分單與標籤分類設定</Text><Text style={styles.helpText}>{props.smartSplitStatus}</Text></Pressable>
         <View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "＋ 網口" }, { value: "bluetooth-spp", label: "＋ 藍牙" }, { value: "usb", label: "＋ USB" }] as const).map((choice) => <Pressable key={choice.value} style={extraStyles.modeChoice} onPress={() => addProfile(choice.value)}><Text style={extraStyles.modeChoiceText}>{choice.label}</Text></Pressable>)}</View>
         {profiles.map((profile) => renderCard(profile))}
         <Text style={styles.helpText}>傳輸成功不代表實際出紙；請現場確認紙張、字碼、裁刀及各廚房分類綁定。</Text>

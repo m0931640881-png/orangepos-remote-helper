@@ -1,6 +1,7 @@
 import { OrangePOSNative, type LabelPrinterSettings, type PrintEngineMode, type PrinterProfile, type PrinterSettings, type RasterTemplateKind, type RemoteOrder } from "./native";
 import { printRasterBatch, printRawBatch, type PrinterTarget } from "./printer";
 import type { DailyOperationsSummary } from "./daily-report";
+import { normalizeKitchenSmartSplitSettings, resolveKitchenRoute as resolveSmartKitchenRoute, spansDistinctKitchenCategories, splitKitchenCombinationName, type KitchenRouteCategory as SmartKitchenRouteCategory } from "./kitchen-routing";
 
 const DEFAULT_TEMPLATE_KINDS: RasterTemplateKind[] = ["receipt", "hold", "kitchen", "callNumber", "label"];
 const CUT_WITH_FEED = "\n\u001b\u0064\u0006\u001d\u0056\u0000";
@@ -505,7 +506,8 @@ function isSelfOrder(order: RemoteOrder) {
 
 function categoryMatches(item: RemoteOrder["items"][number], categoryIds: string[] = []) {
   if (!categoryIds.length) return true;
-  const values = [item.categoryId, item.categoryName, item.category, item.productId].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean);
+  const routed = item as RemoteOrder["items"][number] & { routeCategoryId?: string; routeMenuCategoryId?: string; routeCategoryName?: string };
+  const values = [item.categoryId, item.categoryName, item.category, item.productId, routed.routeCategoryId, routed.routeMenuCategoryId, routed.routeCategoryName].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean);
   return categoryIds.some((id) => values.includes(id.trim().toLowerCase()));
 }
 
@@ -566,6 +568,119 @@ function resolveKitchenRouteItems(order: RemoteOrder, categories: KitchenRouteCa
     }
     return { ...item, ...(category ? { routeCategoryId: category.id, routeKitchenPrinterProfileId: category.kitchenPrinterProfileId } : {}) };
   });
+}
+
+type SmartKitchenRouteItem = RemoteOrder["items"][number] & {
+  routeCategoryId?: string; routeMenuCategoryId?: string; routeCategoryName?: string;
+  routeKitchenPrinterProfileId?: string; routePrintLabel?: boolean;
+};
+
+function routeSmartItem(
+  item: RemoteOrder["items"][number], settings: PrinterSettings,
+  categories: SmartKitchenRouteCategory[], menuItems: Record<string, unknown>[],
+): SmartKitchenRouteItem {
+  const route = resolveSmartKitchenRoute(
+    item.name,
+    [item.id, item.itemId, item.productId].map((value) => String(value || "").trim()).filter(Boolean),
+    String(item.categoryId || "").trim(), String(item.categoryName || item.category || "").trim(),
+    settings.smartSplit, categories, menuItems,
+  );
+  return {
+    ...item,
+    ...route,
+    ...(route.routeMenuCategoryId ? { categoryId: route.routeMenuCategoryId } : {}),
+    ...(route.routeCategoryName ? { categoryName: route.routeCategoryName } : {}),
+  };
+}
+
+function splitSmartRouteItems(
+  order: RemoteOrder, settings: PrinterSettings, categories: SmartKitchenRouteCategory[], menuItems: Record<string, unknown>[],
+): { classified: SmartKitchenRouteItem[]; split: SmartKitchenRouteItem[] } {
+  const classified: SmartKitchenRouteItem[] = [];
+  const split: SmartKitchenRouteItem[] = [];
+  for (const original of order.items || []) {
+    const main = routeSmartItem(original, settings, categories, menuItems);
+    classified.push(main);
+
+    const rawName = String(original.name || "").trim();
+    const nameParts = splitKitchenCombinationName(rawName);
+    const comboNameChildren = nameParts.length > 1 ? nameParts.map((name) => ({
+      ...original, name,
+      ...resolveSmartKitchenRoute(name, [], "", "", settings.smartSplit, categories, menuItems),
+    })) : [];
+    if (spansDistinctKitchenCategories(comboNameChildren.map((item) => item.routeCategoryId))) {
+      comboNameChildren.forEach((child, index) => split.push({
+        ...child,
+        id: `${String(original.id || original.productId || original.name)}::combo-${index + 1}`,
+        name: `${nameParts[index]}（套餐拆單）`,
+        options: [], choices: [], modifiers: [], customizations: [],
+      }));
+      continue;
+    }
+
+    const isNamedCombo = /套餐|組合/u.test(rawName);
+    if (!isNamedCombo && main.routeCategoryId) { split.push(main); continue; }
+
+    const choices = customizationEntries(original);
+    const routedChoices = choices.map((choice) => ({ choice, route: resolveSmartKitchenRoute(choice.name, [], "", "", settings.smartSplit, categories, menuItems) }))
+      .map((entry, index) => ({ ...entry, index }))
+      .filter((entry) => Boolean(entry.route.routeCategoryId));
+    if (!routedChoices.length) { split.push(main); continue; }
+
+    const parentLabel = isNamedCombo ? rawName : "套餐拆單";
+    for (const entry of routedChoices) {
+      const relatedNotes = choices.map((choice, index) => ({ choice, index }))
+        .filter(({ index }) => !routedChoices.some((hit) => hit.index === index))
+        .filter(({ index }) => {
+          const nearest = routedChoices.reduce((best, hit) => Math.abs(hit.index - index) < Math.abs(best.index - index) ? hit : best, routedChoices[0]);
+          return nearest.index === entry.index;
+        })
+        .map(({ choice }) => ({ group: choice.group, name: choice.name, price: choice.price }));
+      const childName = `${entry.choice.name}（${parentLabel}）`;
+      const child = routeSmartItem({
+        ...original,
+        id: `${String(original.id || original.productId || original.name)}::option-${entry.index + 1}`,
+        name: childName,
+        productId: undefined,
+        categoryId: String(entry.route.routeMenuCategoryId || entry.route.routeCategoryId || ""),
+        categoryName: String(entry.route.routeCategoryName || ""),
+        quantity: original.quantity,
+        unitPrice: 0,
+        options: [], choices: [], modifiers: [],
+        customizations: relatedNotes,
+        isOrderExtra: false,
+      }, settings, categories, menuItems);
+      split.push({ ...child, ...entry.route, routeCategoryId: entry.route.routeCategoryId, routeMenuCategoryId: entry.route.routeMenuCategoryId, routeCategoryName: entry.route.routeCategoryName, routeKitchenPrinterProfileId: entry.route.routeKitchenPrinterProfileId, routePrintLabel: entry.route.routePrintLabel });
+    }
+  }
+  return { classified, split };
+}
+
+async function smartRouteOrderItems(order: RemoteOrder, settings: PrinterSettings) {
+  try {
+    const state = JSON.parse(await OrangePOSNative.getMenuEditorState()) as { menu?: { categories?: Record<string, unknown>[]; items?: Record<string, unknown>[] } };
+    const categories = (state.menu?.categories || []).map((entry) => ({
+      id: String(entry.id ?? "").trim(), name: String(entry.name ?? "").trim(),
+      kitchenKeywords: String(entry.kitchenKeywords ?? ""), kitchenPrinterProfileId: String(entry.kitchenPrinterProfileId ?? "").trim(),
+    })).filter((entry) => entry.id && entry.name);
+    const menuItems = state.menu?.items || [];
+    const smartSplit = normalizeKitchenSmartSplitSettings(settings.smartSplit);
+    const enabledKitchenProfileIds = new Set((settings.profiles || []).filter((profile) => profile.enabled && profile.purpose === "kitchen").map((profile) => profile.id));
+    const normalizedSettings = {
+      ...settings,
+      smartSplit: {
+        ...smartSplit,
+        categories: smartSplit.categories.map((category) => ({
+          ...category,
+          kitchenPrinterProfileId: enabledKitchenProfileIds.has(category.kitchenPrinterProfileId) ? category.kitchenPrinterProfileId : "",
+        })),
+      },
+    };
+    return splitSmartRouteItems(order, normalizedSettings, categories, menuItems);
+  } catch {
+    const items = (order.items || []).map((item) => ({ ...item } as SmartKitchenRouteItem));
+    return { classified: items, split: items };
+  }
 }
 
 async function savedTemplate(kind: RasterTemplateKind) {
@@ -825,9 +940,9 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
   return results;
 }
 
-export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSettings | undefined, storeName: string) {
+export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSettings | undefined, storeName: string, routedItems: RemoteOrder["items"] = order.items) {
   if (!label?.enabled) return [];
-  const eligible = (order.items || []).filter((item) => item.printLabel !== false && !item.isOrderExtra);
+  const eligible = routedItems.filter((item) => item.printLabel !== false && item.routePrintLabel !== false && !item.isOrderExtra);
   const total = eligible.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
   if (!total) return [];
   const profile = printerTarget(label, "tspl"); const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
@@ -940,8 +1055,8 @@ export async function printVoidKitchenNotification(order: RemoteOrder, settings:
   return printRawBatch(jobs);
 }
 
-async function printLabelProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string) {
-  const items = (order.items || []).filter((item) => item.printLabel !== false && !item.isOrderExtra && categoryMatches(item, profile.categoryIds));
+async function printLabelProfile(order: RemoteOrder, profile: PrinterProfile, storeName: string, routedItems: RemoteOrder["items"] = order.items) {
+  const items = routedItems.filter((item) => item.printLabel !== false && item.routePrintLabel !== false && !item.isOrderExtra && categoryMatches(item, profile.categoryIds));
   const total = items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
   if (!total) return [];
   const labelSettings: LabelPrinterSettings = { ...profile, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true };
@@ -978,7 +1093,12 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
   const roleResults: Awaited<ReturnType<typeof printRawBatch>> = [];
   const profiles = settings.profiles?.filter((profile) => profile.enabled && (!only || profile.purpose === only || profile.purpose === "both")) || [];
   let routedKitchenItems: KitchenRouteItem[] | null = null;
-  if ((!only || only === "kitchen") && profiles.some((profile) => profile.purpose === "kitchen")) {
+  let labelItems: RemoteOrder["items"] = order.items || [];
+  if (order.serviceMode !== "delivery" && only !== "receipt" && only !== "callNumber") {
+    const routed = await smartRouteOrderItems(order, settings);
+    routedKitchenItems = routed.split;
+    labelItems = settings.smartSplit?.labelUsesComboSplit === false ? routed.classified : routed.split;
+  } else if (order.serviceMode === "delivery" && (!only || only === "kitchen") && profiles.some((profile) => profile.purpose === "kitchen")) {
     try {
       const state = JSON.parse(await OrangePOSNative.getMenuEditorState()) as { menu?: { categories?: Record<string, unknown>[]; items?: Record<string, unknown>[] } };
       const categories = (state.menu?.categories || []).map((entry, index) => ({
@@ -986,6 +1106,7 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
         kitchenKeywords: String(entry.kitchenKeywords ?? ""), kitchenPrinterProfileId: String(entry.kitchenPrinterProfileId ?? "").trim(),
       })).filter((entry) => entry.id && entry.name);
       if (categories.length) routedKitchenItems = resolveKitchenRouteItems(order, categories, state.menu?.items || []);
+      labelItems = routedKitchenItems || order.items || [];
     } catch { routedKitchenItems = null; }
   }
   if (!settings.profiles) {
@@ -995,7 +1116,7 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
     }
     const [receipt, labels] = await Promise.all([
       only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName, kitchenStubCopies) : Promise.resolve([]),
-      only !== "receipt" && settings.labelPrinter?.enabled ? printOrderLabels(order, settings.labelPrinter, storeName) : Promise.resolve([]),
+      only !== "receipt" && settings.labelPrinter?.enabled ? printOrderLabels(order, settings.labelPrinter, storeName, labelItems) : Promise.resolve([]),
     ]);
     return { receiptResults: receipt, labelResults: labels, roleResults, allResults: [...receipt, ...labels] };
   }
@@ -1019,14 +1140,16 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
         bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
         printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true,
       };
-      if (profile.purpose === "label") labelResults.push(...await printLabelProfile(order, profile, storeName));
-      else labelResults.push(...await printOrderLabels(order, label, storeName));
+      if (profile.purpose === "label") labelResults.push(...await printLabelProfile(order, profile, storeName, labelItems));
+      else labelResults.push(...await printOrderLabels(order, label, storeName, labelItems));
     }
     if ((!only || only === "kitchen") && profile.purpose === "kitchen") {
       const categoryBindingsExist = Boolean(routedKitchenItems?.some((item) => item.routeKitchenPrinterProfileId));
       const receivesCategorySplit = Boolean(categoryBindingsExist && routedKitchenItems?.some((item) => item.routeKitchenPrinterProfileId === profile.id));
-      const assignedItems = categoryBindingsExist && routedKitchenItems
-        ? routedKitchenItems.filter((item) => item.routeKitchenPrinterProfileId ? item.routeKitchenPrinterProfileId === profile.id : categoryMatches(item, profile.categoryIds))
+      const assignedItems = routedKitchenItems
+        ? categoryBindingsExist
+          ? routedKitchenItems.filter((item) => item.routeKitchenPrinterProfileId ? item.routeKitchenPrinterProfileId === profile.id : categoryMatches(item, profile.categoryIds))
+          : routedKitchenItems.filter((item) => categoryMatches(item, profile.categoryIds))
         : undefined;
       roleResults.push(...await printKitchenProfile(order, profile, storeName, settings.printEngineMode || "auto", assignedItems, receivesCategorySplit));
     }
