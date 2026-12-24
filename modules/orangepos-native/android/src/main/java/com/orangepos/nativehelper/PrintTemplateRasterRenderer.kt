@@ -360,8 +360,10 @@ internal object PrintTemplateRasterRenderer {
   }
 
   private fun cleanOrderNote(value: String): String = value
-    .replace(Regex("^\\s*【遠端預約】\\s*取餐人\\s*[:：][^；;\\n]*[；;]\\s*(?:電話|聯絡電話)\\s*[:：][^；;\\n]*[；;]\\s*(?:預計取餐|預約取餐)(?:時間)?\\s*[:：][^；;\\n]*[；;]\\s*"), "")
-    .replace(Regex("\\bWorker\\s*#\\s*[A-Za-z0-9_-]+\\b", RegexOption.IGNORE_CASE), "")
+    .replace(Regex("【(?:遠端預約|現場點餐|追加訂單)】"), " ")
+    .replace(Regex("(^\\s*|[;；,，\\n|｜]\\s*)(?:取餐人|聯絡電話|電話|預計取餐|預約取餐(?:時間)?|桌號)\\s*[:：]\\s*[^;；,，\\n|｜]*", RegexOption.IGNORE_CASE), "$1")
+    .replace(Regex("\\bWorker\\s*#\\s*[A-Za-z0-9_-]+\\b", RegexOption.IGNORE_CASE), " ")
+    .replace(Regex("^\\s*(?:整單)?備註\\s*[:：]\\s*"), "")
     .replace(Regex("^[\\s,，;；|｜]+|[\\s,，;；|｜]+$"), "")
     .replace(Regex("\\s{2,}"), " ")
     .trim()
@@ -405,26 +407,27 @@ internal object PrintTemplateRasterRenderer {
     val width = bitmap.width
     val height = bitmap.height
     val bytesPerRow = (width + 7) / 8
-    val pixels = IntArray(width)
-    val packed = ByteArray(bytesPerRow * height)
-    for (y in 0 until height) {
-      bitmap.getPixels(pixels, 0, width, 0, y, width, 1)
-      val rowOffset = y * bytesPerRow
-      for (x in 0 until width) {
-        val color = pixels[x]
-        val luminance = ((color shr 16 and 0xFF) * 299 + (color shr 8 and 0xFF) * 587 + (color and 0xFF) * 114) / 1000
-        if (luminance < 168) packed[rowOffset + x / 8] = (packed[rowOffset + x / 8].toInt() or (0x80 ushr (x % 8))).toByte()
-      }
-    }
-    val widthBytes = bytesPerRow
-    val bandHeight = 32
+    val bandHeight = 64
     val bandCount = (height + bandHeight - 1) / bandHeight
-    val output = ByteArrayOutputStream(packed.size + bandCount * 8 + if (feedBeforeCut) 3 else 0)
+    val output = ByteArrayOutputStream(bytesPerRow * height + bandCount * 8 + if (feedBeforeCut) 3 else 0)
+    val pixels = IntArray(width * bandHeight)
+    val widthBytes = bytesPerRow
     var startY = 0
     while (startY < height) {
       val rows = minOf(bandHeight, height - startY)
+      bitmap.getPixels(pixels, 0, width, 0, startY, width, rows)
+      val packed = ByteArray(bytesPerRow * rows)
+      for (y in 0 until rows) {
+        val pixelRowOffset = y * width
+        val packedRowOffset = y * bytesPerRow
+        for (x in 0 until width) {
+          val color = pixels[pixelRowOffset + x]
+          val luminance = ((color shr 16 and 0xFF) * 299 + (color shr 8 and 0xFF) * 587 + (color and 0xFF) * 114) / 1000
+          if (luminance < 168) packed[packedRowOffset + x / 8] = (packed[packedRowOffset + x / 8].toInt() or (0x80 ushr (x % 8))).toByte()
+        }
+      }
       output.write(byteArrayOf(0x1D, 0x76, 0x30, 0x00, (widthBytes and 0xFF).toByte(), ((widthBytes shr 8) and 0xFF).toByte(), (rows and 0xFF).toByte(), ((rows shr 8) and 0xFF).toByte()))
-      output.write(packed, startY * bytesPerRow, rows * bytesPerRow)
+      output.write(packed)
       startY += rows
     }
     if (feedBeforeCut) output.write(byteArrayOf(0x1B, 0x64, 0x05))

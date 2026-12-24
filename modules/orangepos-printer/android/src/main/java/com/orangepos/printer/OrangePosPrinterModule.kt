@@ -316,7 +316,11 @@ class OrangePosPrinterModule : Module() {
     try {
       val output = socket.getOutputStream()
       payloads.forEachIndexed { index, bytes ->
-        remainingMs(deadline); output.write(bytes); output.flush(); Thread.sleep(80); remainingMs(deadline)
+        remainingMs(deadline)
+        if (!RasterPayloadFlowControl.writeIfRaster(bytes, output, { remainingMs(deadline) }, { wait -> Thread.sleep(minOf(wait, remainingMs(deadline).toLong())) })) {
+          output.write(bytes)
+        }
+        output.flush(); Thread.sleep(80); remainingMs(deadline)
         if (index < payloads.lastIndex) { Thread.sleep(350); remainingMs(deadline) }
       }
       return payloads.map { it.size }
@@ -336,7 +340,10 @@ class OrangePosPrinterModule : Module() {
       bluetoothSockets[key] = socket
       try {
         payloads.forEachIndexed { index, bytes ->
-          writeBluetoothChunks(socket, bytes, deadline); socket.outputStream.flush(); Thread.sleep(80); remainingMs(deadline)
+          if (!RasterPayloadFlowControl.writeIfRaster(bytes, socket.outputStream, { remainingMs(deadline) }, { wait -> Thread.sleep(minOf(wait, remainingMs(deadline).toLong())) })) {
+            writeBluetoothChunks(socket, bytes, deadline)
+          }
+          socket.outputStream.flush(); Thread.sleep(80); remainingMs(deadline)
           if (index < payloads.lastIndex) { Thread.sleep(350); remainingMs(deadline) }
         }
         return payloads.map { it.size }
@@ -497,7 +504,9 @@ class OrangePosPrinterModule : Module() {
     try {
       remainingMs(deadline)
       val output = socket.getOutputStream()
-      output.write(bytes)
+      if (!RasterPayloadFlowControl.writeIfRaster(bytes, output, { remainingMs(deadline) }, { wait -> Thread.sleep(minOf(wait, remainingMs(deadline).toLong())) })) {
+        output.write(bytes)
+      }
       output.flush()
       Thread.sleep(80)
       remainingMs(deadline)
@@ -525,7 +534,9 @@ class OrangePosPrinterModule : Module() {
         }
       }
       try {
-        writeBluetoothChunks(socket, bytes, deadline)
+        if (!RasterPayloadFlowControl.writeIfRaster(bytes, socket.outputStream, { remainingMs(deadline) }, { wait -> Thread.sleep(minOf(wait, remainingMs(deadline).toLong())) })) {
+          writeBluetoothChunks(socket, bytes, deadline)
+        }
         socket.outputStream.flush()
         Thread.sleep(80)
         remainingMs(deadline)
