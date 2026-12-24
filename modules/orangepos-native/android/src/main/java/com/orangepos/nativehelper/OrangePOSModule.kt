@@ -22,6 +22,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.Collections
+import com.orangepos.printer.NativeDeliveryPrintDispatcher
 
 class OrangePOSModule : Module() {
   private val rasterScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -153,6 +154,40 @@ class OrangePOSModule : Module() {
 
     Function("recordPrintedDeliveryOrder") { order: Map<String, Any?> ->
       LocalStore(context).recordPrintedDeliveryOrder(mapToJsonObject(order))?.let(::jsonObjectToMap)
+    }
+
+    AsyncFunction("printDeliveryReceipt") { orderJson: String, printerSettingsJson: String, storeName: String, copies: Int, promise: Promise ->
+      if (orderJson.toByteArray(Charsets.UTF_8).size > 256 * 1024 || printerSettingsJson.toByteArray(Charsets.UTF_8).size > 256 * 1024) {
+        promise.resolve(mapOf("ok" to false, "error" to "delivery_receipt_payload_too_large"))
+      } else {
+        val order = runCatching { JSONObject(orderJson) }.getOrNull()
+        val settings = runCatching { JSONObject(printerSettingsJson) }.getOrNull()
+        if (order == null || settings == null || order.optString("serviceMode") != "delivery") {
+          promise.resolve(mapOf("ok" to false, "error" to "invalid_delivery_receipt_payload"))
+        } else {
+          settings.optJSONArray("profiles")?.let { profiles ->
+            val receiptProfiles = JSONArray()
+            for (index in 0 until profiles.length()) {
+              val profile = profiles.optJSONObject(index) ?: continue
+              if (profile.optBoolean("enabled", false) && profile.optString("purpose") in setOf("receipt", "both")) {
+                receiptProfiles.put(JSONObject(profile.toString()).put("purpose", "receipt"))
+              }
+            }
+            settings.put("profiles", receiptProfiles)
+          } ?: settings.optJSONObject("labelPrinter")?.put("enabled", false)
+
+          var enqueueError = ""
+          val queued = runCatching {
+            NativeDeliveryPrintDispatcher.print(context, order, settings, storeName, copies.coerceIn(1, 5)) { success, message ->
+              promise.resolve(if (success) mapOf("ok" to true, "message" to message) else mapOf("ok" to false, "error" to message))
+            }
+          }.getOrElse { error ->
+            enqueueError = error.message ?: "native_delivery_receipt_failed"
+            false
+          }
+          if (!queued) promise.resolve(mapOf("ok" to false, "error" to enqueueError.ifBlank { "native_delivery_receipt_not_queued" }))
+        }
+      }
     }
 
     Function("markReprintPrintSubmitted") { id: String ->

@@ -198,6 +198,7 @@ export type FolderTestResult = {
 };
 export type RasterTemplateKind = "receipt" | "hold" | "kitchen" | "callNumber" | "label";
 export type RasterRenderResult = { ok: boolean; payloadBase64?: string; bytes?: number; error?: string };
+export type NativeDeliveryPrintResult = { ok: boolean; message?: string; error?: string };
 
 type NativeOrangePOS = {
   startServer(): boolean;
@@ -215,6 +216,7 @@ type NativeOrangePOS = {
   importDeliveryOrder(rawJson: string): DeliveryImportResult;
   recordPrintedTestOrder(order: RemoteOrder): boolean;
   recordPrintedDeliveryOrder(order: RemoteOrder): RemoteOrder | null;
+  printDeliveryReceipt(orderJson: string, printerSettingsJson: string, storeName: string, copies: number): Promise<NativeDeliveryPrintResult>;
   markReprintPrintSubmitted(id: string): boolean;
   acceptOrder(id: string): boolean;
   rejectOrder(id: string, blockPhone: boolean): boolean;
@@ -286,6 +288,9 @@ export const OrangePOSNative = {
   async importDeliveryOrder(rawJson: string): Promise<DeliveryImportResult> { return getNative()?.importDeliveryOrder(rawJson) ?? { ok: false, error: "native_module_unavailable" }; },
   async recordPrintedTestOrder(order: RemoteOrder): Promise<boolean> { return getNative()?.recordPrintedTestOrder(order) ?? false; },
   async recordPrintedDeliveryOrder(order: RemoteOrder): Promise<RemoteOrder | null> { return getNative()?.recordPrintedDeliveryOrder(order) ?? null; },
+  async printDeliveryReceipt(orderJson: string, printerSettingsJson: string, storeName: string, copies: number): Promise<NativeDeliveryPrintResult> {
+    return getNative()?.printDeliveryReceipt(orderJson, printerSettingsJson, storeName, copies) ?? { ok: false, error: "native_module_unavailable" };
+  },
   async markReprintPrintSubmitted(id: string): Promise<boolean> { return getNative()?.markReprintPrintSubmitted(id) ?? false; },
   async acceptOrder(id: string): Promise<boolean> { return getNative()?.acceptOrder(id) ?? false; },
   async rejectOrder(id: string, blockPhone = false): Promise<boolean> { return getNative()?.rejectOrder(id, blockPhone) ?? false; },

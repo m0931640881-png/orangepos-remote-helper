@@ -281,7 +281,22 @@ function formatTaipeiDateTime(value?: number | string) {
     hourCycle: "h23",
   }).formatToParts(date);
   const part = (type: string) => parts.find((entry) => entry.type === type)?.value || "";
-  return `${part("year")}/${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
+  return `${part("year")}/${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`.replace(/[\s\u00a0\u202f]+/g, " ");
+}
+
+function formatTaipeiShortDateTime(value?: number | string) {
+  const candidate = value != null && value !== "" ? new Date(value) : new Date();
+  const date = Number.isNaN(candidate.getTime()) ? new Date() : candidate;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Taipei",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const part = (type: string) => parts.find((entry) => entry.type === type)?.value || "";
+  return `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`.replace(/[\s\u00a0\u202f]+/g, " ");
 }
 
 function selfOrderPickupDescription(order: RemoteOrder) {
@@ -376,7 +391,7 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
   const printWidth = isDelivery ? Math.max(1, width - 2) : width;
   const divider = "-".repeat(width);
   const number = test ? "001" : visibleOrderNumber(order);
-  const time = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const time = formatTaipeiShortDateTime(order.createdAt);
   const selfOrderTime = formatTaipeiDateTime(order.createdAt);
   const selfNumber = test ? "#001" : selfOrderDisplayNumber(order, number);
   const selfOrderTitle = order.serviceMode === "instore_dinein" ? selfNumber : `取餐單號：${selfNumber}`;

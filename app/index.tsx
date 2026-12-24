@@ -34,7 +34,7 @@ const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
-const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.19";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.20";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
@@ -1197,14 +1197,27 @@ export default function HomeScreen() {
   const performReprint = async (order: RemoteOrder, kind: "receipt" | "kitchen" | "callNumber" | "label") => {
     try {
       let sourceOrder = order;
+      let nativeBridge: Awaited<ReturnType<typeof loadNativeBridge>> | null = null;
       if (order.serviceMode === "delivery") {
-        const snapshot = await (await loadNativeBridge()).getDeliverySnapshot(order.id);
+        nativeBridge = await loadNativeBridge();
+        const snapshot = await nativeBridge.getDeliverySnapshot(order.id);
         if (!snapshot) throw new Error("此單已無可用 180 天歷史快照，為避免重算金額，已拒絕補印。");
         sourceOrder = {
           ...order, id: snapshot.orderId, source: snapshot.platform, platformOrderId: snapshot.platformOrderId,
           total: snapshot.total, items: snapshot.items, note: snapshot.note || "", createdAt: snapshot.capturedAt,
           reprintFlag: true,
         };
+      }
+      if (kind === "receipt" && sourceOrder.serviceMode === "delivery" && nativeBridge) {
+        const nativeResult = await nativeBridge.printDeliveryReceipt(JSON.stringify(sourceOrder), JSON.stringify(printerSettings), storeName || "橘點門市", 1);
+        if (!nativeResult.ok) {
+          const reason = nativeResult.error || "外送收據補印傳輸失敗";
+          await keepForReprint(sourceOrder, printerSettings, storeName || "橘點門市", reason);
+          throw new Error(reason);
+        }
+        const status = `收據補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。`;
+        setPrinterStatus(status);
+        return;
       }
       const result = await printConfiguredOrder(sourceOrder, printerSettings, storeName || "橘點門市", 1, kind);
       const failed = result.allResults.find((item) => !item.success);

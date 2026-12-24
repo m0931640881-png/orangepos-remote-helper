@@ -338,7 +338,7 @@ object DeliveryOrderFormatter {
         ?: Instant.now()
       else -> Instant.now()
     }
-    return DateTimeFormatter.ofPattern("MM/dd\u2009HH:mm", Locale.forLanguageTag("zh-TW"))
+    return DateTimeFormatter.ofPattern("MM/dd HH:mm", Locale.forLanguageTag("zh-TW"))
       .withZone(zone).format(instant)
   }
 
