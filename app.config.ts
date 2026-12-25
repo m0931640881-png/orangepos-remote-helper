@@ -33,6 +33,11 @@ const config: ExpoConfig = {
     "expo-router",
     "expo-status-bar",
     "expo-sharing",
+    ["expo-camera", {
+      cameraPermission: "橘點遠端接單助手需要使用相機掃描手機載具條碼。",
+      recordAudioAndroid: false,
+      barcodeScannerEnabled: true,
+    }],
     ["expo-build-properties", {
       android: {
         minSdkVersion: 30,

@@ -867,15 +867,20 @@ internal class LocalStore(private val context: Context) {
   }
 
   data class CreateResult(val status: Int, val json: JSONObject)
-  fun createOrder(payload: JSONObject, clientIp: String = "", trustedStorefrontMenu: JSONObject? = null): CreateResult = synchronized(lock) {
+  fun createOrder(payload: JSONObject, clientIp: String = "", trustedStorefrontMenu: JSONObject? = null, internalStaffOrder: Boolean = false, internalQuickInvoiceOrder: Boolean = false): CreateResult = synchronized(lock) {
     val entitlement = licenseStatus()
     if (!entitlement.optBoolean("valid")) return@synchronized CreateResult(403, JSONObject().put("error", "license_expired").put("message", "7 天試用已到期，請輸入本機離線授權碼。"))
+    val staffOrder = internalStaffOrder
+    val quickInvoiceOrder = internalQuickInvoiceOrder
+    if (staffOrder && !engineerConfig().optBoolean("staffOrderModuleEnabled", false)) return@synchronized CreateResult(403, JSONObject().put("error", "staff_order_module_disabled"))
+    if (quickInvoiceOrder && !engineerConfig().optBoolean("quickInvoiceModuleEnabled", false)) return@synchronized CreateResult(403, JSONObject().put("error", "quick_invoice_module_disabled"))
     val wifiLocalOrder = payload.optBoolean("_wifiLocalOrder", false)
     val phone = cleanText(payload.optString("phone", ""), 20)
     val customerName = cleanText(payload.optString("customerName").ifBlank { payload.optString("pickupName").ifBlank { payload.optString("name") } }, 40)
     val serviceMode = payload.optString("serviceMode", "remote")
     if (serviceMode !in setOf("remote", "instore_dinein", "instore_takeout")) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_service_mode"))
-    val autoAccept = engineerConfig().optBoolean("autoAcceptOrders", true)
+    if ((staffOrder || quickInvoiceOrder) && serviceMode == "remote") return@synchronized CreateResult(400, JSONObject().put("error", "local_paid_order_requires_instore_mode"))
+    val autoAccept = if (staffOrder || quickInvoiceOrder) true else engineerConfig().optBoolean("autoAcceptOrders", true)
     payload.put("autoAccept", autoAccept)
     if (serviceMode == "remote" && !phone.matches(Regex("09[0-9]{8}"))) return@synchronized CreateResult(400, JSONObject().put("error", "phone_must_match_09XXXXXXXX"))
     val menu = menu()
@@ -908,7 +913,7 @@ internal class LocalStore(private val context: Context) {
       if (tableNumber !in allowedTables) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_table_number"))
     }
     val config = settings()
-    if (!scanEnabled(config)) return@synchronized CreateResult(403, JSONObject().put("error", "orders_not_accepted"))
+    if (!scanEnabled(config) && !staffOrder && !quickInvoiceOrder) return@synchronized CreateResult(403, JSONObject().put("error", "orders_not_accepted"))
     val blacklist = config.optJSONArray("blacklist") ?: JSONArray()
     if (phone.isNotBlank() && (0 until blacklist.length()).any { blacklist.optString(it) == phone }) return@synchronized CreateResult(403, JSONObject().put("error", "phone_blocked"))
     val allOrders = arr("orders"); val deviceId = payload.optString("deviceId", "").take(50)
@@ -957,6 +962,18 @@ internal class LocalStore(private val context: Context) {
       val input = inputItems.optJSONObject(i) ?: return@synchronized CreateResult(400, JSONObject().put("error", "invalid_item"))
       val quantity = input.optInt("quantity", input.optInt("qty", 1))
       if (quantity !in 1..99) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_quantity"))
+      if (quickInvoiceOrder) {
+        if (inputItems.length() != 1 || quantity != 1) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_quick_invoice_line"))
+        val amount = input.optDouble("unitPrice", input.optDouble("amount", Double.NaN))
+        if (!amount.isFinite() || amount <= 0.0 || amount > 1_000_000.0) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_quick_invoice_amount"))
+        val name = cleanText(input.optString("name", "快速金額"), 60).ifBlank { "快速金額" }
+        orderItems.put(JSONObject().put("id", "quick-amount").put("productId", "quick-amount").put("name", name)
+          .put("quantity", 1).put("qty", 1).put("unitPrice", amount).put("price", amount).put("printLabel", false)
+          .put("customizations", JSONArray()).put("choices", JSONArray()))
+        units += 1
+        computedTotal += amount
+        continue
+      }
       if (input.optBoolean("isOrderExtra", false)) {
         val extraId = input.optString("orderExtraId", input.optString("productId", input.optString("id"))).trim()
         val extra = (0 until orderExtras.length()).mapNotNull { orderExtras.optJSONObject(it) }
@@ -1067,7 +1084,7 @@ internal class LocalStore(private val context: Context) {
         computedTotal += addonPrice * quantity
       }
     }
-    val orderNoteGroups = menu.optJSONArray("orderNoteGroups") ?: JSONArray()
+    val orderNoteGroups = if (quickInvoiceOrder) JSONArray() else menu.optJSONArray("orderNoteGroups") ?: JSONArray()
     val suppliedOrderNoteSelections = payload.optJSONArray("orderNoteSelections") ?: JSONArray()
     val noteCounts = mutableMapOf<String, Int>()
     val validatedOrderNoteSelections = JSONArray()
@@ -1125,13 +1142,13 @@ internal class LocalStore(private val context: Context) {
     }
     val unitCap = config.optInt("maxOrderUnits", 15)
     val amountCap = config.optInt("maxOrderAmount", 1500).let { if (it <= 0) Int.MAX_VALUE else it }
-    if (units > unitCap) return@synchronized CreateResult(400, JSONObject().put("error", "order_units_exceed_limit").put("maxOrderUnits", unitCap))
-    if (computedTotal <= 0 || computedTotal > amountCap) return@synchronized CreateResult(400, JSONObject().put("error", "order_total_exceeds_limit").put("maxOrderAmount", amountCap))
+    if (!staffOrder && !quickInvoiceOrder && units > unitCap) return@synchronized CreateResult(400, JSONObject().put("error", "order_units_exceed_limit").put("maxOrderUnits", unitCap))
+    if (computedTotal <= 0 || (!staffOrder && !quickInvoiceOrder && computedTotal > amountCap)) return@synchronized CreateResult(400, JSONObject().put("error", "order_total_exceeds_limit").put("maxOrderAmount", amountCap))
     if (serviceMode == "remote" && !consumeCaptcha(deviceId, captcha)) return@synchronized invalidCaptchaResult(deviceId, phone, clientIp)
     val orderId = UUID.randomUUID().toString().replace("-", "").take(12)
     val orderType = when (serviceMode) { "remote" -> "REMOTE"; "instore_dinein" -> "DINE_IN"; else -> "TAKEOUT" }
     val sourceType = when (serviceMode) { "remote" -> "remote"; "instore_dinein" -> "dine_in"; else -> "takeout" }
-    val baseSourceLabel = when (serviceMode) { "remote" -> "遠端點餐"; "instore_dinein" -> "桌邊掃碼"; else -> "線上外帶" }
+    val baseSourceLabel = when { staffOrder -> "現場代點"; quickInvoiceOrder -> "快速金額開票"; else -> when (serviceMode) { "remote" -> "遠端點餐"; "instore_dinein" -> "桌邊掃碼"; else -> "線上外帶" } }
     val now = java.time.Instant.now()
     val twoHoursAgo = now.minusSeconds(2 * 60 * 60L)
     val isAdditionalOrder = (phone.isNotBlank() || serviceMode == "instore_dinein") && (0 until allOrders.length()).any { index ->
@@ -1155,8 +1172,20 @@ internal class LocalStore(private val context: Context) {
     val orderPhone = if (phone.isNotBlank()) phone else "店內顧客"
     val requestedCarrierId = cleanText(payload.optString("carrierId", ""), 8).uppercase(Locale.ROOT)
     if (requestedCarrierId.isNotEmpty() && !requestedCarrierId.matches(Regex("/[A-Z0-9.+-]{7}"))) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_carrier_id"))
+    val invoiceType = payload.optString("invoiceType", "paper")
+    if (invoiceType !in setOf("paper", "mobile_carrier", "company", "donation")) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_invoice_type"))
+    val buyerTaxId = cleanText(payload.optString("buyerTaxId", ""), 8)
+    val donationCode = cleanText(payload.optString("donationCode", ""), 7)
+    if (buyerTaxId.isNotBlank() && !buyerTaxId.matches(Regex("[0-9]{8}"))) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_buyer_tax_id"))
+    if (donationCode.isNotBlank() && !donationCode.matches(Regex("[0-9]{3,7}"))) return@synchronized CreateResult(400, JSONObject().put("error", "invalid_donation_code"))
+    if (invoiceType == "mobile_carrier" && requestedCarrierId.isBlank()) return@synchronized CreateResult(400, JSONObject().put("error", "carrier_id_required"))
+    if (invoiceType == "company" && buyerTaxId.isBlank()) return@synchronized CreateResult(400, JSONObject().put("error", "buyer_tax_id_required"))
+    if (invoiceType == "donation" && donationCode.isBlank()) return@synchronized CreateResult(400, JSONObject().put("error", "donation_code_required"))
     val carrierId = requestedCarrierId
     val ticketNumber = when {
+      staffOrder && serviceMode == "instore_dinein" -> "內用 ${nextDailyTicketNumber("staff_dinein_ticket")}號"
+      staffOrder -> "外帶 ${nextDailyTicketNumber("staff_takeout_ticket")}號"
+      quickInvoiceOrder -> "金額單 ${nextDailyTicketNumber("quick_invoice_ticket")}號"
       serviceMode == "remote" -> "線上點餐 ${nextDailyTicketNumber("online_qr_ticket")}號"
       wifiLocalOrder && serviceMode == "instore_dinein" -> "內用 ${nextDailyTicketNumber("wifi_local_dinein_ticket")}號"
       wifiLocalOrder && serviceMode == "instore_takeout" -> "外帶 ${nextDailyTicketNumber("wifi_local_takeout_ticket")}號"
@@ -1166,15 +1195,17 @@ internal class LocalStore(private val context: Context) {
     }
     val pickupTime = cleanText(payload.optString("pickupTime").ifBlank { payload.optString("scheduledTime") })
     val order = JSONObject().put("id", orderId).put("orderId", orderId).put("orderType", orderType)
-      .put("source", if (wifiLocalOrder) "wifi_local" else "qr_remote").put("sourceType", sourceType)
-      .put("sourceLabel", if (wifiLocalOrder) "店內 Wi-Fi $baseSourceLabel" else sourceLabel).put("status", if (autoAccept) "preparing" else "pending")
+      .put("source", if (staffOrder) "staff_order" else if (quickInvoiceOrder) "quick_invoice" else if (wifiLocalOrder) "wifi_local" else "qr_remote").put("sourceType", if (staffOrder || quickInvoiceOrder) baseSourceLabel else sourceType)
+      .put("sourceLabel", if (staffOrder || quickInvoiceOrder) baseSourceLabel else if (wifiLocalOrder) "店內 Wi-Fi $baseSourceLabel" else sourceLabel).put("status", if (autoAccept) "preparing" else "pending")
       .put("orderNumber", ticketNumber).put("shortOrderId", ticketNumber).put("queueNumber", ticketNumber).put("ticketNumber", ticketNumber)
       .put("phone", cleanText(orderPhone, 20)).put("phoneNumber", cleanText(orderPhone, 20)).put("customerPhone", cleanText(orderPhone, 20))
       .put("deviceId", deviceId).put("pickupTime", pickupTime).put("scheduledTime", pickupTime)
-      .put("serviceMode", serviceMode).put("tableNumber", tableNumber).put("carrierId", carrierId).put("clientRequestId", clientRequestId)
+      .put("serviceMode", serviceMode).put("tableNumber", tableNumber).put("carrierId", carrierId).put("invoiceType", invoiceType)
+      .put("buyerTaxId", buyerTaxId).put("donationCode", donationCode).put("clientRequestId", clientRequestId)
       .put("isAdditionalOrder", isAdditionalOrder).put("note", orderNote).put("remarks", orderNote).put("orderNote", orderNote)
       .put("ticketNumber", ticketNumber).put("items", orderItems).put("orderNoteSelections", validatedOrderNoteSelections)
       .put("total", computedTotal).put("amount", computedTotal).put("units", units).put("createdAt", now.toString())
+    if (staffOrder || quickInvoiceOrder) order.put("paymentStatus", "unpaid").put("paid", false)
     if (customerName.isNotBlank()) order.put("customerName", customerName)
     allOrders.put(order); putArr("orders", allOrders)
     CreateResult(201, JSONObject().put("success", true).put("order", order))
@@ -1469,6 +1500,67 @@ internal class LocalStore(private val context: Context) {
     }
     null
   }
+  fun markOrderPaid(id: String, payment: JSONObject): JSONObject? = synchronized(lock) {
+    if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@synchronized null
+    val all = arr("orders")
+    for (i in 0 until all.length()) {
+      val item = all.optJSONObject(i) ?: continue
+      if (item.optString("id") != id) continue
+      if (item.optString("status") in setOf("cancelled", "canceled", "rejected") || item.optBoolean("paid") || item.optString("paymentStatus") == "paid") return@synchronized null
+      val total = item.optDouble("total", Double.NaN)
+      val tender = payment.optDouble("paidAmount", Double.NaN)
+      if (!total.isFinite() || total <= 0.0 || total % 1.0 != 0.0 || !tender.isFinite() || tender % 1.0 != 0.0 || tender < total || tender > 1_000_000_000.0) return@synchronized null
+      val invoiceType = payment.optString("invoiceType", item.optString("invoiceType", "paper"))
+      if (invoiceType !in setOf("paper", "mobile_carrier", "company", "donation")) return@synchronized null
+      val carrier = payment.optString("carrierId", item.optString("carrierId", "")).uppercase(Locale.ROOT)
+      val taxId = payment.optString("buyerTaxId", item.optString("buyerTaxId", "")).filter { it.isDigit() }
+      val donation = payment.optString("donationCode", item.optString("donationCode", "")).filter { it.isDigit() }
+      if (invoiceType == "mobile_carrier" && !carrier.matches(Regex("/[A-Z0-9.+-]{7}"))) return@synchronized null
+      if (invoiceType == "company" && !taxId.matches(Regex("[0-9]{8}"))) return@synchronized null
+      if (invoiceType == "donation" && !donation.matches(Regex("[0-9]{3,7}"))) return@synchronized null
+      // A safely reopened payment may still carry the previous (already voided) invoice fields.
+      // Keep the invoice in its bounded history, but never present it as the new payment's invoice.
+      item.remove("invoiceStatus")
+      item.remove("invoiceError")
+      item.remove("invoice")
+      item.remove("invoiceNumber")
+      item.put("paymentStatus", "paid").put("paid", true).put("paidAmount", tender.toLong())
+        .put("changeAmount", (tender - total).toLong()).put("paymentMethod", "cash")
+        .put("paidAt", java.time.Instant.now().toString()).put("paymentOrigin", "local_checkout").put("invoiceType", invoiceType)
+        .put("carrierId", carrier).put("buyerTaxId", taxId).put("donationCode", donation)
+        .put("buyerName", payment.optString("buyerName", item.optString("buyerName", "" )).take(100))
+        .put("buyerAddress", payment.optString("buyerAddress", item.optString("buyerAddress", "")).take(200))
+        .put("buyerPhone", payment.optString("buyerPhone", item.optString("buyerPhone", "")).filter { it.isDigit() }.take(20))
+        .put("buyerEmail", payment.optString("buyerEmail", item.optString("buyerEmail", "")).take(100))
+        .put("updatedAt", java.time.Instant.now().toString())
+      if (!prefs.edit().putString("orders", all.toString()).commit()) return@synchronized null
+      return@synchronized JSONObject(item.toString())
+    }
+    null
+  }
+  fun reopenOrderPayment(id: String): JSONObject? = synchronized(lock) {
+    if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}"))) return@synchronized null
+    val all = arr("orders")
+    for (i in 0 until all.length()) {
+      val item = all.optJSONObject(i) ?: continue
+      if (item.optString("id") != id) continue
+      if (item.optString("paymentStatus") != "paid" || item.optString("status") in setOf("cancelled", "canceled", "rejected")) return@synchronized null
+      val priorPayments = item.optJSONArray("paymentHistory") ?: JSONArray()
+      val paymentHistory = JSONArray()
+      for (index in (priorPayments.length() - 49).coerceAtLeast(0) until priorPayments.length()) priorPayments.optJSONObject(index)?.let { paymentHistory.put(JSONObject(it.toString())) }
+      paymentHistory.put(JSONObject().put("paymentStatus", "paid").put("paidAmount", item.optLong("paidAmount"))
+        .put("changeAmount", item.optLong("changeAmount")).put("paymentMethod", item.optString("paymentMethod"))
+        .put("paidAt", item.optString("paidAt")).put("invoiceStatus", item.optString("invoiceStatus"))
+        .put("invoiceNumber", item.optString("invoiceNumber", item.optJSONObject("invoice")?.optString("invoiceNumber", "") ?: "")))
+      item.put("paymentHistory", paymentHistory)
+      item.put("paymentStatus", "unpaid").put("paid", false).put("paidAmount", 0).put("changeAmount", 0)
+        .put("invoiceIssueAttempt", item.optInt("invoiceIssueAttempt", 0) + 1)
+        .put("paymentReopenedAt", java.time.Instant.now().toString()).put("updatedAt", java.time.Instant.now().toString())
+      if (!prefs.edit().putString("orders", all.toString()).commit()) return@synchronized null
+      return@synchronized JSONObject(item.toString())
+    }
+    null
+  }
   fun pending(): JSONArray = JSONArray().also { out -> val all = orders(); for (i in 0 until all.length()) all.optJSONObject(i)?.takeIf { it.optString("status") == "pending" }?.let(out::put) }
   fun history(): JSONArray = JSONArray().also { out -> val all = orders(); for (i in 0 until all.length()) all.optJSONObject(i)?.let(out::put) }
   fun order(id: String): JSONObject? = synchronized(lock) {
@@ -1500,6 +1592,9 @@ internal class LocalStore(private val context: Context) {
     }
     if (!config.has("printerModuleEnabled")) config.put("printerModuleEnabled", true)
     if (!config.has("invoiceModuleEnabled")) config.put("invoiceModuleEnabled", true)
+    if (!config.has("staffOrderModuleEnabled")) config.put("staffOrderModuleEnabled", false)
+    if (!config.has("quickInvoiceModuleEnabled")) config.put("quickInvoiceModuleEnabled", false)
+    if (!config.has("eInvoiceModuleEnabled")) config.put("eInvoiceModuleEnabled", false)
     if (!config.has("reconciliationModuleEnabled")) config.put("reconciliationModuleEnabled", true)
     if (!config.has("stealthModeEnabled")) config.put("stealthModeEnabled", false)
     config.put("redirectServerUrl", normalizedRedirectServerUrl(config.optString("redirectServerUrl")))
@@ -1545,6 +1640,9 @@ internal class LocalStore(private val context: Context) {
     for ((key, defaultValue) in listOf("printerModuleEnabled" to true, "invoiceModuleEnabled" to true, "reconciliationModuleEnabled" to true, "stealthModeEnabled" to false)) {
       if (!saved.has(key)) saved.put(key, currentConfig.optBoolean(key, defaultValue))
     }
+    for (key in listOf("staffOrderModuleEnabled", "quickInvoiceModuleEnabled", "eInvoiceModuleEnabled")) {
+      if (!saved.has(key)) saved.put(key, currentConfig.optBoolean(key, false))
+    }
     val secretFields = listOf("ecpayHashKey", "ecpayHashIV", "amegoAppKey", "mofQrAesKey", "testEcpayHashKey", "testEcpayHashIV", "testAmegoAppKey", "testMofQrAesKey", "smtpPassword")
     val encrypted = try { JSONObject(prefs.getString("engineer_secret_fields", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
     secretFields.forEach { name ->
@@ -1589,8 +1687,31 @@ internal class LocalStore(private val context: Context) {
     for (i in 0 until all.length()) {
       val current = all.optJSONObject(i) ?: continue
       if (current.optString("id") == id) {
-        for (key in listOf("invoiceStatus", "invoiceError", "invoice")) if (order.has(key)) current.put(key, order.get(key))
-        putArr("orders", all); return@synchronized true
+        val previousInvoice = current.optJSONObject("invoice")
+        val nextInvoice = order.optJSONObject("invoice")
+        val previousNumber = previousInvoice?.optString("invoiceNumber").orEmpty()
+        val nextNumber = nextInvoice?.optString("invoiceNumber").orEmpty()
+        fun archiveInvoice(invoice: JSONObject, status: String) {
+          val number = invoice.optString("invoiceNumber").trim()
+          if (number.isBlank()) return
+          val history = current.optJSONArray("invoiceHistory") ?: JSONArray()
+          val index = (0 until history.length()).firstOrNull { history.optJSONObject(it)?.optString("invoiceNumber") == number }
+          val archived = JSONObject(invoice.toString()).put("invoiceStatus", status)
+          if (index == null) history.put(archived) else history.put(index, archived)
+          val bounded = JSONArray()
+          for (historyIndex in (history.length() - 50).coerceAtLeast(0) until history.length()) {
+            history.optJSONObject(historyIndex)?.let { bounded.put(JSONObject(it.toString())) }
+          }
+          current.put("invoiceHistory", bounded)
+        }
+        if (previousInvoice != null && previousNumber.isNotBlank() && nextNumber.isNotBlank() && previousNumber != nextNumber) {
+          archiveInvoice(previousInvoice, current.optString("invoiceStatus", "issued"))
+        }
+        if (nextInvoice != null && order.optString("invoiceStatus") in setOf("voided", "rejected")) {
+          archiveInvoice(nextInvoice, order.optString("invoiceStatus"))
+        }
+        for (key in listOf("invoiceStatus", "invoiceError", "invoice", "invoiceNumber", "invoiceIssueAttempt")) if (order.has(key)) current.put(key, order.get(key))
+        return@synchronized prefs.edit().putString("orders", all.toString()).commit()
       }
     }
     false

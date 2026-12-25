@@ -625,7 +625,39 @@ class OrangePOSServerService : Service() {
       connection.outputStream.use { output -> output.write(payload.toString().toByteArray(Charsets.UTF_8)) }
       val status = connection.responseCode
       if (status in 200..299) {
-        connection.inputStream?.use { input -> while (input.read() != -1) Unit }
+        val responseBody = connection.inputStream?.use { input ->
+          val buffer = ByteArray(4096)
+          val body = StringBuilder()
+          var totalBytes = 0
+          while (totalBytes < 64 * 1024) {
+            val read = input.read(buffer, 0, minOf(buffer.size, 64 * 1024 - totalBytes))
+            if (read <= 0) break
+            body.append(String(buffer, 0, read, Charsets.UTF_8))
+            totalBytes += read
+          }
+          body.toString()
+        }.orEmpty()
+        if (responseBody.isNotBlank()) {
+          runCatching {
+            val enabledModules = JSONObject(responseBody).optJSONObject("enabledModules") ?: return@runCatching
+            val updatedConfig = store.engineerConfig()
+            var hasBooleanModuleValue = false
+            listOf(
+              "staffOrder" to "staffOrderModuleEnabled",
+              "quickInvoice" to "quickInvoiceModuleEnabled",
+              "eInvoice" to "eInvoiceModuleEnabled",
+            ).forEach { (remoteKey, localKey) ->
+              val remoteValue = enabledModules.opt(remoteKey)
+              if (remoteValue is Boolean) {
+                updatedConfig.put(localKey, remoteValue)
+                hasBooleanModuleValue = true
+              }
+            }
+            if (hasBooleanModuleValue) store.saveEngineerConfig(updatedConfig)
+          }.onFailure { error ->
+            Log.w("OrangePOSServer", "Tunnel heartbeat module authorization sync failed", error)
+          }
+        }
         latestTunnelUrl = tunnelUrl
         reportPrefs.edit().putString("registered_fingerprint", registrationFingerprint).apply()
         setReportState("success", "已成功取得通道並上報總部：$tunnelUrl", "HTTP_$status")

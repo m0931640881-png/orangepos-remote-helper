@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import type { ErrorBoundaryProps } from "expo-router";
 import {
   AppState,
@@ -16,15 +16,16 @@ import {
   View,
   type ScrollViewInstance,
 } from "react-native";
-import type { DeliveryReport, EngineerConfig, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterPurpose, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
+import type { DeliveryReport, EngineerConfig, InvoiceProviderSyncResult, InvoiceQuotaWarnings, LabelPrinterSettings, LicenseStatus, LocalOperations, ModuleModes, OperationMode, PrinterProfile, PrinterPurpose, PrinterSettings, RemoteOrder } from "@/lib/orangepos/native";
 import { RouterErrorFallback } from "@/lib/GlobalErrorBoundary";
 import { listPairedPrinters, printRawBatch, requestPrinterUsbPermission, scanNetworkPrinters, scanUsbPrinters, type PrinterDevice } from "@/lib/orangepos/printer";
-import { labelText, printConfiguredOrder, printDailyOperationsReport, printOrder, printOrderLabels, printPrinterTemplateTest, printTemplateRaster, printVoidKitchenNotification, printerTarget } from "@/lib/orangepos/printing";
+import { labelText, printConfiguredOrder, printDailyOperationsReport, printInvoiceProof, printOrder, printOrderLabels, printPrinterTemplateTest, printReceiptReport, printTemplateRaster, printVoidKitchenNotification, printerTarget } from "@/lib/orangepos/printing";
 import { summarizeTodayOrders, type DailyOperationsSummary } from "@/lib/orangepos/daily-report";
 import { cacheOrderHistory } from "@/lib/orangepos/order-history-cache";
 import { clearPendingPrintQueue, enqueueFailedPrint, readPendingPrintQueue, removeQueuedPrint, type PendingPrintEntry } from "@/lib/orangepos/print-queue";
 import { createPrinterProfile, emptyPrinterProfiles, migratePrinterProfiles } from "@/lib/orangepos/printer-profiles";
 import { MenuManagementModal } from "@/app/menu-management-modal";
+import { CheckoutModal, QuickInvoiceModal, StaffOrderModal } from "@/app/paid-order-modals";
 import { SmartSplitSettingsModal } from "@/app/smart-split-settings-modal";
 import { createDefaultKitchenSmartSplitSettings, isKitchenSmartSplitCustomized, normalizeKitchenSmartSplitSettings } from "@/lib/orangepos/kitchen-routing";
 
@@ -68,6 +69,27 @@ function receiptCopiesFromConfig(value: unknown): 1 | 2 | 3 {
   return value === 2 || value === 3 ? value : 1;
 }
 
+function SettingsAccordionSection(props: { title: string; summary?: string; children: ReactNode; onConfirm: () => Promise<boolean | void> | boolean | void }) {
+  const [expanded, setExpanded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const confirm = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const saved = await props.onConfirm();
+      if (saved !== false) setExpanded(false);
+    } catch (error) { Alert.alert("設定保存失敗", errorText(error)); }
+    finally { setSaving(false); }
+  };
+  return <View style={extraStyles.settingsAccordion}>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded((value) => !value)} style={extraStyles.settingsAccordionHeader}>
+      <View style={{ flex: 1 }}><Text style={styles.operationTitle}>{props.title}</Text>{props.summary ? <Text style={styles.helpText}>{props.summary}</Text> : null}</View>
+      <Text style={styles.outlineButtonText}>{expanded ? "▲ 收合" : "▼ 展開"}</Text>
+    </Pressable>
+    {expanded ? <View style={extraStyles.settingsAccordionContent}>{props.children}<Pressable accessibilityRole="button" style={[styles.primaryButton, saving && styles.disabledButton]} disabled={saving} onPress={() => void confirm()}><Text style={styles.primaryButtonText}>{saving ? "保存中…" : "✅ 確定（儲存並收合）"}</Text></Pressable></View> : null}
+  </View>;
+}
+
 export function ErrorBoundary(props: ErrorBoundaryProps) {
   return <RouterErrorFallback {...props} />;
 }
@@ -106,6 +128,9 @@ export default function HomeScreen() {
   const [showGeneralSettings, setShowGeneralSettings] = useState(false);
   const [showSmartSplitSettings, setShowSmartSplitSettings] = useState(false);
   const [showMenuManagement, setShowMenuManagement] = useState(false);
+  const [showStaffOrder, setShowStaffOrder] = useState(false);
+  const [showQuickInvoice, setShowQuickInvoice] = useState(false);
+  const [checkoutOrder, setCheckoutOrder] = useState<RemoteOrder | null>(null);
   const [autoAcceptOrders, setAutoAcceptOrders] = useState(true);
   const [deliveryAccessibilityEnabled, setDeliveryAccessibilityEnabled] = useState(false);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(false);
@@ -160,6 +185,8 @@ export default function HomeScreen() {
   const [showSupportQr, setShowSupportQr] = useState(false);
   const [showHqQr, setShowHqQr] = useState(false);
   const [engineerPassword, setEngineerPassword] = useState("");
+  const [invoiceQuotaHome, setInvoiceQuotaHome] = useState<InvoiceQuotaWarnings | null>(null);
+  const [invoiceHomeSyncBusy, setInvoiceHomeSyncBusy] = useState(false);
   const [cloudflareToken, setCloudflareToken] = useState("");
   const [publicUrl, setPublicUrl] = useState("");
   const [redirectServerUrl, setRedirectServerUrl] = useState(DEFAULT_REDIRECT_SERVER_URL);
@@ -195,6 +222,22 @@ export default function HomeScreen() {
   const orderSoundRef = useRef(orderSound);
   const storeNameRef = useRef(config.storeName);
   const pendingReminderAt = useRef(new Map<string, number>());
+  const refreshHomeInvoiceQuota = useCallback(async () => {
+    if (config.eInvoiceModuleEnabled !== true || config.invoiceModuleEnabled === false) {
+      setInvoiceQuotaHome(null);
+      return;
+    }
+    try {
+      const native = await loadNativeBridge();
+      setInvoiceQuotaHome(await native.getInvoiceQuotaWarnings());
+    } catch { setInvoiceQuotaHome(null); }
+  }, [config.eInvoiceModuleEnabled, config.invoiceModuleEnabled]);
+  useEffect(() => {
+    void refreshHomeInvoiceQuota();
+    const timer = setInterval(() => void refreshHomeInvoiceQuota(), 60_000);
+    const subscription = AppState.addEventListener("change", (state) => { if (state === "active") void refreshHomeInvoiceQuota(); });
+    return () => { clearInterval(timer); subscription.remove(); };
+  }, [refreshHomeInvoiceQuota]);
   const handledNotificationNonces = useRef(new Set<string>());
   const notificationPrintBusy = useRef(false);
   const printerModuleEnabledRef = useRef(printerModuleEnabled);
@@ -1271,6 +1314,48 @@ export default function HomeScreen() {
     ]);
   };
 
+  const reopenPaidCheckout = (order: RemoteOrder) => {
+    const invoiceNumber = String(order.invoiceNumber || order.invoice?.invoiceNumber || "").trim();
+    Alert.alert("作廢發票並重開收款？", `訂單 ${visibleOrderNumber(order)} 將先呼叫電子發票作廢，再恢復為未收款。${invoiceNumber ? `\n發票號碼：${invoiceNumber}` : "\n若有已開立發票，系統會先向服務商確認作廢。"}`, [
+      { text: "取消", style: "cancel" },
+      { text: "確認作廢並重開", style: "destructive", onPress: () => void (async () => {
+        try {
+          const result = await (await loadNativeBridge()).reopenPaidOrder(order.id, "收款作廢後重開");
+          if (!result.ok) throw new Error(result.error || "發票作廢未確認，付款狀態未重開");
+          await refresh();
+          Alert.alert("已恢復未收款", result.invoiceVoid?.invoiceStatus === "voided" ? "發票已作廢，訂單已恢復未收款，可重新收款開票。" : "未發現已開立發票，訂單已恢復未收款，可重新收款。請確認訂單狀態。 ");
+        } catch (error) { Alert.alert("重開失敗", errorText(error)); }
+      })() },
+    ]);
+  };
+
+  const settleCheckout = async (payment: Record<string, unknown>) => {
+    if (!checkoutOrder) throw new Error("找不到目前要結帳的訂單。");
+    const orderId = checkoutOrder.id;
+    const result = await (await loadNativeBridge()).settleOrder(orderId, payment);
+    if (!result.ok || !result.order) throw new Error(result.error || "收款保存失敗");
+    setOrders((current) => current.map((order) => order.id === orderId ? result.order! : order));
+    setCheckoutOrder(null);
+    await refresh();
+    const invoiceStatus = result.order.invoiceStatus;
+    const persistenceWarning = result.warning ? `\n\n${result.warning}` : "";
+    if (["unknown", "rejected", "disabled"].includes(String(invoiceStatus || ""))) {
+      Alert.alert("收款已保存；發票需處理", `${invoiceStatus === "unknown" ? "開票結果不明，請先向服務商查詢，不要盲目重送。" : invoiceStatus === "rejected" ? "服務商拒絕開票，請確認資料或依規定人工處理。" : "發票憑證尚未完整設定，未呼叫服務商。"}\n${result.order.invoiceError || ""}${persistenceWarning}`);
+    } else if (invoiceStatus === "issued") {
+      const issuedInvoiceNumber = result.order.invoice?.invoiceNumber || result.order.invoiceNumber || "";
+      if (["paper", "company"].includes(String(result.order.invoiceType))) {
+        const results = await printInvoiceProof(result.order, printerSettingsRef.current, storeNameRef.current || "橘點門市");
+        const failed = results.find((item) => !item.success);
+        Alert.alert(failed ? "發票已開立；證明聯列印未完成" : "收款、開票與證明聯已送印",
+          failed ? `發票 ${issuedInvoiceNumber} 已開立，請勿重複開票。列印問題：${failed.error || "未完成"}${persistenceWarning}` : `發票 ${issuedInvoiceNumber} 已開立；證明聯已送至${printerSettingsRef.current.invoicePrinterMode === "dedicated" ? "專用發票印表機" : "主收據印表機"}。請確認實際出紙。${persistenceWarning}`);
+      } else {
+        Alert.alert("收款與開票完成", `發票 ${issuedInvoiceNumber} 已開立；載具／捐贈發票不列印紙本證明聯。${persistenceWarning}`);
+      }
+    } else {
+      Alert.alert("收款已保存", `實收 ${money(Number(result.order.paidAmount) || 0)}，找零 ${money(Number(result.order.changeAmount) || 0)}。${config.eInvoiceModuleEnabled === true ? "" : "電子發票模組未啟用，本次未呼叫開票服務。"}${persistenceWarning}`);
+    }
+  };
+
   const loadDeliveryReport = async () => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(deliveryReportFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(deliveryReportTo)) {
       Alert.alert("日期格式錯誤", "請使用 YYYY-MM-DD 格式輸入查帳起訖日期。");
@@ -1312,7 +1397,7 @@ export default function HomeScreen() {
       lines.push("", "訂單明細");
       for (const row of deliveryReport.orders || []) lines.push(`${row.date} ${row.platform} ${row.platformOrderId || row.orderId}`, `${row.voided ? "作廢扣除" : row.status} 原價${money(row.originalAmount)} 抽成${money(row.commissionAmount)} 淨額${money(row.netAmount)}`);
       const payload = `\u001b@\u001ba\u0001${lines.join("\n")}\n\n\n`;
-      const result = await printRawBatch([{ id: `delivery-report-${Date.now()}`, payload, profile: printerTarget(printerSettings, "receipt", printerSettings.paperWidth) }]);
+      const result = await printReceiptReport(payload, printerSettings, `delivery-report-${Date.now()}`);
       const failed = result.find((item) => !item.success);
       if (failed) throw new Error(failed.error || "印表機傳輸失敗");
       Alert.alert("對帳單已送出", "資料已送至印表機通道；仍需確認實際出紙內容。");
@@ -1330,6 +1415,32 @@ export default function HomeScreen() {
     } finally { setDailyReportBusy(false); }
   };
 
+  const handlePaidOrderCreated = async (order: RemoteOrder) => {
+    setShowStaffOrder(false);
+    setShowQuickInvoice(false);
+    knownOrderIds.current.add(order.id);
+    autoPrintedOrderIds.current.add(order.id);
+    setOrders((current) => [order, ...current.filter((entry) => entry.id !== order.id)]);
+    try {
+      const result = await printConfiguredOrder(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", Math.max(1, printerSettingsRef.current.copies));
+      const failed = result.allResults.find((entry) => !entry.success);
+      if (failed) {
+        await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", failed.error || "店員代點單列印失敗");
+        setPrinterStatus(`本機訂單已保存；列印未完成：${failed.error || "請檢查印表機"}`);
+        Alert.alert("訂單已保存，列印未完成", `${failed.error || "請檢查印表機設定"}\n訂單仍保存在本機，可稍後補印。`);
+      } else {
+        setPrinterStatus(`✅ ${order.sourceLabel || "本機訂單"} #${visibleOrderNumber(order)} 已保存並送往收據／廚房／標籤列印路由；仍請確認實際出紙。`);
+        Alert.alert("本機訂單已建立", `單號 ${visibleOrderNumber(order)}；狀態：未收款。列印資料已送出，請確認實際出紙。`);
+      }
+    } catch (error) {
+      await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", errorText(error));
+      setPrinterStatus(`本機訂單已保存；列印錯誤：${errorText(error)}`);
+      Alert.alert("本機訂單已保存，列印錯誤", errorText(error));
+    }
+    await refresh();
+    setCheckoutOrder(order);
+  };
+
   const saveDeliveryRates = async () => {
     const uber = Number(uberCommissionRate);
     const panda = Number(foodpandaCommissionRate);
@@ -1345,7 +1456,7 @@ export default function HomeScreen() {
     } catch (error) { Alert.alert("抽成率保存失敗", errorText(error)); }
   };
 
-  const activate = async () => {
+  const activate = async (closePanel = true) => {
     setBusy(true);
     try {
       const native = await loadNativeBridge();
@@ -1368,6 +1479,10 @@ export default function HomeScreen() {
       if (!saved.saved) throw new Error("工程師設定儲存失敗");
       setConfig(nextConfig);
       setFolderUri(nextConfig.folderUri || "");
+      if (!closePanel) {
+        updateStartupStatus("設定已保存。", false);
+        return true;
+      }
       await storage.setItem(SETUP_KEY, "yes");
       setConfigured(true);
       setShowEngineerPanel(false);
@@ -1390,8 +1505,10 @@ export default function HomeScreen() {
           reportFailure("工程師設定保存後的服務啟動", error);
         }
       })();
+      return true;
     } catch (error) {
       reportFailure("工程師開通／服務啟動", error);
+      return false;
     } finally { setBusy(false); }
   };
 
@@ -1474,6 +1591,20 @@ export default function HomeScreen() {
     } catch (error) { reportFailure(kind === "accessibility" ? "無障礙設定捷徑" : kind === "battery" ? "電池最佳化設定捷徑" : "受限制設定引導", error); }
   };
 
+  const syncInvoiceFromHome = async () => {
+    if (invoiceHomeSyncBusy) return;
+    setInvoiceHomeSyncBusy(true);
+    try {
+      const native = await loadNativeBridge();
+      const result = await native.syncInvoiceProvider();
+      setInvoiceQuotaHome(await native.getInvoiceQuotaWarnings());
+      setConfig(await native.getEngineerConfig());
+      Alert.alert(result.ok ? "檢查完成" : "檢查未完成", result.message);
+    } catch (error) {
+      Alert.alert("加值中心檢查失敗", errorText(error));
+    } finally { setInvoiceHomeSyncBusy(false); }
+  };
+
   const engineerModalProps = {
     visible: showEngineerPanel,
     onClose: () => setShowEngineerPanel(false),
@@ -1489,6 +1620,12 @@ export default function HomeScreen() {
     uberCommissionRate, setUberCommissionRate, foodpandaCommissionRate, setFoodpandaCommissionRate,
     onShowDeliveryReport: () => { setDeliveryReportReturnToEngineer(true); setShowEngineerPanel(false); setShowDeliveryReport(true); }, onSaveDeliveryRates: () => void saveDeliveryRates(),
     onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void saveEngineerModuleSettings(key),
+    onSyncInvoiceProvider: async (settings: EngineerConfig) => {
+      const native = await loadNativeBridge();
+      const saved = await native.saveEngineerConfig(settings);
+      if (!saved.saved) throw new Error("目前發票設定未能保存；尚未呼叫供應商。");
+      return native.syncInvoiceProvider();
+    },
     onChangeAutoOpenDeliveryDetails: changeAutoOpenDeliveryDetails,
     onChangeAutoPrint: changeAutoPrint,
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
@@ -1497,7 +1634,7 @@ export default function HomeScreen() {
     onLoadPrinterDevices: loadPrinterDevices, onSelectPrinterDevice: selectPrinterDevice, onTestPrinter: printTestReceipt, onTestLabel: printTestLabel,
     folderUri, backupFolderUri, folderTest, backupStatus, busy,
     onChooseFolder: chooseFolder, onTestFolder: testFolder, onChooseBackupFolder: chooseUsbFolder,
-    onExportBackup: exportBackup, onRestoreBackup: restoreBackup, onSave: activate,
+    onExportBackup: exportBackup, onRestoreBackup: restoreBackup, onSave: activate, onSaveSection: () => activate(false),
     hqQrUrl, qrCodeComponent: qrCodeComponent, showHqQr, onToggleHqQr: () => setShowHqQr((value) => !value),
     settings: config, onSettingsChange: (patch: Partial<EngineerConfig>) => setConfig((current) => ({ ...current, ...patch })), licenseStatus, licenseFeedback, onValidateLicense: validateOfflineLicense,
   };
@@ -1597,10 +1734,10 @@ export default function HomeScreen() {
           {moduleModes.foodpanda ? <Pressable accessibilityRole="button" onPress={() => void openSystemSetting("accessibility")} style={styles.deliveryStatusRow}><View style={[styles.led, deliveryAccessibilityEnabled ? styles.ledOn : styles.ledOff]} /><Text style={[styles.deliveryStatusText, deliveryAccessibilityEnabled ? styles.deliveryStatusSuccess : styles.deliveryStatusError]}>{deliveryAccessibilityEnabled ? "foodpanda 正常接單中" : "foodpanda 異常（請檢查）・點此開啟設定"}</Text></Pressable> : null}
         </View> : null}
         <View style={styles.headerControls}>
-          <View style={styles.acceptModePanel}><Text style={styles.acceptModeTitle}>接單方式</Text><View style={styles.acceptModeButtons}>
-            <Pressable accessibilityRole="button" accessibilityState={{ selected: autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(true)} style={[styles.acceptModeButton, autoAcceptOrders && styles.acceptModeButtonActive]}><Text style={[styles.acceptModeText, autoAcceptOrders && styles.acceptModeTextActive]}>自動接單</Text></Pressable>
-            <Pressable accessibilityRole="button" accessibilityState={{ selected: !autoAcceptOrders }} onPress={() => void changeAutoAcceptMode(false)} style={[styles.acceptModeButton, !autoAcceptOrders && styles.acceptModeButtonManual]}><Text style={[styles.acceptModeText, !autoAcceptOrders && styles.acceptModeTextManual]}>手動接單{pendingCount ? `（${pendingCount}）` : ""}</Text></Pressable>
-          </View></View>
+          {(config.staffOrderModuleEnabled === true || config.quickInvoiceModuleEnabled === true) ? <View style={{ flexDirection: "row", flex: 1, gap: 7 }}>
+            {config.staffOrderModuleEnabled === true ? <Pressable accessibilityRole="button" onPress={() => setShowStaffOrder(true)} style={[styles.settingsButton, { flex: 1, backgroundColor: "#126B45", borderColor: "#126B45" }]}><Text style={[styles.settingsButtonText, { color: "#FFFFFF" }]}>✍️ 店員代客點餐</Text></Pressable> : null}
+            {config.quickInvoiceModuleEnabled === true ? <Pressable accessibilityRole="button" onPress={() => setShowQuickInvoice(true)} style={[styles.settingsButton, { flex: 1, backgroundColor: "#315A85", borderColor: "#315A85" }]}><Text style={[styles.settingsButtonText, { color: "#FFFFFF" }]}>🧾 快速金額開票</Text></Pressable> : null}
+          </View> : null}
           {moduleModes.single ? <Pressable accessibilityRole="button" style={[styles.settingsButton, { backgroundColor: "#EF6A24", borderColor: "#EF6A24" }]} onPress={() => setShowMenuManagement(true)}><Text style={[styles.settingsButtonText, { color: "#FFFFFF" }]}>菜單設定</Text></Pressable> : null}
           <Pressable accessibilityRole="button" style={styles.settingsButton} onPress={() => setShowGeneralSettings(true)}><Text style={styles.settingsButtonText}>一般設定</Text></Pressable>
         </View>
@@ -1628,14 +1765,26 @@ export default function HomeScreen() {
           void saveLocalOperations({ temporaryClosed: localOperations.temporaryClosed, weeklyOpenDays: WEEKDAYS.map((item) => item.id).filter((id) => days.has(id)) });
         }} />
         <FixedLinksCard status={tunnelReportStatus} message={tunnelReportMessage} reconnecting={tunnelReconnectBusy} onReconnect={() => void reconnectTunnel()} />
+        {invoiceQuotaHome && (invoiceQuotaHome.lowStock || invoiceQuotaHome.periodChangeReminder) ? <View style={{ marginBottom: 12, padding: 12, borderRadius: 12, backgroundColor: "#FFF3E0", borderWidth: 1, borderColor: "#E6A23C" }}>
+          <Text style={{ color: "#7A2E0E", fontSize: 14, lineHeight: 20, fontWeight: "800" }}>{[
+            invoiceQuotaHome.lowStock ? `字軌剩餘 ${invoiceQuotaHome.remaining} 張，已低於 20 張。` : "",
+            invoiceQuotaHome.periodChangeReminder ? "已跨入新單數月期別，請確認並同步字軌。" : "",
+          ].filter(Boolean).join(" ")}</Text>
+          <Pressable accessibilityRole="button" disabled={invoiceHomeSyncBusy} onPress={() => void syncInvoiceFromHome()} style={{ marginTop: 8, paddingVertical: 9, paddingHorizontal: 12, borderRadius: 9, backgroundColor: "#B54708", alignItems: "center", opacity: invoiceHomeSyncBusy ? 0.6 : 1 }}>
+            <Text style={{ color: "#FFFFFF", fontWeight: "900" }}>{invoiceHomeSyncBusy ? "唯讀查詢中…" : config.invoiceProvider === "ecpay" ? "🔄 唯讀檢查 ECPay 連線" : "🔄 一鍵同步 AMEGO 字軌"}</Text>
+          </Pressable>
+        </View> : null}
         <View style={styles.sectionHeading}><Text style={styles.sectionTitle}>{operationMode === "dual" ? "已轉發至主機・今日訂單明細" : "今日訂單明細"}</Text>{pendingCount ? <View style={styles.badge}><Text style={styles.badgeText}>待確認 {pendingCount}</Text></View> : null}</View>
-        {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onNotify={() => void changeOrderStatus(order.id, "ready")} onReverse={() => reverseCheckout(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
+        {history.length === 0 ? <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✓</Text><Text style={styles.emptyTitle}>尚無訂單紀錄</Text><Text style={styles.emptyText}>{operationMode === "dual" ? "雙機模式訂單會自動轉入主機共享資料夾。" : "單機模式訂單會保存在本機，並在此顯示品項與狀態。"}</Text></View> : history.map((order) => <HistoryOrder key={order.id} order={order} singleMode={moduleModes.single} onCheckout={() => setCheckoutOrder(order)} onReopen={() => reopenPaidCheckout(order)} onNotify={() => void changeOrderStatus(order.id, "ready")} onReverse={() => reverseCheckout(order)} onReprint={() => reprintOrder(order)} onAccept={() => void acceptPendingOrder(order.id)} onReject={() => rejectPendingOrder(order.id)} />)}
         <Text style={styles.footer}>橘點遠端接單助手 v{APP_VERSION}・Build {APP_BUILD_NUMBER}・編譯 {APP_BUILD_TIME_TAIPEI}（台北）</Text>
       </ScrollView>
       <Modal visible={showEngineerAuth} transparent animationType="fade" onRequestClose={() => setShowEngineerAuth(false)}>
         <View style={styles.modalShade}><View style={styles.modalCard}><Text style={styles.modalTitle}>工程師驗證</Text><Text style={styles.modalText}>請輸入工程師密碼以繼續。</Text><TextInput value={engineerPassword} onChangeText={setEngineerPassword} secureTextEntry keyboardType="number-pad" style={styles.input} placeholder="工程師密碼" /><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => setShowEngineerAuth(false)}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={authorizeEngineer}><Text style={styles.primaryButtonText}>驗證</Text></Pressable></View></View></View>
       </Modal>
       <EngineerModal {...engineerModalProps} />
+      <StaffOrderModal visible={showStaffOrder && config.staffOrderModuleEnabled === true} onClose={() => setShowStaffOrder(false)} onCreated={(order) => void handlePaidOrderCreated(order)} />
+      <QuickInvoiceModal visible={showQuickInvoice && config.quickInvoiceModuleEnabled === true} onClose={() => setShowQuickInvoice(false)} onCreated={(order) => void handlePaidOrderCreated(order)} />
+      <CheckoutModal visible={checkoutOrder !== null} order={checkoutOrder} onClose={() => setCheckoutOrder(null)} invoiceEnabled={config.eInvoiceModuleEnabled === true && config.invoiceModuleEnabled !== false} invoiceProvider={config.invoiceProvider || "amego"} onPaid={settleCheckout} />
       <DeliveryReportModal {...deliveryReportModalProps} />
       <GeneralSettingsModal {...generalSettingsModalProps} />
       <SmartSplitSettingsModal visible={showSmartSplitSettings} value={kitchenSmartSplit} profiles={printerSettings.profiles || []} onChange={(smartSplit) => setPrinterSettings((current) => ({ ...current, smartSplit }))} onClose={() => { setShowSmartSplitSettings(false); setShowGeneralSettings(true); }} onSave={saveGeneralPrinterSettings} />
@@ -1781,12 +1930,14 @@ function FixedLinksCard(props: {
 
 function HistoryOrder(props: {
   order: RemoteOrder; singleMode: boolean;
+  onCheckout: () => void; onReopen: () => void;
   onNotify: () => void; onReverse: () => void; onReprint: () => void; onAccept: () => void; onReject: () => void;
 }) {
   const { order } = props;
   const ready = order.status === "ready";
   const pending = order.status === "pending";
   const cancelled = order.status === "cancelled" || order.status === "canceled" || order.status === "rejected";
+  const paid = order.paymentStatus === "paid" || order.paid === true;
   const modeLabel = order.serviceMode === "instore_dinein" ? `內用・${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "現場外帶" : "遠端預約外帶";
   const displayOrderNumber = order.serviceMode === "delivery" && order.platformOrderId?.trim()
     ? order.platformOrderId.trim()
@@ -1805,7 +1956,7 @@ function HistoryOrder(props: {
         </View>;
       })}</View>
       <View style={extraStyles.historyTotalRow}><Text style={extraStyles.historyTotalLabel}>合計</Text><Text style={extraStyles.historyTotalValue}>{money(order.total)}</Text></View>
-      <Text style={[styles.historyStatus, cancelled ? extraStyles.cancelledStatus : ready ? styles.readyStatus : pending ? extraStyles.pendingStatus : styles.preparingStatus]}>{cancelled ? "已反結帳（已作廢）" : ready ? "綠燈可取餐" : pending ? "待確認・尚未列印" : "製作中・已接單"}</Text>
+      <Text style={[styles.historyStatus, cancelled ? extraStyles.cancelledStatus : ready ? styles.readyStatus : pending ? extraStyles.pendingStatus : styles.preparingStatus]}>{cancelled ? "已反結帳（已作廢）" : ready ? "綠燈可取餐" : pending ? "待確認・尚未列印" : "製作中・已接單"}　{paid ? `已收款 ${money(Number(order.paidAmount) || 0)}・找零 ${money(Number(order.changeAmount) || 0)}` : "尚未收款"}</Text>
       {order.invoiceStatus === "voided" ? <Text style={extraStyles.cancelledStatus}>發票已作廢</Text> : order.invoiceError ? <Text style={extraStyles.cancelledStatus}>發票作廢未確認：{order.invoiceError}</Text> : null}
       {pending ? <View style={extraStyles.pendingActions}>
         <Pressable accessibilityRole="button" style={extraStyles.acceptPendingButton} onPress={props.onAccept}><Text style={extraStyles.acceptPendingText}>確認接單並出單</Text></Pressable>
@@ -1815,6 +1966,10 @@ function HistoryOrder(props: {
         {!cancelled ? <Pressable style={extraStyles.orderActionPrimary} onPress={props.onNotify}><Text style={extraStyles.orderActionPrimaryText}>通知客人取餐</Text></Pressable> : null}
         {!cancelled ? <Pressable style={extraStyles.orderActionSecondary} onPress={props.onReprint}><Text style={extraStyles.orderActionText}>補單</Text></Pressable> : null}
         {!cancelled ? <Pressable accessibilityRole="button" style={extraStyles.orderActionDanger} onPress={props.onReverse}><Text style={extraStyles.orderActionDangerText}>反結帳</Text></Pressable> : null}
+      </View> : null}
+      {!cancelled && !pending && (props.singleMode || order.source === "staff-app" || order.source === "quick-invoice-app") ? <View style={extraStyles.orderActionRow}>
+        {!paid ? <Pressable accessibilityRole="button" style={extraStyles.orderActionPrimary} onPress={props.onCheckout}><Text style={extraStyles.orderActionPrimaryText}>收款結帳</Text></Pressable> : null}
+        {paid ? <Pressable accessibilityRole="button" style={extraStyles.orderActionDanger} onPress={props.onReopen}><Text style={extraStyles.orderActionDangerText}>作廢發票／重開</Text></Pressable> : null}
       </View> : null}
     </View>
   </View>;
@@ -1875,6 +2030,7 @@ function EngineerModal(props: {
   uberCommissionRate: string; setUberCommissionRate: (value: string) => void; foodpandaCommissionRate: string; setFoodpandaCommissionRate: (value: string) => void;
   onShowDeliveryReport: () => void; onSaveDeliveryRates: () => void;
   onSaveModuleSettings: (key: "printer" | "invoice" | "reconciliation" | "stealth") => void;
+  onSyncInvoiceProvider: (settings: EngineerConfig) => Promise<InvoiceProviderSyncResult>;
   onChangeAutoOpenDeliveryDetails: (enabled: boolean) => void;
   onChangeAutoPrint: (enabled: boolean) => void;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
@@ -1883,17 +2039,83 @@ function EngineerModal(props: {
   orderSound: NonNullable<EngineerConfig["orderSound"]>; setOrderSound: (value: NonNullable<EngineerConfig["orderSound"]>) => void; onTestSound: () => Promise<void>;
   onLoadPrinterDevices: (connection?: PrinterSettings["connection"]) => void; onSelectPrinterDevice: (device: PrinterDevice, target?: "receipt" | "label") => void; onTestPrinter: () => void; onTestLabel: () => void;
   storeId: string; setStoreId: (v: string) => void; folderUri: string; backupFolderUri: string; folderTest: string; backupStatus: string; busy: boolean;
-  onChooseFolder: () => void; onTestFolder: () => void; onChooseBackupFolder: () => void; onExportBackup: () => void; onRestoreBackup: () => void; onSave: () => void;
+  onChooseFolder: () => void; onTestFolder: () => void; onChooseBackupFolder: () => void; onExportBackup: () => void; onRestoreBackup: () => void; onSave: () => void; onSaveSection: () => Promise<boolean>;
   hqQrUrl: string; qrCodeComponent: ComponentType<QrCodeProps> | null; showHqQr: boolean; onToggleHqQr: () => void;
   settings: EngineerConfig; onSettingsChange: (patch: Partial<EngineerConfig>) => void; licenseStatus: LicenseStatus;
   licenseFeedback: string; onValidateLicense: () => Promise<void>;
 }) {
   const QRCode = props.qrCodeComponent;
-  const [invoiceQuota, setInvoiceQuota] = useState({ remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/" });
+  const [invoiceQuota, setInvoiceQuota] = useState<InvoiceQuotaWarnings>({ remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/", connectionStatus: "not_checked", autoNumberingStatus: "not_verified" });
+  const [invoiceSyncBusy, setInvoiceSyncBusy] = useState(false);
+  const [invoiceSyncFeedback, setInvoiceSyncFeedback] = useState("");
   const [lanStatus, setLanStatus] = useState<{ enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean }>({ status: "not_configured" });
   const [lanScanBusy, setLanScanBusy] = useState(false);
   const invoiceIsTest = (props.settings.invoiceEnvironment || "test") === "test";
   const panelScroll = useRef<any>(null);
+  const syncInvoiceProvider = async () => {
+    setInvoiceSyncBusy(true);
+    setInvoiceSyncFeedback("");
+    try {
+      const result = await props.onSyncInvoiceProvider(props.settings);
+      setInvoiceSyncFeedback("");
+      const native = await loadNativeBridge();
+      setInvoiceQuota(await native.getInvoiceQuotaWarnings());
+      const patch: Partial<EngineerConfig> = {};
+      const provider = result.provider || props.settings.invoiceProvider || "amego";
+      const isTest = result.environment === "test";
+      if (provider === "amego") {
+        if (isTest) {
+          patch.testAmegoInvoiceConnectionStatus = result.status;
+          patch.testAmegoInvoiceConnectionMessage = result.message;
+          patch.testAmegoInvoiceConnectionAt = result.checkedAt;
+          patch.testAmegoInvoiceAutoNumberingStatus = result.autoNumberingStatus;
+          patch.testAmegoInvoiceTrackCount = result.trackCount;
+          if (result.ok) patch.testAmegoInvoiceTrackSyncedAt = result.checkedAt;
+        } else {
+          patch.amegoInvoiceConnectionStatus = result.status;
+          patch.amegoInvoiceConnectionMessage = result.message;
+          patch.amegoInvoiceConnectionAt = result.checkedAt;
+          patch.amegoInvoiceAutoNumberingStatus = result.autoNumberingStatus;
+          patch.amegoInvoiceTrackCount = result.trackCount;
+          if (result.ok) patch.amegoInvoiceTrackSyncedAt = result.checkedAt;
+        }
+        const activeTracks = (result.tracks || []).filter((track) => track.automatic && track.status === 1 && track.validRange);
+        if (result.ok) {
+          if (activeTracks.length === 1) {
+            const track = activeTracks[0];
+            if (isTest) {
+              patch.testInvoicePrefix = track.code;
+              patch.testInvoiceRemaining = track.remaining ?? -1;
+              if (track.nextNumber) patch.testInvoiceNextNumber = track.nextNumber;
+            } else {
+              patch.invoicePrefix = track.code;
+              patch.invoiceRemaining = track.remaining ?? -1;
+              if (track.nextNumber) patch.invoiceNextNumber = track.nextNumber;
+            }
+          } else if (isTest) patch.testInvoiceRemaining = -1;
+          else patch.invoiceRemaining = -1;
+        }
+      } else if (isTest) {
+        patch.testEcpayInvoiceConnectionStatus = result.status;
+        patch.testEcpayInvoiceConnectionMessage = result.message;
+        patch.testEcpayInvoiceConnectionAt = result.checkedAt;
+        patch.testEcpayInvoiceAutoNumberingStatus = result.autoNumberingStatus;
+        patch.testEcpayInvoiceTrackCount = result.trackCount;
+      } else {
+        patch.ecpayInvoiceConnectionStatus = result.status;
+        patch.ecpayInvoiceConnectionMessage = result.message;
+        patch.ecpayInvoiceConnectionAt = result.checkedAt;
+        patch.ecpayInvoiceAutoNumberingStatus = result.autoNumberingStatus;
+        patch.ecpayInvoiceTrackCount = result.trackCount;
+      }
+      props.onSettingsChange(patch);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setInvoiceSyncFeedback(`查詢失敗：${message}`);
+    } finally {
+      setInvoiceSyncBusy(false);
+    }
+  };
   useEffect(() => {
     if (!props.visible || !props.panelModules.invoice || !invoiceIsTest) return;
     const isBlank = (value?: string) => !value?.trim();
@@ -1914,7 +2136,7 @@ function EngineerModal(props: {
     let active = true;
     void loadNativeBridge().then((native) => native.getInvoiceQuotaWarnings()).then((value) => { if (active) setInvoiceQuota(value); }).catch(() => undefined);
     return () => { active = false; };
-  }, [props.visible, props.settings.invoiceEnvironment, props.settings.invoiceRemaining, props.settings.testInvoiceRemaining]);
+  }, [props.visible, props.settings.invoiceProvider, props.settings.invoiceEnvironment, props.settings.invoiceRemaining, props.settings.testInvoiceRemaining]);
   useEffect(() => {
     if (!props.visible || (!props.panelModules.dual && !props.settings.lanPosEnabled)) return;
     let active = true;
@@ -1954,7 +2176,8 @@ function EngineerModal(props: {
     <View style={styles.safe}>
       <ScrollView ref={panelScroll} contentContainerStyle={styles.engineerPage} keyboardShouldPersistTaps="handled">
         <Text style={styles.eyebrow}>ENGINEER ONLY</Text><Text style={styles.setupTitle}>工程師開通面板</Text><Text style={styles.bodyText}>完成設定後立即鎖定回店員看板。請勿將此面板交由店員使用。</Text>
-        <View style={{ backgroundColor: "#F2F6F3", borderRadius: 14, padding: 12, marginBottom: 12 }}>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="裝機檢查精靈" summary="無障礙、電池、印表機與授權狀態">
+          <View style={{ backgroundColor: "#F2F6F3", borderRadius: 14, padding: 12, marginBottom: 12 }}>
           <Text style={styles.operationTitle}>裝機檢查精靈（四步）</Text>
           {([
             { n: "①", title: "無障礙抓單服務", ready: props.accessibilityReady, action: props.onOpenAccessibility, info: props.accessibilityReady ? "已啟用" : "點此開啟設定" },
@@ -1963,7 +2186,10 @@ function EngineerModal(props: {
             { n: "④", title: "授權狀態", ready: props.licenseStatus.valid, action: () => panelScroll.current?.scrollToEnd({ animated: true }), info: props.licenseStatus.licensed ? "永久開通" : props.licenseStatus.valid ? `試用中・剩 ${props.licenseStatus.trialDaysRemaining} 天` : "未授權・點此前往授權設定" },
           ]).map((step) => <Pressable key={step.n} accessibilityRole="button" onPress={step.action} style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 9 }}><Text style={{ color: step.ready ? "#16804A" : "#B42318", fontSize: 18, fontWeight: "900" }}>{step.ready ? "🟢" : "🔴"}</Text><View style={{ flex: 1 }}><Text style={styles.operationLabel}>{step.n} {step.title}</Text><Text style={styles.helpText}>{step.info}</Text></View><Text style={styles.outlineButtonText}>{step.ready ? "就緒" : "設定"}</Text></Pressable>)}
         </View>
-        <View style={extraStyles.moduleConsole}>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="功能模組控制台" summary="勾選狀態會立即保存並啟用／停用對應模組">
+          <View style={extraStyles.moduleConsole}>
           <Text style={styles.operationTitle}>功能模組控制台</Text>
           <Text style={styles.helpText}>勾選方塊會立即保存至本機與 Android 原生設定，並直接啟用或停用對應服務；設定區只展開已啟用的模組。</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={extraStyles.moduleConsoleRow}>
@@ -1977,11 +2203,35 @@ function EngineerModal(props: {
             })}
           </ScrollView>
         </View>
-        <Text style={styles.label}>門市名稱</Text><TextInput style={styles.input} value={props.storeName} onChangeText={props.setStoreName} placeholder="例如：橘點台北店" />
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="🔒 工程師授權功能模組開關" summary="預設全關；需先輸入工程師密碼 88996688 才可進入本面板修改">
+          <Text style={styles.helpText}>此區變更會在按「確定（儲存並收合）」後保存至本機 Android 設定。電子發票開立與作廢還會受模組 C 原生閘門保護。</Text>
+          {([
+            { key: "staffOrderModuleEnabled", title: "✍️ 店員代客點餐", detail: "本機菜單、離線保存、未收款與列印" },
+            { key: "quickInvoiceModuleEnabled", title: "🧾 快速金額開票", detail: "本機保存金額單；不代表已收款或已開票" },
+            { key: "eInvoiceModuleEnabled", title: "🧾 電子發票與載具系統", detail: "授權後才開放發票設定與供應商開立／作廢" },
+          ] as const).map((module) => {
+            const checked = props.settings[module.key] === true;
+            return <Pressable key={module.key} accessibilityRole="switch" accessibilityState={{ checked }} onPress={() => {
+              if (module.key === "eInvoiceModuleEnabled") props.onSettingsChange({ eInvoiceModuleEnabled: !checked, invoiceModuleEnabled: !checked });
+              else props.onSettingsChange({ [module.key]: !checked });
+            }} style={extraStyles.cutterToggle}>
+              <View style={{ flex: 1 }}><Text style={styles.operationLabel}>{module.title}</Text><Text style={styles.helpText}>{module.detail}</Text></View>
+              <Text style={styles.outlineButtonText}>{checked ? "開啟" : "關閉"}</Text>
+            </Pressable>;
+          })}
+          <Text style={styles.helpText}>總部心跳如有回傳 enabledModules，會同步更新對應模組授權；未回傳的欄位會保留本機目前設定。</Text>
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="門市基本資訊" summary="門市名稱、總部轉址與分店代號">
+          <Text style={styles.label}>門市名稱</Text><TextInput style={styles.input} value={props.storeName} onChangeText={props.setStoreName} placeholder="例如：橘點台北店" />
         <Text style={styles.label}>總部固定轉址伺服器網址</Text><TextInput style={styles.input} value={props.redirectServerUrl} onChangeText={props.setRedirectServerUrl} autoCapitalize="none" keyboardType="url" placeholder={DEFAULT_REDIRECT_SERVER_URL} />
         <Text style={styles.label}>分店代號（Store ID）</Text><TextInput style={styles.input} value={props.storeId} onChangeText={(value) => props.setStoreId(value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80))} autoCapitalize="none" autoCorrect={false} placeholder="store01" />
         <Text style={styles.helpText}>以上兩項會自動保存。分店代號只可使用英文字母、數字、底線或連字號。</Text>
-        {(props.panelModules.uber || props.panelModules.foodpanda) ? <>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="外送接單與權限" summary="無障礙權限、自動接單與語音門檻">
+          {(props.panelModules.uber || props.panelModules.foodpanda) ? <>
           <Pressable style={styles.outlineButton} onPress={props.onOpenRestrictedSettings}><Text style={styles.outlineButtonText}>1. 前往解除受限制設定</Text></Pressable>
           <Text style={styles.helpText}>Android 13 以上平板請先點此鈕 ➔ 點右上角「︙」➔ 選擇「允許受限制的設定」，再開啟下方無障礙抓單權限</Text>
           <Pressable style={styles.outlineButton} onPress={props.onOpenAccessibility}><Text style={styles.outlineButtonText}>2. 開啟無障礙抓單權限設定</Text></Pressable>
@@ -1991,13 +2241,19 @@ function EngineerModal(props: {
           <Text style={styles.helpText}>Android 系統權限需由使用者在系統設定頁明確授權；App 不會代替使用者開啟無障礙權限。</Text>
           <Text style={styles.label}>外送大單語音提醒門檻（新台幣）</Text><TextInput style={styles.input} value={props.deliveryBigOrderThreshold} onChangeText={(value) => props.setDeliveryBigOrderThreshold(value.replace(/[^0-9]/g, "").slice(0, 7))} keyboardType="number-pad" maxLength={7} placeholder="1000" />
         </> : null}
-        {props.panelModules.reconciliation ? <>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="外送查帳與報表" summary="平台抽成率及 CSV 報表">
+          {props.panelModules.reconciliation ? <>
           <Text style={styles.label}>查帳報表抽成率（各平台分開設定）</Text>
           <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>Uber Eats（%）</Text><TextInput style={styles.input} value={props.uberCommissionRate} onChangeText={(value) => props.setUberCommissionRate(value.replace(/[^0-9.]/g, "").slice(0, 6))} keyboardType="decimal-pad" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>foodpanda（%）</Text><TextInput style={styles.input} value={props.foodpandaCommissionRate} onChangeText={(value) => props.setFoodpandaCommissionRate(value.replace(/[^0-9.]/g, "").slice(0, 6))} keyboardType="decimal-pad" /></View></View>
           <Pressable style={styles.secondaryWide} onPress={props.onSaveDeliveryRates}><Text style={styles.secondaryText}>保存平台抽成率</Text></Pressable>
           <Pressable style={styles.outlineButton} onPress={props.onShowDeliveryReport}><Text style={styles.outlineButtonText}>開啟三欄式外送查帳／CSV 報表</Text></Pressable>
         </> : null}
-        {props.panelModules.invoice ? <>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="電子發票設定" summary="AMEGO／ECPay、環境、憑證與字軌">
+          {props.panelModules.invoice && props.settings.eInvoiceModuleEnabled === true ? <>
         <Text style={styles.label}>電子發票設定（憑證留空即不開票）</Text>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "amego", label: "光貿 AMEGO" }, { id: "ecpay", label: "綠界 ECPay" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceProvider: choice.id })} style={[extraStyles.modeChoice, (props.settings.invoiceProvider || "amego") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceProvider || "amego") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "test", label: "測試環境" }, { id: "production", label: "正式環境" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.onSettingsChange({ invoiceEnvironment: choice.id })} style={[extraStyles.modeChoice, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (props.settings.invoiceEnvironment || "test") === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
@@ -2012,14 +2268,23 @@ function EngineerModal(props: {
         </>}
         <Text style={styles.helpText}>MOF QR 加密金鑰（安全輸入；未設定不產生電子發票雙 QR）</Text><TextInput style={styles.input} value={(invoiceIsTest ? props.settings.testMofQrAesKey : props.settings.mofQrAesKey) || ""} onChangeText={(value) => props.onSettingsChange(invoiceIsTest ? { testMofQrAesKey: value } : { mofQrAesKey: value })} secureTextEntry autoCapitalize="none" placeholder="留空表示未設定" />
         <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>字軌（兩碼）</Text><TextInput style={styles.input} value={(invoiceIsTest ? props.settings.testInvoicePrefix : props.settings.invoicePrefix) || ""} onChangeText={(value) => props.onSettingsChange(invoiceIsTest ? { testInvoicePrefix: value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) } : { invoicePrefix: value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) })} autoCapitalize="characters" maxLength={2} /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>下張號碼</Text><TextInput style={styles.input} value={(invoiceIsTest ? props.settings.testInvoiceNextNumber : props.settings.invoiceNextNumber) || ""} onChangeText={(value) => props.onSettingsChange(invoiceIsTest ? { testInvoiceNextNumber: value.replace(/\D/g, "").slice(0, 8) } : { invoiceNextNumber: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>剩餘張數</Text><TextInput style={styles.input} value={String(invoiceIsTest ? (props.settings.testInvoiceRemaining ?? -1) : (props.settings.invoiceRemaining ?? -1))} onChangeText={(value) => props.onSettingsChange(invoiceIsTest ? { testInvoiceRemaining: value === "" ? -1 : Math.max(0, Number(value.replace(/\D/g, "")) || 0) } : { invoiceRemaining: value === "" ? -1 : Math.max(0, Number(value.replace(/\D/g, "")) || 0) })} keyboardType="number-pad" /></View></View>
-        <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.settings.invoiceAutoIssue === true }} onPress={() => props.onSettingsChange({ invoiceAutoIssue: !(props.settings.invoiceAutoIssue === true) })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>新訂單自動開立電子發票</Text><Text style={styles.outlineButtonText}>{props.settings.invoiceAutoIssue === true ? "開啟" : "關閉（預設）"}</Text></Pressable>
-        {invoiceQuota.lowStock ? <Text style={[styles.testResult, { color: "#B42318", fontWeight: "900" }]}>紅燈：目前字軌剩餘 {invoiceQuota.remaining} 張，低於 50 張，請立即補充。</Text> : <Text style={styles.helpText}>目前字軌餘量：{invoiceQuota.remaining >= 0 ? `${invoiceQuota.remaining} 張` : "尚未取得供應商餘量"}</Text>}
-        {invoiceQuota.periodChangeReminder ? <Text style={[styles.testResult, { color: "#A34B2A", fontWeight: "800" }]}>雙月更換字軌提醒：請於本期更換下期字軌。</Text> : null}
-        <Text style={styles.helpText}>尚需供應商正式帳號／格式及 MOF 金鑰實測。</Text>
+        <Text style={[styles.helpText, { marginTop: 8 }]}>電子發票只會在「收款結帳」成功保存後開立，且需模組 C 授權、憑證有效；接單、補印與未付款訂單不會開票。</Text>
+        <Text style={[styles.testResult, { color: invoiceQuota.connectionStatus === "connected" ? "#067647" : "#B42318", fontWeight: "900" }]}>{invoiceQuota.connectionStatus === "connected" ? "🟢" : "🔴"} {(props.settings.invoiceProvider || "amego") === "amego" ? "AMEGO" : "ECPay"}／{invoiceIsTest ? "測試環境" : "正式環境"}：{invoiceQuota.connectionStatus === "connected" ? "已連線" : invoiceQuota.connectionStatus === "unverified" ? "未驗證" : invoiceQuota.connectionStatus === "not_checked" ? "尚未檢查" : "連線未確認"}</Text>
+        <Text style={styles.helpText}>{invoiceQuota.connectionMessage || "尚未執行唯讀連線／字軌查詢。"}</Text>
+        <Text style={styles.helpText}>自動配號狀態：{invoiceQuota.autoNumberingStatus === "active" ? "已同步唯一有效字軌" : invoiceQuota.autoNumberingStatus === "multiple_active" ? "有多組有效字軌，未自行選擇" : invoiceQuota.autoNumberingStatus === "no_active" ? "本期無有效自動配號字軌" : "未驗證（請確認供應商後台設定）"}{invoiceQuota.trackCount ? `；取得 ${invoiceQuota.trackCount} 組字軌` : ""}</Text>
+        <Text style={styles.helpText}>最近檢查：{invoiceQuota.connectionCheckedAt ? new Date(invoiceQuota.connectionCheckedAt).toLocaleString("zh-TW") : "尚未查詢"}{invoiceQuota.trackSyncedAt ? `；AMEGO 字軌同步 ${new Date(invoiceQuota.trackSyncedAt).toLocaleString("zh-TW")}` : ""}</Text>
+        <Pressable style={[styles.secondaryWide, invoiceSyncBusy && styles.disabledButton]} disabled={invoiceSyncBusy || props.busy} onPress={() => void syncInvoiceProvider()}><Text style={styles.secondaryText}>{invoiceSyncBusy ? "唯讀查詢中…" : "🔄 同步字軌／檢查加值中心連線"}</Text></Pressable>
+        {invoiceSyncFeedback ? <Text style={[styles.testResult, { color: "#B42318" }]}>{invoiceSyncFeedback}</Text> : null}
+        {invoiceQuota.lowStock ? <Text style={[styles.testResult, { color: "#B42318", fontWeight: "900" }]}>紅燈：目前字軌剩餘 {invoiceQuota.remaining} 張，低於 20 張，請立即補充。</Text> : <Text style={styles.helpText}>目前字軌餘量：{invoiceQuota.remaining >= 0 ? `${invoiceQuota.remaining} 張` : "尚未取得供應商餘量"}</Text>}
+        {invoiceQuota.periodChangeReminder ? <Text style={[styles.testResult, { color: "#A34B2A", fontWeight: "800" }]}>新期別提醒：已跨入單數月期別，請確認並同步本期字軌。</Text> : null}
+        <Text style={styles.helpText}>ECPay 不以測試開票驗證；僅有本機已確認發票時以 InvoicePrint 唯讀檢查。雲端配號須在供應商後台確認，無安全唯讀 API 可代為啟用或驗證。</Text>
         <View style={extraStyles.modeChoiceRow}><Pressable onPress={() => void Linking.openURL("https://www.amego.tw/")} style={extraStyles.modeChoice}><Text style={extraStyles.modeChoiceText}>開啟 AMEGO 加值中心</Text></Pressable><Pressable onPress={() => void Linking.openURL("https://vendor.ecpay.com.tw/")} style={extraStyles.modeChoice}><Text style={extraStyles.modeChoiceText}>開啟 ECPay 後台</Text></Pressable></View>
         <Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("invoice")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable>
-        </> : null}
-        {props.panelModules.reconciliation ? <>
+        </> : <Text style={styles.helpText}>🔒 電子發票模組 C 尚未開通。請由已通過工程師密碼驗證的人員，在「工程師授權功能模組開關」啟用後再設定憑證與字軌。</Text>}
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="每日報表 Email" summary="SMTP 帳密與打烊寄送">
+          {props.panelModules.reconciliation ? <>
         <Text style={styles.label}>每日報表 Email（需設定 SMTP）</Text>
         <Text style={styles.helpText}>老闆收件 Email；留空不寄送</Text><TextInput style={styles.input} value={props.settings.bossEmail || ""} onChangeText={(value) => props.onSettingsChange({ bossEmail: value.trim() })} keyboardType="email-address" autoCapitalize="none" placeholder="boss@example.com" />
         <View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>打烊寄送時間（台北時間 HH:mm）</Text><TextInput style={styles.input} value={props.settings.closingSendTime || ""} onChangeText={(value) => props.onSettingsChange({ closingSendTime: value.replace(/[^0-9:]/g, "").slice(0, 5) })} placeholder="21:30" /></View><View style={{ flex: 1 }}><Text style={styles.helpText}>SMTP 主機</Text><TextInput style={styles.input} value={props.settings.smtpHost || ""} onChangeText={(value) => props.onSettingsChange({ smtpHost: value.trim() })} autoCapitalize="none" placeholder="smtp.example.com" /></View></View>
@@ -2029,13 +2294,18 @@ function EngineerModal(props: {
         <Text style={styles.helpText}>排程於設定時間附近每分鐘檢查；寄送成功後當日不重寄。需網路及有效 SMTP 帳密，尚未用店家郵件伺服器驗證。</Text>
         <Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("reconciliation")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable>
         </> : null}
-        <Text style={styles.label}>離線永久授權</Text>
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="離線永久授權" summary="輸入本機專屬授權碼">
+          <Text style={styles.label}>離線永久授權</Text>
         <Text selectable style={styles.testResult}>本機機器碼：{props.licenseStatus.machineCode || "載入中"}</Text>
         <Text style={styles.helpText}>請將上方本機機器碼提供給客服人員，以取得專屬永久授權碼。</Text>
         <TextInput style={styles.input} value={props.settings.businessLicenseCode || ""} onChangeText={(value) => props.onSettingsChange({ businessLicenseCode: value.replace(/\D/g, "").slice(0, 8) })} keyboardType="number-pad" maxLength={8} placeholder="輸入永久授權碼" />
         <Pressable style={styles.secondaryWide} onPress={() => void props.onValidateLicense()}><Text style={styles.secondaryText}>驗證並啟用</Text></Pressable>
         {props.licenseFeedback ? <Text style={styles.testResult}>{props.licenseFeedback}</Text> : null}
-        {props.panelModules.single ? <>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="每日流水號與提示音" summary="單機流水號及新訂單提示音">
+          {props.panelModules.single ? <>
           <Text style={styles.label}>每日流水牌號起始值（僅單機模式）</Text>
           <TextInput style={styles.input} value={props.ticketStartNumber} onChangeText={(value) => props.setTicketStartNumber(value.replace(/\D/g, "").slice(0, 6))} keyboardType="number-pad" maxLength={6} placeholder="1" />
           <Text style={styles.helpText}>以台北時間每日重新編號；資料會自動保存。</Text>
@@ -2044,7 +2314,10 @@ function EngineerModal(props: {
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.orderSoundEnabled }} onPress={() => props.setOrderSoundEnabled(!props.orderSoundEnabled)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>接單提示音</Text><Text style={styles.outlineButtonText}>{props.orderSoundEnabled ? "開啟" : "關閉"}</Text></Pressable>
         <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }, { id: "silent", label: "靜音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         <Pressable style={styles.outlineButton} onPress={() => void props.onTestSound().catch((error) => Alert.alert("音效試聽失敗", errorText(error)))}><Text style={styles.outlineButtonText}>試聽目前選取音效</Text></Pressable>
-        {(props.panelModules.single || props.panelModules.dual) ? <>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="Cloudflare Tunnel 與總部 QR" summary="固定 Tunnel Token、公網網址及總部入口">
+          {(props.panelModules.single || props.panelModules.dual) ? <>
           <Text style={styles.label}>Cloudflare Tunnel Token（具名固定 Tunnel）</Text><TextInput style={styles.input} value={props.token} onChangeText={props.setToken} secureTextEntry autoCapitalize="none" placeholder="貼上此分店的 Tunnel Token" />
           <Text style={styles.label}>固定 Tunnel 公開網址（選填）</Text><TextInput style={styles.input} value={props.publicUrl} onChangeText={props.setPublicUrl} autoCapitalize="none" keyboardType="url" placeholder={`https://tunnel-${props.storeId}.orangepos-tw.com`} />
           <Text style={styles.helpText}>有填 Token 時使用具名固定 Tunnel，並立即以上方網址或 https://tunnel-{props.storeId}.orangepos-tw.com 上報；不等待 trycloudflare.com 臨時網址。連線狀態以總部 Worker 回應為準。</Text>
@@ -2053,9 +2326,18 @@ function EngineerModal(props: {
           <Pressable style={styles.outlineButton} onPress={props.onToggleHqQr}><Text style={styles.outlineButtonText}>{props.showHqQr ? "隱藏總部後台 QR Code" : "顯示總部後台 QR Code"}</Text></Pressable>
           {props.showHqQr ? <View style={styles.customerQrItem}><Text style={styles.customerQrTitle}>掃描開啟總部監控後台</Text>{QRCode && props.hqQrUrl !== "http://localhost:8080/hq-orangepos" ? <View style={styles.qrFrame}><QRCode value={props.hqQrUrl} size={160} color="#17211d" backgroundColor="#ffffff" /></View> : <Text style={styles.helpText}>{props.hqQrUrl === "http://localhost:8080/hq-orangepos" ? "尚未設定公開網域，也無法取得 LAN IP。請連上門市 Wi-Fi 後重試。" : "QR Code 元件載入中…"}</Text>}<Text selectable style={styles.qrUrl}>{props.hqQrUrl}</Text></View> : null}
         </> : null}
-        {props.panelModules.printer ? <View style={extraStyles.moduleDetailCard}><Text style={styles.operationLabel}>出單機／標籤機</Text><Text style={styles.helpText}>藍牙、網口與 USB 的三張折疊設定卡可同時啟用多台印表機。</Text><Pressable style={styles.outlineButton} onPress={props.onOpenPrinterSettings}><Text style={styles.outlineButtonText}>前往印表機設定</Text></Pressable><Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("printer")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable></View> : null}
-        {props.panelModules.stealth ? <View style={extraStyles.moduleDetailCard}><Text style={styles.operationLabel}>深度隱形模式</Text><Text style={styles.helpText}>{props.settings.stealthModeEnabled ? "桌面啟動圖示已隱藏；可透過 op://88 深連結喚醒小助手。" : "桌面啟動圖示顯示中；啟用方塊會隱藏桌面圖示，op://88 深連結仍可開啟工程師面板。"}</Text><Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("stealth")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable></View> : null}
-        {props.panelModules.dual ? <>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="出單機／標籤機模組" summary="模組開關與本機印表機設定入口">
+          {props.panelModules.printer ? <View style={extraStyles.moduleDetailCard}><Text style={styles.operationLabel}>出單機／標籤機</Text><Text style={styles.helpText}>藍牙、網口與 USB 的三張折疊設定卡可同時啟用多台印表機。</Text><Pressable style={styles.outlineButton} onPress={props.onOpenPrinterSettings}><Text style={styles.outlineButtonText}>前往印表機設定</Text></Pressable><Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("printer")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable></View> : null}
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="深度隱形模式" summary="桌面圖示與喚醒方式">
+          {props.panelModules.stealth ? <View style={extraStyles.moduleDetailCard}><Text style={styles.operationLabel}>深度隱形模式</Text><Text style={styles.helpText}>{props.settings.stealthModeEnabled ? "桌面啟動圖示已隱藏；可透過 op://88 深連結喚醒小助手。" : "桌面啟動圖示顯示中；啟用方塊會隱藏桌面圖示，op://88 深連結仍可開啟工程師面板。"}</Text><Pressable style={styles.primaryButton} disabled={props.busy} onPress={() => props.onSaveModuleSettings("stealth")}><Text style={styles.primaryButtonText}>儲存設定</Text></Pressable></View> : null}
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="雙機 POS 同步與共享資料夾" summary="SAF／Wi‑Fi 訂單通道、主機 IP 與菜單同步">
+          {props.panelModules.dual ? <>
           <View style={extraStyles.moduleDetailCard}>
             <Text style={styles.operationLabel}>雙機訂單拋送通道</Text>
             <Text style={styles.helpText}>共同資料夾與區網 Wi‑Fi HTTP 可分別或同時啟用；啟動服務不要求先授權 SAF。</Text>
@@ -2077,13 +2359,18 @@ function EngineerModal(props: {
           <Pressable style={[styles.secondaryWide, !props.folderUri && styles.disabledButton]} onPress={props.onTestFolder} disabled={!props.folderUri || props.busy}><Text style={styles.secondaryText}>{props.busy ? "測試中…" : "一鍵測試讀取主系統菜單檔"}</Text></Pressable>
           {props.folderTest ? <Text style={styles.testResult}>{props.folderTest}</Text> : null}
         </> : null}
-        <Text style={styles.label}>USB 隨身碟備份與換機還原</Text>
+
+        </SettingsAccordionSection>
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="USB 備份與換機還原" summary="匯出或還原設定與本機菜單">
+          <Text style={styles.label}>USB 隨身碟備份與換機還原</Text>
         <Pressable style={styles.outlineButton} onPress={props.onChooseBackupFolder}><Text style={styles.outlineButtonText}>{props.backupFolderUri && props.backupFolderUri !== "selection-pending" ? "已記住 USB 資料夾・重新選擇" : "選擇 USB 隨身碟資料夾"}</Text></Pressable>
         {props.backupFolderUri && props.backupFolderUri !== "selection-pending" ? <Text numberOfLines={2} style={styles.uriText}>{props.backupFolderUri}</Text> : null}
         <Text style={styles.helpText}>備份檔含 Tunnel Token 明文及最新本機菜單。舊手機的 POS 資料夾授權不會移轉，換機後需重新選取。</Text>
         <Pressable style={[styles.secondaryWide, (!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy) && styles.disabledButton]} onPress={props.onExportBackup} disabled={!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>{props.busy ? "處理中…" : "匯出設定備份至 USB 隨身碟"}</Text></Pressable>
         <Pressable style={[styles.secondaryWide, (!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy) && styles.disabledButton]} onPress={props.onRestoreBackup} disabled={!props.backupFolderUri || props.backupFolderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>從 USB 隨身碟一鍵還原開通</Text></Pressable>
         {props.backupStatus ? <Text style={styles.testResult}>{props.backupStatus}</Text> : null}
+
+        </SettingsAccordionSection>
         <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={props.onSave}><Text style={styles.primaryButtonText}>儲存並啟動</Text></Pressable></View>
       </ScrollView>
     </View>
@@ -2123,6 +2410,9 @@ function GeneralSettingsModal(props: {
     }).catch(() => setCategories([]));
   }, [props.visible]);
   const profiles = props.printerSettings.profiles || enabledProfiles;
+  const invoicePrinterMode = props.printerSettings.invoicePrinterMode || "follow-main";
+  const invoicePrinterProfile = profiles.find((profile) => profile.id === props.printerSettings.invoicePrinterProfileId && profile.purpose === "invoice") || profiles.find((profile) => profile.purpose === "invoice");
+  const mainInvoiceTestProfile: PrinterProfile = { ...migratePrinterProfiles(props.printerSettings).find((profile) => profile.purpose === "receipt")!, id: "invoice-follow-main-test", purpose: "invoice", enabled: true };
   const selectedEngineMode = props.printerSettings.printEngineMode || "auto";
   const updateProfile = (id: string, patch: Partial<PrinterProfile>) => {
     props.setPrinterSettings((current) => {
@@ -2135,11 +2425,16 @@ function GeneralSettingsModal(props: {
     props.setPrinterSettings((current) => ({ ...current, profiles: [...(current.profiles || migratePrinterProfiles(current)), added] }));
     setExpandedId(added.id);
   };
+  const addInvoiceProfile = (connection: PrinterProfile["connection"]) => {
+    const added: PrinterProfile = { ...createPrinterProfile(connection), purpose: "invoice", enabled: false };
+    props.setPrinterSettings((current) => ({ ...current, invoicePrinterMode: "dedicated", invoicePrinterProfileId: added.id, profiles: [...(current.profiles || migratePrinterProfiles(current)), added] }));
+    setExpandedId(added.id);
+  };
   const removeProfile = (id: string) => {
     props.setPrinterSettings((current) => ({ ...current, profiles: (current.profiles || migratePrinterProfiles(current)).filter((profile) => profile.id !== id) }));
     if (expandedId === id) setExpandedId(null);
   };
-  const roleLabels: Record<PrinterPurpose, string> = { receipt: "收據機", kitchen: "廚房機", callNumber: "叫號機", label: "標籤機", both: "收據／標籤（舊設定）" };
+  const roleLabels: Record<PrinterPurpose, string> = { receipt: "收據機", kitchen: "廚房機", callNumber: "叫號機", label: "標籤機", invoice: "電子發票專用機", both: "收據／標籤（舊設定）" };
   const connectionLabels: Record<PrinterProfile["connection"], string> = { network: "網口 TCP/IP", "bluetooth-spp": "藍牙 SPP", usb: "USB OTG" };
   const selectedName = (profile: PrinterProfile) => profile.printerName || (profile.connection === "network" ? profile.host : profile.connection === "bluetooth-spp" ? profile.bluetoothAddress : profile.usbDeviceId);
   const scan = async (id: string) => {
@@ -2185,14 +2480,18 @@ function GeneralSettingsModal(props: {
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: profile.enabled }} onPress={() => updateProfile(id, { enabled: !profile.enabled })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>啟用此印表機</Text><Text style={styles.outlineButtonText}>{profile.enabled ? "開啟" : "關閉"}</Text></Pressable>
         <Text style={styles.helpText}>機器名稱</Text><TextInput style={styles.input} value={profile.printerName || ""} onChangeText={(value) => updateProfile(id, { printerName: value })} placeholder="例如：燒烤區／飲料吧／櫃台" />
         <Text style={styles.helpText}>連線方式</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "網口 TCP/IP" }, { value: "bluetooth-spp", label: "藍牙 SPP" }, { value: "usb", label: "USB OTG" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => updateProfile(id, { connection: choice.value, host: "", bluetoothAddress: "", usbDeviceId: "", printerName: profile.printerName || "" })} style={[extraStyles.modeChoice, profile.connection === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.connection === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
-        <Text style={styles.helpText}>角色類型</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "receipt", label: "收據機" }, { value: "kitchen", label: "廚房機" }, { value: "callNumber", label: "叫號機" }, { value: "label", label: "標籤機" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => updateProfile(id, { purpose: choice.value, rasterLabel: choice.value === "label" })} style={[extraStyles.modeChoice, profile.purpose === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.purpose === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        <Text style={styles.helpText}>角色類型</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "receipt", label: "收據機" }, { value: "kitchen", label: "廚房機" }, { value: "callNumber", label: "叫號機" }, { value: "label", label: "標籤機" }, { value: "invoice", label: "電子發票專用機" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => {
+          updateProfile(id, { purpose: choice.value, rasterLabel: choice.value === "label" });
+          if (choice.value === "invoice") props.setPrinterSettings((current) => ({ ...current, invoicePrinterMode: "dedicated", invoicePrinterProfileId: id }));
+          else if (profile.purpose === "invoice" && props.printerSettings.invoicePrinterProfileId === id) props.setPrinterSettings((current) => ({ ...current, invoicePrinterMode: "follow-main", invoicePrinterProfileId: undefined }));
+        }} style={[extraStyles.modeChoice, profile.purpose === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.purpose === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
         {profile.connection === "network" ? <><View style={extraStyles.printerAddressRow}><View style={{ flex: 1 }}><Text style={styles.helpText}>區網 IPv4 位址</Text><TextInput style={styles.input} value={profile.host} onChangeText={(value) => updateProfile(id, { host: value, printerName: profile.printerName })} autoCapitalize="none" autoCorrect={false} keyboardType="decimal-pad" placeholder="192.168.1.80" /></View><View style={extraStyles.portField}><Text style={styles.helpText}>Port</Text><TextInput style={styles.input} value={String(profile.port || 9100)} onChangeText={(value) => updateProfile(id, { port: Math.max(1, Math.min(65535, Number(value.replace(/\D/g, "")) || 9100)) })} keyboardType="number-pad" /></View></View><Pressable style={styles.outlineButton} disabled={scanningId === id} onPress={() => void scan(id)}><Text style={styles.outlineButtonText}>{scanningId === id ? "掃描本機區網 9100 中…" : "掃描區網 9100 印表機"}</Text></Pressable>{(devices[id] || []).map((device) => <Pressable key={device.id} onPress={() => { updateProfile(id, { host: device.address || device.id, port: 9100 }); setStatus((old) => ({ ...old, [id]: `已選取 ${device.address || device.id}；請確認並保存。` })); }} style={[extraStyles.deviceChoice, profile.host === device.id && extraStyles.modeChoiceActive]}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}:9100</Text></Pressable>)}</> : <><Pressable style={styles.outlineButton} disabled={scanningId === id} onPress={() => void scan(id)}><Text style={styles.outlineButtonText}>{scanningId === id ? "搜尋設備中…" : profile.connection === "usb" ? "偵測 USB 設備並請求權限" : "搜尋已配對藍牙設備"}</Text></Pressable>{(devices[id] || []).map((device) => <Pressable key={device.id} onPress={() => void selectDevice(id, device)} style={[extraStyles.deviceChoice, selectedName(profile) === (device.address || device.id) && extraStyles.modeChoiceActive]}><Text style={extraStyles.deviceChoiceName}>{device.name}</Text><Text style={styles.helpText}>{device.address || device.id}{device.hasPermission === false ? "・需授權" : ""}</Text></Pressable>)}</>}
         {profile.purpose === "kitchen" || profile.purpose === "label" ? <><Text style={styles.helpText}>綁定商品分類（未選分類時套用所有符合品項）</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{categories.map((category) => { const selected = (profile.categoryIds || []).includes(category.id); return <Pressable key={category.id} onPress={() => { const ids = new Set(profile.categoryIds || []); selected ? ids.delete(category.id) : ids.add(category.id); updateProfile(id, { categoryIds: [...ids] }); }} style={[extraStyles.modeChoice, selected && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selected && extraStyles.modeChoiceTextActive]}>{category.name}</Text></Pressable>; })}</View>{categories.length === 0 ? <Text style={styles.helpText}>本機菜單尚無分類；請先同步菜單或保持空白以套用全部。</Text> : null}</> : null}
-        {profile.purpose === "receipt" || profile.purpose === "kitchen" || profile.purpose === "callNumber" ? <><Text style={styles.helpText}>{profile.purpose === "kitchen" ? "廚房紙寬／列印張數" : profile.purpose === "callNumber" ? "叫號單紙寬" : "收據紙寬／列印張數"}</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([58, 80] as const).map((width) => <Pressable key={width} onPress={() => updateProfile(id, { paperWidth: width })} style={[extraStyles.modeChoice, profile.paperWidth === width && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.paperWidth === width && extraStyles.modeChoiceTextActive]}>{width} mm</Text></Pressable>)}{profile.purpose !== "callNumber" ? <TextInput style={[styles.input, { flex: 0.5, minWidth: 65 }]} value={String(profile.copies)} onChangeText={(value) => updateProfile(id, { copies: Math.max(0, Math.min(5, Number(value.replace(/\D/g, "")) || 0)) })} keyboardType="number-pad" placeholder="張數" /> : null}</View><Pressable accessibilityRole="switch" accessibilityState={{ checked: profile.autoCut }} onPress={() => updateProfile(id, { autoCut: !profile.autoCut })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>自動切刀</Text><Text style={styles.outlineButtonText}>{profile.autoCut ? "開啟" : "關閉"}</Text></Pressable></> : null}
+        {profile.purpose === "receipt" || profile.purpose === "kitchen" || profile.purpose === "callNumber" || profile.purpose === "invoice" ? <><Text style={styles.helpText}>{profile.purpose === "kitchen" ? "廚房紙寬／列印張數" : profile.purpose === "callNumber" ? "叫號單紙寬" : profile.purpose === "invoice" ? "電子發票紙寬" : "收據紙寬／列印張數"}</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([58, 80] as const).map((width) => <Pressable key={width} onPress={() => updateProfile(id, { paperWidth: width })} style={[extraStyles.modeChoice, profile.paperWidth === width && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.paperWidth === width && extraStyles.modeChoiceTextActive]}>{width} mm</Text></Pressable>)}{profile.purpose !== "callNumber" && profile.purpose !== "invoice" ? <TextInput style={[styles.input, { flex: 0.5, minWidth: 65 }]} value={String(profile.copies)} onChangeText={(value) => updateProfile(id, { copies: Math.max(0, Math.min(5, Number(value.replace(/\D/g, "")) || 0)) })} keyboardType="number-pad" placeholder="張數" /> : null}</View><Pressable accessibilityRole="switch" accessibilityState={{ checked: profile.autoCut }} onPress={() => updateProfile(id, { autoCut: !profile.autoCut })} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>自動切刀</Text><Text style={styles.outlineButtonText}>{profile.autoCut ? "開啟" : "關閉"}</Text></Pressable></> : null}
         {profile.purpose === "kitchen" ? <><Text style={styles.helpText}>裁切方式（HQ kitchen.cutMode 優先，未設定時使用此值）</Text><View style={extraStyles.modeChoiceRow}>{([{ value: "whole_order", label: "整單一切" }, { value: "per_item", label: "一品一切" }] as const).map((choice) => <Pressable key={choice.value} onPress={() => updateProfile(id, { cutMode: choice.value })} style={[extraStyles.modeChoice, (profile.cutMode || "whole_order") === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, (profile.cutMode || "whole_order") === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View></> : null}
         {profile.purpose === "label" ? <><Text style={styles.helpText}>{profile.rasterLabel ? "Canvas 光柵標籤尺寸" : "TSPL 標籤尺寸（舊版）"}</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ width: 35, height: 25 }, { width: 40, height: 30 }, { width: 50, height: 30 }] as const).map((size) => <Pressable key={`${size.width}x${size.height}`} onPress={() => updateProfile(id, { labelWidthMm: size.width, labelHeightMm: size.height })} style={[extraStyles.modeChoice, profile.labelWidthMm === size.width && profile.labelHeightMm === size.height && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, profile.labelWidthMm === size.width && profile.labelHeightMm === size.height && extraStyles.modeChoiceTextActive]}>{size.width} × {size.height} mm</Text></Pressable>)}</View></> : null}
         {status[id] ? <Text style={styles.testResult}>{status[id]}</Text> : null}
-        <Pressable style={[styles.secondaryWide, testBusy === id && styles.disabledButton]} disabled={testBusy === id} onPress={() => { setTestBusy(id); void props.onTestProfile(profile).finally(() => setTestBusy(null)); }}><Text style={styles.secondaryText}>{testBusy === id ? "測試列印中…" : `測試列印${roleLabels[profile.purpose]}`}</Text></Pressable>
+        <Pressable style={[styles.secondaryWide, testBusy === id && styles.disabledButton]} disabled={testBusy === id} onPress={() => { setTestBusy(id); void props.onTestProfile(profile).finally(() => setTestBusy(null)); }}><Text style={styles.secondaryText}>{testBusy === id ? "測試列印中…" : profile.purpose === "invoice" ? "測試列印電子發票證明聯樣張（非正式）" : `測試列印${roleLabels[profile.purpose]}`}</Text></Pressable>
         <Pressable style={styles.primaryButton} onPress={() => void saveAndCollapse(id)}><Text style={styles.primaryButtonText}>儲存設定並收合</Text></Pressable>
         <Pressable style={styles.outlineButton} onPress={() => removeProfile(id)}><Text style={styles.outlineButtonText}>移除此印表機</Text></Pressable>
       </View> : null}
@@ -2201,24 +2500,54 @@ function GeneralSettingsModal(props: {
   return <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose}>
     <View style={styles.safe}><ScrollView contentContainerStyle={styles.engineerPage} keyboardShouldPersistTaps="handled">
       <Text style={styles.eyebrow}>門市設定</Text><Text style={styles.setupTitle}>一般設定</Text>
-      <View style={styles.operationsCard}><Text style={styles.operationTitle}>接單方式</Text><Text style={styles.helpText}>自動接單會依設定流程接受並出單；手動接單需在訂單卡按確認後才出單。</Text><View style={extraStyles.modeChoiceRow}>
+      <SettingsAccordionSection onConfirm={props.onSavePrinterSettings} title="接單方式" summary="選擇自動或手動接單">
+          <View style={styles.operationsCard}><Text style={styles.operationTitle}>接單方式</Text><Text style={styles.helpText}>自動接單會依設定流程接受並出單；手動接單需在訂單卡按確認後才出單。</Text><View style={extraStyles.modeChoiceRow}>
         <Pressable accessibilityRole="button" accessibilityState={{ selected: props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(true)} style={[extraStyles.modeChoice, props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>自動接單（預設）</Text></Pressable>
         <Pressable accessibilityRole="button" accessibilityState={{ selected: !props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(false)} style={[extraStyles.modeChoice, !props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, !props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>手動接單</Text></Pressable>
       </View></View>
-      <View style={styles.operationsCard}><Text style={styles.operationTitle}>單機自動接單收據份數</Text><Text style={styles.helpText}>僅套用單機模式自動接到的本地訂單；雙機模式維持原列印設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: 1, label: "1張（預設）" }, { value: 2, label: "2張（含廚房存根聯）" }, { value: 3, label: "3張" }] as const).map((option) => <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: props.receiptCopies === option.value }} onPress={() => { props.setReceiptCopies(option.value); setReceiptCopiesStatus(""); }} style={[extraStyles.modeChoice, { minWidth: 120 }, props.receiptCopies === option.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.receiptCopies === option.value && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View><Pressable style={styles.primaryButton} onPress={() => { void props.onSaveReceiptCopies().then(() => setReceiptCopiesStatus("收據份數設定已保存。"), (error) => setReceiptCopiesStatus(`設定保存失敗：${errorText(error)}`)); }}><Text style={styles.primaryButtonText}>儲存收據份數</Text></Pressable>{receiptCopiesStatus ? <Text style={styles.testResult}>{receiptCopiesStatus}</Text> : null}</View>
-      <View style={styles.operationsCard}><Text style={styles.operationTitle}>列印引擎模式</Text><Text style={styles.helpText}>套用於收據、廚房單及叫號單，選擇後自動保存至本機設定，更新 APK 會保留。標籤機維持各自的 TSPL／光柵設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "auto", label: "自動混合" }, { value: "raster", label: "手動光圖" }, { value: "big5", label: "手動 BIG5" }] as const).map((choice) => <Pressable key={choice.value} accessibilityRole="button" accessibilityState={{ selected: selectedEngineMode === choice.value }} onPress={() => props.setPrinterSettings((current) => ({ ...current, printEngineMode: choice.value }))} style={[extraStyles.modeChoice, selectedEngineMode === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selectedEngineMode === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View><Text style={styles.helpText}>{selectedEngineMode === "auto" ? "中文與英數走 BIG5；遇到 BIG5 無法編碼的字元自動改用光圖。" : selectedEngineMode === "raster" ? "固定使用光柵版模與 GS v 0，不論文字語言。" : "固定使用原生 BIG5 文字指令；非 BIG5 字元可能無法正確呈現。"}</Text></View>
-      <View style={styles.operationsCard}><Text style={styles.operationTitle}>本機多台出單機</Text><Text style={styles.helpText}>依每台設備角色與分類在本機分單，不消耗雲端流量。廚房切紙、叫號流水號及標籤拆杯均各自套用。</Text>
+
+      </SettingsAccordionSection>
+      <SettingsAccordionSection onConfirm={props.onSavePrinterSettings} title="單機自動接單收據份數" summary="選擇單機模式自動接單列印張數">
+          <View style={styles.operationsCard}><Text style={styles.operationTitle}>單機自動接單收據份數</Text><Text style={styles.helpText}>僅套用單機模式自動接到的本地訂單；雙機模式維持原列印設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: 1, label: "1張（預設）" }, { value: 2, label: "2張（含廚房存根聯）" }, { value: 3, label: "3張" }] as const).map((option) => <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: props.receiptCopies === option.value }} onPress={() => { props.setReceiptCopies(option.value); setReceiptCopiesStatus(""); }} style={[extraStyles.modeChoice, { minWidth: 120 }, props.receiptCopies === option.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.receiptCopies === option.value && extraStyles.modeChoiceTextActive]}>{option.label}</Text></Pressable>)}</View><Pressable style={styles.primaryButton} onPress={() => { void props.onSaveReceiptCopies().then(() => setReceiptCopiesStatus("收據份數設定已保存。"), (error) => setReceiptCopiesStatus(`設定保存失敗：${errorText(error)}`)); }}><Text style={styles.primaryButtonText}>儲存收據份數</Text></Pressable>{receiptCopiesStatus ? <Text style={styles.testResult}>{receiptCopiesStatus}</Text> : null}</View>
+
+      </SettingsAccordionSection>
+      <SettingsAccordionSection onConfirm={props.onSavePrinterSettings} title="列印引擎模式" summary="自動混合、固定光圖或固定 BIG5">
+          <View style={styles.operationsCard}><Text style={styles.operationTitle}>列印引擎模式</Text><Text style={styles.helpText}>套用於收據、廚房單及叫號單，選擇後自動保存至本機設定，更新 APK 會保留。標籤機維持各自的 TSPL／光柵設定。</Text><View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "auto", label: "自動混合" }, { value: "raster", label: "手動光圖" }, { value: "big5", label: "手動 BIG5" }] as const).map((choice) => <Pressable key={choice.value} accessibilityRole="button" accessibilityState={{ selected: selectedEngineMode === choice.value }} onPress={() => props.setPrinterSettings((current) => ({ ...current, printEngineMode: choice.value }))} style={[extraStyles.modeChoice, selectedEngineMode === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selectedEngineMode === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View><Text style={styles.helpText}>{selectedEngineMode === "auto" ? "中文與英數走 BIG5；遇到 BIG5 無法編碼的字元自動改用光圖。" : selectedEngineMode === "raster" ? "固定使用光柵版模與 GS v 0，不論文字語言。" : "固定使用原生 BIG5 文字指令；非 BIG5 字元可能無法正確呈現。"}</Text></View>
+
+      </SettingsAccordionSection>
+      <SettingsAccordionSection onConfirm={props.onSavePrinterSettings} title="本機多台出單機與專用角色" summary="新增網口、藍牙或 USB 印表機，設定用途與測試列印">
+          <View style={styles.operationsCard}><Text style={styles.operationTitle}>本機多台出單機</Text><Text style={styles.helpText}>依每台設備角色與分類在本機分單，不消耗雲端流量。廚房切紙、叫號流水號及標籤拆杯均各自套用。</Text>
         <Pressable accessibilityRole="button" onPress={props.onOpenSmartSplit} style={[styles.outlineButton, { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }]}><Text style={[styles.outlineButtonText, { flexShrink: 1 }]}>🍳 廚房智慧分單與標籤分類設定</Text><Text style={styles.helpText}>{props.smartSplitStatus}</Text></Pressable>
+        <View style={extraStyles.invoicePrinterCard}>
+          <Text style={styles.operationLabel}>🧾 電子發票專用印表機</Text>
+          <Text style={styles.helpText}>預設跟隨主印表機；可改用獨立網口、藍牙 SPP 或 USB OTG 印表機。正式證明聯分流於電子發票列印功能完成後啟用。</Text>
+          <View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>
+            {([{ value: "follow-main", label: "跟隨主印表機（預設）" }, { value: "dedicated", label: "使用獨立發票機" }] as const).map((choice) => <Pressable key={choice.value} accessibilityRole="button" accessibilityState={{ selected: invoicePrinterMode === choice.value }} onPress={() => props.setPrinterSettings((current) => ({ ...current, invoicePrinterMode: choice.value, ...(choice.value === "dedicated" && invoicePrinterProfile ? { invoicePrinterProfileId: invoicePrinterProfile.id } : {}) }))} style={[extraStyles.modeChoice, invoicePrinterMode === choice.value && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, invoicePrinterMode === choice.value && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}
+          </View>
+          {invoicePrinterMode === "follow-main" ? <View><Text style={styles.helpText}>電子發票印表機尚未另行指定，設定已保存為跟隨主印表機。</Text><Pressable style={[styles.secondaryWide, testBusy === "invoice-main" && styles.disabledButton]} disabled={testBusy === "invoice-main"} onPress={() => { setTestBusy("invoice-main"); void props.onTestProfile(mainInvoiceTestProfile).finally(() => setTestBusy(null)); }}><Text style={styles.secondaryText}>{testBusy === "invoice-main" ? "測試列印中…" : "測試列印電子發票證明聯樣張（非正式）"}</Text></Pressable></View> : invoicePrinterProfile ? renderCard(invoicePrinterProfile) : <>
+            <Text style={styles.helpText}>選擇連線方式建立電子發票專用機；建立後可掃描／選取設備、設定紙寬與自動切刀。</Text>
+            <View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "＋ 網口 TCP/IP" }, { value: "bluetooth-spp", label: "＋ 藍牙 SPP" }, { value: "usb", label: "＋ USB OTG" }] as const).map((choice) => <Pressable key={choice.value} style={extraStyles.modeChoice} onPress={() => addInvoiceProfile(choice.value)}><Text style={extraStyles.modeChoiceText}>{choice.label}</Text></Pressable>)}</View>
+          </>}
+        </View>
         <View style={[extraStyles.modeChoiceRow, { flexWrap: "wrap" }]}>{([{ value: "network", label: "＋ 網口" }, { value: "bluetooth-spp", label: "＋ 藍牙" }, { value: "usb", label: "＋ USB" }] as const).map((choice) => <Pressable key={choice.value} style={extraStyles.modeChoice} onPress={() => addProfile(choice.value)}><Text style={extraStyles.modeChoiceText}>{choice.label}</Text></Pressable>)}</View>
-        {profiles.map((profile) => renderCard(profile))}
+        {profiles.filter((profile) => profile.purpose !== "invoice").map((profile) => renderCard(profile))}
         <Text style={styles.helpText}>傳輸成功不代表實際出紙；請現場確認紙張、字碼、裁刀及各廚房分類綁定。</Text>
       </View>
-      <View style={styles.operationsCard}><Text style={styles.operationTitle}>每日叫號流水號</Text><Text style={styles.helpText}>號碼在本機依台北日期從 001 遞增，同一訂單重試會沿用原號碼。歸零會清除當日流水與訂單對照紀錄。</Text><Pressable style={styles.outlineButton} onPress={() => { void loadNativeBridge().then((native) => native.resetDailyCallNumber()).then((result) => setCallNumberStatus(`今日叫號已手動歸零；下一號：${result.next}（${result.date}）`)).catch((error) => setCallNumberStatus(`叫號歸零失敗：${errorText(error)}`)); }}><Text style={styles.outlineButtonText}>手動歸零今日叫號</Text></Pressable>{callNumberStatus ? <Text style={styles.testResult}>{callNumberStatus}</Text> : null}</View>
+
+      </SettingsAccordionSection>
+      <SettingsAccordionSection onConfirm={props.onSavePrinterSettings} title="每日叫號流水號" summary="重設本機叫號流水與訂單對照">
+          <View style={styles.operationsCard}><Text style={styles.operationTitle}>每日叫號流水號</Text><Text style={styles.helpText}>號碼在本機依台北日期從 001 遞增，同一訂單重試會沿用原號碼。歸零會清除當日流水與訂單對照紀錄。</Text><Pressable style={styles.outlineButton} onPress={() => { void loadNativeBridge().then((native) => native.resetDailyCallNumber()).then((result) => setCallNumberStatus(`今日叫號已手動歸零；下一號：${result.next}（${result.date}）`)).catch((error) => setCallNumberStatus(`叫號歸零失敗：${errorText(error)}`)); }}><Text style={styles.outlineButtonText}>手動歸零今日叫號</Text></Pressable>{callNumberStatus ? <Text style={styles.testResult}>{callNumberStatus}</Text> : null}</View>
+
+      </SettingsAccordionSection>
       <View style={styles.engineerActions}><Pressable style={styles.secondaryButton} onPress={props.onClose}><Text style={styles.secondaryText}>完成</Text></Pressable></View>
     </ScrollView></View>
   </Modal>;
 }
 const extraStyles = StyleSheet.create({
+  settingsAccordion: { marginBottom: 9, borderRadius: 13, borderWidth: 1, borderColor: "#DFE8E2", backgroundColor: "#FFFFFF", overflow: "hidden" },
+  settingsAccordionHeader: { minHeight: 56, paddingHorizontal: 13, paddingVertical: 10, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: "#F7FAF8" },
+  settingsAccordionContent: { padding: 12, borderTopWidth: 1, borderTopColor: "#E5ECE7" },
+  invoicePrinterCard: { padding: 12, marginVertical: 10, borderRadius: 12, backgroundColor: "#FFF9F2", borderWidth: 1, borderColor: "#F0DDC6" },
   businessHoursRow: { flexDirection: "row", alignItems: "flex-end", gap: 10, marginBottom: 4 },
   businessTimeField: { flex: 1 },
   businessHoursDash: { color: "#657169", fontSize: 21, paddingBottom: 8 },

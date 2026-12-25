@@ -96,6 +96,36 @@ class OrangePOSModule : Module() {
       }
     }
 
+    AsyncFunction("renderEInvoiceCertificateRaster") { invoiceJson: String, sellerName: String, paperWidthMm: Int, promise: Promise ->
+      if (invoiceJson.toByteArray(Charsets.UTF_8).size > 1_000_000 || sellerName.length > 200) {
+        promise.resolve(mapOf("ok" to false, "error" to "invoice_data_too_large"))
+      } else {
+        rasterScope.launch {
+          try {
+            val bytes = EInvoiceCertificateRasterRenderer.render(invoiceJson, sellerName, paperWidthMm)
+            promise.resolve(mapOf("ok" to true, "payloadBase64" to Base64.encodeToString(bytes, Base64.NO_WRAP), "bytes" to bytes.size))
+          } catch (error: Exception) {
+            promise.resolve(mapOf("ok" to false, "error" to (error.message ?: "einvoice_raster_render_failed")))
+          }
+        }
+      }
+    }
+
+    AsyncFunction("renderEcpayInvoiceHtmlRaster") { invoiceHtmlUrl: String, paperWidthMm: Int, promise: Promise ->
+      if (invoiceHtmlUrl.length > 8000) {
+        promise.resolve(mapOf("ok" to false, "error" to "invoice_html_url_too_large"))
+      } else {
+        rasterScope.launch {
+          try {
+            val bytes = EcpayInvoiceHtmlRasterRenderer.render(context, invoiceHtmlUrl, paperWidthMm)
+            promise.resolve(mapOf("ok" to true, "payloadBase64" to Base64.encodeToString(bytes, Base64.NO_WRAP), "bytes" to bytes.size))
+          } catch (error: Exception) {
+            promise.resolve(mapOf("ok" to false, "error" to (error.message ?: "ecpay_html_raster_render_failed")))
+          }
+        }
+      }
+    }
+
     Function("getMenuEditorState") {
       val store = LocalStore(context)
       val menu = SafSync.canonicalMenu(store.menu(), "hq", store.menu())
@@ -104,6 +134,74 @@ class OrangePOSModule : Module() {
           .put("categories", org.json.JSONArray()).put("items", org.json.JSONArray())
           .put("modifierGroups", org.json.JSONArray()).put("addons", org.json.JSONArray())
       JSONObject().put("ok", true).put("menu", menu).put("syncInfo", store.menuSyncInfo()).toString()
+    }
+
+    Function("createStaffOrder") { rawJson: String ->
+      if (rawJson.toByteArray(Charsets.UTF_8).size > 100_000) return@Function JSONObject().put("ok", false).put("error", "order_too_large").toString()
+      val payload = try { JSONObject(rawJson) } catch (_: Exception) { return@Function JSONObject().put("ok", false).put("error", "invalid_json").toString() }
+      payload.put("phone", "").put("customerName", "現場代點").put("pickupName", "現場代點")
+      val result = LocalStore(context).createOrder(payload, "staff-app", internalStaffOrder = true)
+      val success = result.status in 200..299
+      JSONObject().put("ok", success).put("order", result.json.optJSONObject("order"))
+        .put("error", if (success) "" else result.json.optString("message", result.json.optString("error", "staff_order_failed")))
+        .put("status", result.status).toString()
+    }
+
+    Function("createQuickInvoice") { rawJson: String ->
+      if (rawJson.toByteArray(Charsets.UTF_8).size > 100_000) return@Function JSONObject().put("ok", false).put("error", "order_too_large").toString()
+      val payload = try { JSONObject(rawJson) } catch (_: Exception) { return@Function JSONObject().put("ok", false).put("error", "invalid_json").toString() }
+      val result = LocalStore(context).createOrder(payload, "quick-invoice-app", internalQuickInvoiceOrder = true)
+      val success = result.status in 200..299
+      JSONObject().put("ok", success).put("order", result.json.optJSONObject("order"))
+        .put("error", if (success) "" else result.json.optString("message", result.json.optString("error", "quick_invoice_failed")))
+        .put("status", result.status).toString()
+    }
+
+    AsyncFunction("settleOrder") { id: String, paymentJson: String, promise: Promise ->
+      if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}")) || paymentJson.toByteArray(Charsets.UTF_8).size > 16_384) {
+        promise.resolve(mapOf("ok" to false, "error" to "invalid_payment_request"))
+      } else {
+        rasterScope.launch {
+          val result = runCatching {
+            val store = LocalStore(context)
+            val payment = JSONObject(paymentJson)
+            val paidOrder = store.markOrderPaid(id, payment)
+              ?: throw IllegalArgumentException("訂單不存在、已收款、已取消，或付款金額／發票欄位無效。")
+            val invoiced = EInvoiceService.issueIfEnabled(context, paidOrder)
+            val invoiceResultSaved = !invoiced.has("invoiceStatus") || store.saveInvoiceResult(invoiced)
+            val saved = JSONObject((store.order(id) ?: invoiced).toString())
+            if (!invoiceResultSaved) {
+              for (key in listOf("invoiceStatus", "invoiceError", "invoice", "invoiceNumber", "invoiceIssueAttempt")) if (invoiced.has(key)) saved.put(key, invoiced.get(key))
+            }
+            mapOf("ok" to true, "order" to jsonObjectToMap(saved), "warning" to if (invoiceResultSaved) "" else "收款已保存，但發票處理結果未能持久化到訂單；請停止重試開票並人工核對本機與服務商紀錄。")
+          }.getOrElse { error -> mapOf("ok" to false, "error" to (error.message ?: "settlement_failed")) }
+          promise.resolve(result)
+        }
+      }
+    }
+
+    AsyncFunction("reopenPaidOrder") { id: String, reason: String, promise: Promise ->
+      if (!id.matches(Regex("[A-Za-z0-9_-]{1,80}")) || reason.length > 100) {
+        promise.resolve(mapOf("ok" to false, "error" to "invalid_reopen_request"))
+      } else {
+        rasterScope.launch {
+          val result = runCatching {
+            val store = LocalStore(context)
+            val order = store.order(id) ?: throw IllegalArgumentException("找不到訂單。")
+            if (order.optString("paymentStatus") != "paid") throw IllegalArgumentException("此訂單目前不是已收款狀態。")
+            val voidResult = EInvoiceService.voidIfIssued(context, order, reason.ifBlank { "收款重開" })
+            if (!voidResult.optBoolean("ok")) {
+              return@runCatching mapOf("ok" to false, "error" to voidResult.optString("error", "電子發票作廢未確認；為避免帳務不一致，未恢復未收款。"), "invoiceVoid" to jsonObjectToMap(voidResult))
+            }
+            val updatedInvoice = JSONObject(order.toString()).put("invoiceStatus", voidResult.optString("invoiceStatus", "not_issued"))
+            if (voidResult.has("error")) updatedInvoice.put("invoiceError", voidResult.optString("error")) else updatedInvoice.remove("invoiceError")
+            if (!store.saveInvoiceResult(updatedInvoice)) throw IllegalStateException("服務商已確認作廢，但發票結果未能持久化；付款狀態保持已收款，請重新整理後重試本機重開。")
+            val reopened = store.reopenOrderPayment(id) ?: throw IllegalArgumentException("作廢確認完成，但付款狀態未能更新；請重新整理訂單並人工核對。")
+            mapOf("ok" to true, "order" to jsonObjectToMap(reopened), "invoiceVoid" to jsonObjectToMap(voidResult))
+          }.getOrElse { error -> mapOf("ok" to false, "error" to (error.message ?: "reopen_failed")) }
+          promise.resolve(result)
+        }
+      }
     }
 
     Function("saveMenuFromHelper") { rawJson: String ->
@@ -232,13 +330,7 @@ class OrangePOSModule : Module() {
       if (order.optString("status") != "pending") return@Function false
       val accepted = JSONObject(order.toString()).put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
       if (store.operationMode() == "dual" && !LanPosSync.dispatchIncomingOrder(context, accepted)) return@Function false
-      val updated = store.updateStatus(id, "preparing") ?: return@Function false
-      val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
-      if (invoiceOrder.has("invoiceStatus")) {
-        store.saveInvoiceResult(invoiceOrder)
-        if (store.operationMode() == "dual") LanPosSync.dispatchIncomingOrder(context, invoiceOrder)
-      }
-      true
+      store.updateStatus(id, "preparing") != null
     }
 
     Function("rejectOrder") { id: String, blockPhone: Boolean ->
@@ -450,6 +542,15 @@ class OrangePOSModule : Module() {
       jsonObjectToMap(EInvoiceService.quotaWarnings(context))
     }
 
+    AsyncFunction("syncInvoiceProvider") { promise: Promise ->
+      rasterScope.launch {
+        try {
+          promise.resolve(jsonObjectToMap(EInvoiceService.syncProvider(context)))
+        } catch (error: Exception) {
+          promise.resolve(mapOf("ok" to false, "status" to "failed", "message" to (error.message ?: "provider_sync_failed")))
+        }
+      }
+    }
 
     Function("openAccessibilitySettings") {
       runCatching {

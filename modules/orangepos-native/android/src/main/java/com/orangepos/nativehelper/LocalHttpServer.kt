@@ -182,14 +182,12 @@ internal class LocalHttpServer(private val context: Context) {
         .onFailure { Log.w(TAG, "menu refresh before order validation failed", it) }
       val result = store.createOrder(payload, clientIp(req))
       if (result.status !in 200..299) return json(result.status, result.json)
-      val createdOrder = result.json.optJSONObject("order") ?: return error(500, "order_creation_failed")
-      if (operationMode == "single") {
-        val autoAccepted = createdOrder.optBoolean("autoAccept", true)
-        if (!autoAccepted) return json(result.status, JSONObject().put("success", true).put("order", createdOrder).put("autoAccepted", false))
-        if (!result.json.optBoolean("idempotent", false)) OrangePOSServerService.notifyNewLocalOrder(context)
-        val invoiceOrder = if (!result.json.optBoolean("idempotent", false)) EInvoiceService.issueIfEnabled(context, createdOrder) else createdOrder
-        if (invoiceOrder.has("invoiceStatus")) store.saveInvoiceResult(invoiceOrder)
-        return json(result.status, JSONObject().put("success", true).put("order", invoiceOrder).put("autoAccepted", autoAccepted))
+        val createdOrder = result.json.optJSONObject("order") ?: return error(500, "order_creation_failed")
+        if (operationMode == "single") {
+          val autoAccepted = createdOrder.optBoolean("autoAccept", true)
+          if (!autoAccepted) return json(result.status, JSONObject().put("success", true).put("order", createdOrder).put("autoAccepted", false))
+          if (!result.json.optBoolean("idempotent", false)) OrangePOSServerService.notifyNewLocalOrder(context)
+          return json(result.status, JSONObject().put("success", true).put("order", createdOrder).put("autoAccepted", autoAccepted))
       }
       if (createdOrder.optBoolean("autoAccept", true)) {
         val hostOrder = JSONObject(createdOrder.toString()).put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
@@ -198,12 +196,7 @@ internal class LocalHttpServer(private val context: Context) {
           return error(409, "host_folder_write_failed")
         }
         val updated = store.updateStatus(createdOrder.optString("id"), "preparing") ?: hostOrder
-        val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
-        if (invoiceOrder.has("invoiceStatus")) {
-          store.saveInvoiceResult(invoiceOrder)
-          sendOrderToHost(invoiceOrder)
-        }
-        return json(result.status, JSONObject().put("success", true).put("order", invoiceOrder).put("autoAccepted", true))
+        return json(result.status, JSONObject().put("success", true).put("order", updated).put("autoAccepted", true))
       }
       if (!sendOrderToHost(createdOrder)) {
         store.removeOrder(createdOrder.optString("id"))
@@ -252,20 +245,13 @@ internal class LocalHttpServer(private val context: Context) {
         if (order.optString("status") !in setOf("pending", "preparing", "ready")) return error(409, "order_not_active")
         if (store.operationMode() == "single") {
           val updated = if (order.optString("status") == "pending") store.updateStatus(id, "preparing") ?: return error(409, "order_state_changed") else order
-          val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
-          if (invoiceOrder.has("invoiceStatus")) store.saveInvoiceResult(invoiceOrder)
-          return json(200, JSONObject().put("ok", true).put("order", invoiceOrder).put("resent", false))
+          return json(200, JSONObject().put("ok", true).put("order", updated).put("resent", false))
         }
         val hostOrder = JSONObject(order.toString())
         if (hostOrder.optString("status") == "pending") hostOrder.put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
         if (!sendOrderToHost(hostOrder)) return error(409, "host_folder_write_failed")
         val updated = if (order.optString("status") == "pending") store.updateStatus(id, "preparing") ?: return error(409, "order_state_changed") else order
-        val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
-        if (invoiceOrder.has("invoiceStatus")) {
-          store.saveInvoiceResult(invoiceOrder)
-          sendOrderToHost(invoiceOrder)
-        }
-        return json(200, JSONObject().put("ok", true).put("order", invoiceOrder).put("resent", order.optString("status") != "pending"))
+        return json(200, JSONObject().put("ok", true).put("order", updated).put("resent", order.optString("status") != "pending"))
       }
       val current = findOrder(id) ?: return error(404, "order_not_found")
       if (current.optString("status") != "pending") return error(409, "order_not_pending")
@@ -347,9 +333,7 @@ internal class LocalHttpServer(private val context: Context) {
       val autoAccepted = createdOrder.optBoolean("autoAccept", true)
       if (!autoAccepted) return localOrderSuccess(result.status, createdOrder, false)
       OrangePOSServerService.notifyNewLocalOrder(context)
-      val invoiceOrder = EInvoiceService.issueIfEnabled(context, createdOrder)
-      if (invoiceOrder.has("invoiceStatus")) store.saveInvoiceResult(invoiceOrder)
-      return localOrderSuccess(result.status, invoiceOrder, true)
+      return localOrderSuccess(result.status, createdOrder, true)
     }
     if (createdOrder.optBoolean("autoAccept", true)) {
       val hostOrder = JSONObject(createdOrder.toString()).put("status", "preparing").put("updatedAt", java.time.Instant.now().toString())
@@ -358,12 +342,7 @@ internal class LocalHttpServer(private val context: Context) {
         return error(409, "host_folder_write_failed")
       }
       val updated = store.updateStatus(createdOrder.optString("id"), "preparing") ?: hostOrder
-      val invoiceOrder = EInvoiceService.issueIfEnabled(context, updated)
-      if (invoiceOrder.has("invoiceStatus")) {
-        store.saveInvoiceResult(invoiceOrder)
-        sendOrderToHost(invoiceOrder)
-      }
-      return localOrderSuccess(result.status, invoiceOrder, true)
+      return localOrderSuccess(result.status, updated, true)
     }
     if (!sendOrderToHost(createdOrder)) {
       store.removeOrder(createdOrder.optString("id"))

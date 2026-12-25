@@ -25,6 +25,10 @@ export type OrderLine = {
   routeKitchenPrinterProfileId?: string;
   routePrintLabel?: boolean;
 };
+export type InvoiceRecord = { provider?: "amego" | "ecpay"; invoiceNumber?: string; issuedAt?: string; randomCode?: string; barcodeString?: string; leftQrString?: string; rightQrString?: string; invoiceHtml?: string; printError?: string; sellerTaxId?: string; buyerIdentifier?: string; totalAmount?: number; items?: Record<string, unknown>[]; remainingInvoiceCount?: number; [key: string]: unknown };
+export type InvoiceTrackSummary = { code: string; category: number; automatic: boolean; status: number; remark?: string; start: string; end: string; validRange: boolean; totalBooklet: number; remaining?: number; nextNumber?: string };
+export type InvoiceProviderSyncResult = { ok: boolean; provider?: "amego" | "ecpay"; environment?: "test" | "production"; status?: string; connectionVerified?: boolean; autoNumberingStatus?: string; message?: string; checkedAt?: string; settingsSaved?: boolean; trackCount?: number; activeAutomaticTrackCount?: number; year?: number; period?: number; tracks?: InvoiceTrackSummary[] };
+export type InvoiceQuotaWarnings = { remaining: number; lowStock: boolean; periodChangeReminder: boolean; amegoUrl: string; ecpayUrl: string; provider?: "amego" | "ecpay"; environment?: "test" | "production"; connectionStatus?: string; connectionMessage?: string; connectionCheckedAt?: string; autoNumberingStatus?: string; trackCount?: number; trackSyncedAt?: string };
 export type RemoteOrder = {
   id: string;
   phone: string;
@@ -51,6 +55,11 @@ export type RemoteOrder = {
   historicalReprint?: boolean;
   tableNumber?: string;
   carrierId?: string;
+  invoiceType?: "paper" | "mobile_carrier" | "company" | "donation";
+  buyerTaxId?: string;
+  donationCode?: string;
+  paymentStatus?: "unpaid" | "paid" | string;
+  paid?: boolean;
   note?: string;
   ticketNumber?: string;
   isAdditionalOrder?: boolean;
@@ -67,14 +76,27 @@ export type RemoteOrder = {
   invoiceNumber?: string;
   invoiceStatus?: string;
   invoiceError?: string;
+  invoice?: InvoiceRecord;
+  invoiceHistory?: { invoiceNumber?: string; invoiceStatus?: string; invoice?: InvoiceRecord }[];
+  invoiceIssueAttempt?: number;
+  paidAmount?: number;
+  changeAmount?: number;
+  paymentMethod?: string;
+  paidAt?: string;
+  paymentReopenedAt?: string;
+  buyerName?: string;
+  buyerAddress?: string;
+  buyerPhone?: string;
+  buyerEmail?: string;
   capturedText?: string;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[];
 };
+export type CheckoutResult = { ok: boolean; error?: string; warning?: string; order?: RemoteOrder; invoiceVoid?: { ok?: boolean; invoiceStatus?: string; error?: string } };
 export type DeliveryImportResult = { ok: boolean; order?: RemoteOrder; error?: string };
 export type OperationMode = "dual" | "single";
 export type ModuleModes = { single: boolean; dual: boolean; uber: boolean; foodpanda: boolean };
 export type PrintEngineMode = "auto" | "raster" | "big5";
-export type PrinterPurpose = "receipt" | "kitchen" | "callNumber" | "label" | "both";
+export type PrinterPurpose = "receipt" | "kitchen" | "callNumber" | "label" | "invoice" | "both";
 export type KitchenCutMode = "whole_order" | "per_item";
 export type KitchenSmartSplitCategory = { id: string; name: string; kitchenKeywords: string; kitchenPrinterProfileId: string; printLabel: boolean };
 export type KitchenSmartSplitSettings = { labelUsesComboSplit: boolean; categories: KitchenSmartSplitCategory[] };
@@ -114,6 +136,8 @@ export type PrinterSettings = {
   printerName?: string;
   labelPrinter?: LabelPrinterSettings;
   profiles?: PrinterProfile[];
+  invoicePrinterMode?: "follow-main" | "dedicated";
+  invoicePrinterProfileId?: string;
   smartSplit?: KitchenSmartSplitSettings;
 };
 export type LabelPrinterSettings = {
@@ -142,10 +166,15 @@ export type EngineerConfig = {
   testEcpayMerchantId?: string; testEcpayHashKey?: string; testEcpayHashIV?: string; testAmegoSellerTaxId?: string; testAmegoAppKey?: string;
   testMofQrAesKey?: string; testInvoicePrefix?: string; testInvoiceNextNumber?: string; testInvoiceRemaining?: number;
   mofQrAesKey?: string; invoicePrefix?: string; invoiceNextNumber?: string; invoiceRemaining?: number;
+  amegoInvoiceConnectionStatus?: string; amegoInvoiceConnectionMessage?: string; amegoInvoiceConnectionAt?: string; amegoInvoiceAutoNumberingStatus?: string; amegoInvoiceTrackCount?: number; amegoInvoiceTrackSyncedAt?: string;
+  ecpayInvoiceConnectionStatus?: string; ecpayInvoiceConnectionMessage?: string; ecpayInvoiceConnectionAt?: string; ecpayInvoiceAutoNumberingStatus?: string; ecpayInvoiceTrackCount?: number;
+  testAmegoInvoiceConnectionStatus?: string; testAmegoInvoiceConnectionMessage?: string; testAmegoInvoiceConnectionAt?: string; testAmegoInvoiceAutoNumberingStatus?: string; testAmegoInvoiceTrackCount?: number; testAmegoInvoiceTrackSyncedAt?: string;
+  testEcpayInvoiceConnectionStatus?: string; testEcpayInvoiceConnectionMessage?: string; testEcpayInvoiceConnectionAt?: string; testEcpayInvoiceAutoNumberingStatus?: string; testEcpayInvoiceTrackCount?: number;
   bossEmail?: string; closingSendTime?: string; smtpHost?: string; smtpPort?: number; smtpUser?: string; smtpPassword?: string; smtpUseTls?: boolean;
   businessLicenseCode?: string;
   operationMode?: OperationMode; modes?: ModuleModes; deliveryBigOrderThreshold?: number; printer?: PrinterSettings; activated?: boolean;
   printerModuleEnabled?: boolean; invoiceModuleEnabled?: boolean; reconciliationModuleEnabled?: boolean; stealthModeEnabled?: boolean;
+  staffOrderModuleEnabled?: boolean; quickInvoiceModuleEnabled?: boolean; eInvoiceModuleEnabled?: boolean;
   lanPosEnabled?: boolean; lanPosHostIp?: string; lanPosHostPort?: number;
   dualSafOrderEnabled?: boolean; dualWifiOrderEnabled?: boolean;
   lanPosStatus?: { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
@@ -211,7 +240,13 @@ type NativeOrangePOS = {
   getPrintTemplates(): string;
   canEncodeTraditionalBig5(text: string): boolean;
   renderPrintTemplateRaster(kind: RasterTemplateKind, templateJson: string, documentJson: string, paperWidthMm: number, labelWidthMm: number, labelHeightMm: number): Promise<RasterRenderResult>;
+  renderEInvoiceCertificateRaster(invoiceJson: string, sellerName: string, paperWidthMm: number): Promise<RasterRenderResult>;
+  renderEcpayInvoiceHtmlRaster(invoiceHtmlUrl: string, paperWidthMm: number): Promise<RasterRenderResult>;
   getMenuEditorState(): string;
+  createStaffOrder(rawJson: string): string;
+  createQuickInvoice(rawJson: string): string;
+  settleOrder(id: string, paymentJson: string): CheckoutResult;
+  reopenPaidOrder(id: string, reason: string): CheckoutResult;
   saveMenuFromHelper(rawJson: string): string;
   importDeliveryOrder(rawJson: string): DeliveryImportResult;
   recordPrintedTestOrder(order: RemoteOrder): boolean;
@@ -246,7 +281,8 @@ type NativeOrangePOS = {
   saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number): { ok: boolean; error?: string; uberCommissionRate?: number; foodpandaCommissionRate?: number };
   exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search: string): DeliveryReportExport;
   getLicenseStatus(): LicenseStatus;
-  getInvoiceQuotaWarnings(): { remaining: number; lowStock: boolean; periodChangeReminder: boolean; amegoUrl: string; ecpayUrl: string };
+  getInvoiceQuotaWarnings(): InvoiceQuotaWarnings;
+  syncInvoiceProvider(): Promise<InvoiceProviderSyncResult>;
   openAccessibilitySettings(): boolean;
   openAppDetailsSettings(): boolean;
   isDeliveryAccessibilityEnabled(): boolean;
@@ -283,7 +319,21 @@ export const OrangePOSNative = {
     if (!native) return { ok: false, error: "native_module_unavailable" };
     return native.renderPrintTemplateRaster(kind, JSON.stringify(template), JSON.stringify(document), paperWidthMm, labelWidthMm, labelHeightMm);
   },
+  async renderEInvoiceCertificateRaster(invoice: InvoiceRecord, sellerName: string, paperWidthMm: 58 | 80): Promise<RasterRenderResult> {
+    const native = getNative();
+    if (!native) return { ok: false, error: "native_module_unavailable" };
+    return native.renderEInvoiceCertificateRaster(JSON.stringify(invoice), sellerName, paperWidthMm);
+  },
+  async renderEcpayInvoiceHtmlRaster(invoiceHtmlUrl: string, paperWidthMm: 58 | 80): Promise<RasterRenderResult> {
+    const native = getNative();
+    if (!native) return { ok: false, error: "native_module_unavailable" };
+    return native.renderEcpayInvoiceHtmlRaster(invoiceHtmlUrl, paperWidthMm);
+  },
   async getMenuEditorState(): Promise<string> { return getNative()?.getMenuEditorState() ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
+  async createStaffOrder(rawJson: string): Promise<string> { return getNative()?.createStaffOrder(rawJson) ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
+  async createQuickInvoice(rawJson: string): Promise<string> { return getNative()?.createQuickInvoice(rawJson) ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
+  async settleOrder(id: string, payment: Record<string, unknown>): Promise<CheckoutResult> { return getNative()?.settleOrder(id, JSON.stringify(payment)) ?? { ok: false, error: "native_module_unavailable" }; },
+  async reopenPaidOrder(id: string, reason: string): Promise<CheckoutResult> { return getNative()?.reopenPaidOrder(id, reason) ?? { ok: false, error: "native_module_unavailable" }; },
   async saveMenuFromHelper(rawJson: string): Promise<string> { return getNative()?.saveMenuFromHelper(rawJson) ?? JSON.stringify({ ok: false, error: "native_module_unavailable" }); },
   async importDeliveryOrder(rawJson: string): Promise<DeliveryImportResult> { return getNative()?.importDeliveryOrder(rawJson) ?? { ok: false, error: "native_module_unavailable" }; },
   async recordPrintedTestOrder(order: RemoteOrder): Promise<boolean> { return getNative()?.recordPrintedTestOrder(order) ?? false; },
@@ -320,7 +370,8 @@ export const OrangePOSNative = {
   async saveDeliveryCommissionRates(uberRate: number, foodpandaRate: number) { return getNative()?.saveDeliveryCommissionRates(uberRate, foodpandaRate) ?? { ok: false, error: "native_module_unavailable" }; },
   async exportDeliveryReportCsv(platform: "all" | "uber" | "foodpanda", fromDate: string, toDate: string, search = ""): Promise<DeliveryReportExport> { return getNative()?.exportDeliveryReportCsv(platform, fromDate, toDate, search) ?? { ok: false, error: "native_module_unavailable" }; },
   async getLicenseStatus(): Promise<LicenseStatus> { return getNative()?.getLicenseStatus() ?? { machineCode: "", trialStartedAt: "", trialEndsAt: "", trialDaysRemaining: 0, licensed: false, valid: false }; },
-  async getInvoiceQuotaWarnings() { return getNative()?.getInvoiceQuotaWarnings() ?? { remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/" }; },
+  async getInvoiceQuotaWarnings(): Promise<InvoiceQuotaWarnings> { return getNative()?.getInvoiceQuotaWarnings() ?? { remaining: -1, lowStock: false, periodChangeReminder: false, amegoUrl: "https://www.amego.tw/", ecpayUrl: "https://vendor.ecpay.com.tw/", connectionStatus: "unavailable", connectionMessage: "原生模組不可用。" }; },
+  async syncInvoiceProvider(): Promise<InvoiceProviderSyncResult> { return getNative()?.syncInvoiceProvider() ?? { ok: false, status: "unavailable", message: "原生模組不可用，無法查詢供應商。" }; },
   async openAccessibilitySettings(): Promise<boolean> { return getNative()?.openAccessibilitySettings() ?? false; },
   async openAppDetailsSettings(): Promise<boolean> { return getNative()?.openAppDetailsSettings() ?? false; },
   async isDeliveryAccessibilityEnabled(): Promise<boolean> { return getNative()?.isDeliveryAccessibilityEnabled() ?? false; },

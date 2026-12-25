@@ -38,6 +38,7 @@ internal object PrintTemplateRasterRenderer {
     "invoice" to setOf("invoice", "invoicenumber", "發票號碼"),
     "carrier" to setOf("carrier", "載具"),
     "taxid" to setOf("taxid", "統編", "統一編號"),
+    "donation" to setOf("donation", "donationcode", "愛心碼"),
     "items" to setOf("items", "item", "品項", "商品", "商品明細"),
     "customizations" to setOf("customizations", "customization", "modifiers", "modifier", "客製化", "客製選項", "加料"),
     "stats" to setOf("stats", "totals", "summary", "統計", "金額統計"),
@@ -254,6 +255,7 @@ internal object PrintTemplateRasterRenderer {
         put("invoice", data.optString("invoiceNumber"), 20f, prefix = "發票號碼：")
         put("carrier", data.optString("carrier"), 20f, prefix = "載具：")
         put("taxid", data.optString("taxId"), 20f, prefix = "統編：")
+        put("donation", data.optString("donationCode"), 20f, prefix = "愛心碼：")
         if (!data.optBoolean("compactSelfOrder", false)) rule()
         addItems(true)
         rule()
@@ -262,6 +264,10 @@ internal object PrintTemplateRasterRenderer {
           val units = objArray(data.opt("items")).let { array -> (0 until array.length()).sumOf { array.optJSONObject(it)?.optDouble("quantity", 0.0) ?: 0.0 } }
           val countText = if (template.optBoolean("totalQuantity", true)) "總數：${units.toInt()}" else ""
           lines += PrintLine(text = "應收：${String.format(java.util.Locale.US, "%.0f", total)}", rightText = countText, size = fontSize("stats", 24f), bold = true, section = "stats")
+        }
+        if (data.optBoolean("compactSelfOrder", false) && data.optString("paymentStatus") == "paid") {
+          lines += PrintLine(text = "實收：${String.format(java.util.Locale.US, "%.0f", data.optDouble("paidAmount", 0.0))}", size = 21f, bold = true, section = "stats")
+          lines += PrintLine(text = "找零：${String.format(java.util.Locale.US, "%.0f", data.optDouble("changeAmount", 0.0))}", size = 21f, bold = true, section = "stats")
         }
         put("note", cleanOrderNote(data.optString("note")), 28f, prefix = "備註：")
         put("footer", data.optString("footerFreeText"), 20f, "center")
