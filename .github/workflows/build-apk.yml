@@ -136,9 +136,7 @@ jobs:
           readelf -d "$RUNNER_TEMP/cloudflared-android-arm64" | grep -Fq 'libc.so'
           install -D -m 0755 "$RUNNER_TEMP/cloudflared-android-arm64" android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           mkdir -p android/app/src/main/assets
-          curl --fail --silent --show-error --location \
-            "https://raw.githubusercontent.com/cloudflare/cloudflared/${CLOUDFLARED_TAG}/LICENSE" \
-            --output android/app/src/main/assets/cloudflared-LICENSE.txt
+          install -m 0644 "$RUNNER_TEMP/cloudflared-src/LICENSE" android/app/src/main/assets/cloudflared-LICENSE.txt
           cloudflared_sha="$(sha256sum android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so | awk '{print $1}')"
           {
             echo "Cloudflare cloudflared source release: ${CLOUDFLARED_TAG}"
