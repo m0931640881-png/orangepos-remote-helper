@@ -417,16 +417,20 @@ internal class LocalHttpServer(private val context: Context) {
   }
   private fun updateHqMenu(req: Request): Response {
     val body = parseBody(req) ?: return error(400, "invalid_json")
-    if (!body.has("categories") || body.optJSONArray("categories") == null) return error(400, "categories_required")
-    val printTemplates = if (body.has("printTemplates")) {
-      body.optJSONObject("printTemplates") ?: return error(400, "invalid_print_templates")
-    } else null
+    SafSync.menuValidationError(body)?.let { reason ->
+      return json(400, JSONObject().put("error", "invalid_menu").put("reason", reason))
+    }
+    val (hasPrintTemplates, printTemplates) = SafSync.menuPrintTemplates(body)
+    if (hasPrintTemplates && printTemplates == null) {
+      return json(400, JSONObject().put("error", "invalid_print_templates").put("reason", "printTemplates must be an object"))
+    }
     if (printTemplates != null) {
       val templateError = validatePrintTemplates(printTemplates)
       if (templateError != null) return error(400, templateError)
     }
     val exported = SafSync.menuSyncPayload(body, store.settings(), store.menu())
-      ?: return error(400, "invalid_menu")
+      ?: return json(400, JSONObject().put("error", "invalid_menu")
+        .put("reason", "invalid category, item, modifier-group, or field value"))
     if (store.operationMode() == "single") {
       if (!store.saveMenuVersioned(exported, "hq_lan", "local_only", "HQ 本機")) return error(409, "stale_menu_version")
       printTemplates?.let { templates ->

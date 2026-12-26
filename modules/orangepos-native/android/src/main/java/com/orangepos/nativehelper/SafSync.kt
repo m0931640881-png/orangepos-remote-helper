@@ -25,6 +25,48 @@ internal object SafSync {
   private const val URI_KEY = "shared_folder_tree_uri"
   private const val MAX_MENU_BYTES = 1_000_000
   private val BACKUP_NAME_PATTERN = Regex("^OrangePOS_FullBackup_(\\d{8})_(\\d{4})\\.json$", RegexOption.IGNORE_CASE)
+  private val MENU_WRAPPER_KEYS = listOf("menu", "payload", "data", "state")
+
+  private fun menuEnvelopeObjects(source: JSONObject): List<JSONObject> {
+    val objects = mutableListOf<JSONObject>()
+    fun visit(value: JSONObject, depth: Int) {
+      if (depth > 8 || objects.size >= 32) return
+      objects.add(value)
+      for (key in MENU_WRAPPER_KEYS) value.optJSONObject(key)?.let { visit(it, depth + 1) }
+    }
+    visit(source, 0)
+    return objects
+  }
+
+  private fun menuState(source: JSONObject): JSONObject? = menuEnvelopeObjects(source)
+    .firstOrNull { it.optJSONArray("categories") != null }
+
+  fun menuValidationError(source: JSONObject): String? {
+    val state = menuState(source) ?: return "missing required array: categories"
+    val categories = state.optJSONArray("categories") ?: return "categories must be an array"
+    for (index in 0 until categories.length()) {
+      val category = categories.optJSONObject(index) ?: return "categories[$index] must be an object"
+      for (key in listOf("items", "products", "menuItems")) {
+        val nested = category.opt(key)
+        if (nested != null && nested !== JSONObject.NULL && nested !is JSONArray) return "categories[$index].$key must be an array"
+      }
+    }
+    val items = state.optJSONArray("items") ?: state.optJSONArray("products")
+    val hasNestedItems = (0 until categories.length()).any { index ->
+      val category = categories.optJSONObject(index) ?: return@any false
+      listOf("items", "products", "menuItems").any { category.optJSONArray(it) != null }
+    }
+    if (items == null && !hasNestedItems) return "missing required array: items or products"
+    if (items != null) for (index in 0 until items.length()) {
+      if (items.optJSONObject(index) == null) return "items/products[$index] must be an object"
+    }
+    return null
+  }
+
+  fun menuPrintTemplates(source: JSONObject): Pair<Boolean, JSONObject?> {
+    val holder = menuEnvelopeObjects(source).firstOrNull { it.has("printTemplates") } ?: return false to null
+    return true to holder.optJSONObject("printTemplates")
+  }
 
   fun folderUri(context: Context): Uri? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(URI_KEY, null)?.let(Uri::parse)
   fun saveFolderUri(context: Context, uri: Uri) { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(URI_KEY, uri.toString()).apply() }
@@ -125,9 +167,7 @@ internal object SafSync {
   }
 
   private fun menuProjection(source: JSONObject): JSONObject? {
-    val candidates = listOfNotNull(source.optJSONObject("payload")?.optJSONObject("state"), source.optJSONObject("state"), source.optJSONObject("data"), source.optJSONObject("menu"), source)
-    val state = candidates.firstOrNull { it.optJSONArray("categories") != null } ?: return null
-    return canonicalMenu(state, "pos", source)
+    return canonicalMenu(source, "pos", source)
   }
 
   private fun contentSha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -227,16 +267,25 @@ internal object SafSync {
       }
       remoteProducts.put(JSONObject().put("id", id).put("name", name).put("subtitle", "").put("categoryId", categoryId)
         .put("price", price.toLong()).put("isVariablePrice", item.optBoolean("isMarketPrice", false))
-        .put("active", item.optBoolean("available", true)).put("kitchenPrinter", item.optString("kitchenPrinter"))
+        .put("active", item.optBoolean("available", true)).put("available", item.optBoolean("available", true))
+        .put("soldOut", item.optBoolean("soldOut", false)).put("kitchenPrinter", item.optString("kitchenPrinter"))
         .put("printLabel", item.optBoolean("printLabel", true)).put("modifierGroupIds", groupIds).put("modifierGroups", embedded))
     }
     val addons = JSONArray(menu.optJSONArray("addons")?.toString() ?: "[]")
     val updatedAt = menu.optLong("updatedAt", System.currentTimeMillis()).takeIf { it > 0L } ?: System.currentTimeMillis()
-    JSONObject().put("format", "orangepos.remote-menu").put("schemaVersion", 1).put("updatedBy", "helper")
+    val snapshot = JSONObject().put("format", "orangepos.remote-menu").put("schemaVersion", 1).put("updatedBy", "helper")
       .put("generatedAt", Instant.ofEpochMilli(updatedAt).toString()).put("categories", remoteCategories)
-      .put("products", remoteProducts).put("modifierGroups", groups)
+      .put("products", remoteProducts).put("items", JSONArray(sourceItems.toString()))
+      .put("groups", JSONArray(groups.toString())).put("modifierGroups", groups)
       .put("tables", JSONArray(menu.optJSONArray("tables")?.toString() ?: "[]"))
+      .put("orderNoteGroups", JSONArray(menu.optJSONArray("orderNoteGroups")?.toString() ?: "[]"))
+      .put("orderNotes", JSONArray(menu.optJSONArray("orderNotes")?.toString() ?: "[]"))
       .put("addons", addons).put("kitchenPrinters", JSONArray(menu.optJSONArray("kitchenPrinters")?.toString() ?: "[]"))
+    if (menu.has("printTemplates")) {
+      val printTemplates = menu.optJSONObject("printTemplates") ?: return null
+      snapshot.put("printTemplates", JSONObject(printTemplates.toString()))
+    }
+    snapshot
   } catch (error: Exception) {
     Log.w(TAG, "Could not build strict HelperMenuSnapshot", error)
     null
@@ -347,25 +396,47 @@ internal object SafSync {
       if (addonId.isBlank() || addonName.isBlank() || !addonPrice.isFinite() || addonPrice < 0 || addonPrice > 100_000_000 || addonPrice % 1.0 != 0.0) return null
       addons.put(JSONObject().put("id", addonId).put("name", addonName).put("price", addonPrice.toLong()))
     }
-    JSONObject().put("updatedAt", updatedAt).put("updatedBy", "hq").put("tables", JSONArray(tables.toString()))
+    fun preservedArray(key: String): JSONArray? {
+      val raw = source.opt(key)
+      return when {
+        raw == null || raw === JSONObject.NULL -> old.optJSONArray(key)?.let { JSONArray(it.toString()) } ?: JSONArray()
+        raw is JSONArray -> JSONArray(raw.toString())
+        else -> null
+      }
+    }
+    val orderNoteGroups = preservedArray("orderNoteGroups") ?: return null
+    val orderNotes = preservedArray("orderNotes") ?: return null
+    val canonical = JSONObject().put("updatedAt", updatedAt).put("updatedBy", "hq").put("tables", JSONArray(tables.toString()))
       .put("kitchenPrinters", JSONArray(kitchenPrinters.toString()))
       .put("categories", categories).put("items", items).put("modifierGroups", groups)
-      .put("addons", addons)
+      .put("addons", addons).put("orderNoteGroups", orderNoteGroups).put("orderNotes", orderNotes)
+    if (source.has("printTemplates")) {
+      val printTemplates = source.optJSONObject("printTemplates") ?: return null
+      canonical.put("printTemplates", JSONObject(printTemplates.toString()))
+    } else old.optJSONObject("printTemplates")?.let { canonical.put("printTemplates", JSONObject(it.toString())) }
+    canonical
   } catch (error: Exception) {
     Log.w(TAG, "Invalid HelperMenuSnapshot", error)
     null
   }
   }
 
-  /** Project any supported legacy/editor input onto the POS-owned canonical menu dictionary. */
+  /** Project direct and wrapped legacy/editor inputs onto the POS-owned canonical menu dictionary. */
   fun canonicalMenu(source: JSONObject, defaultUpdatedBy: String = "pos", fallback: JSONObject? = null): JSONObject? {
     return try {
-      val wrappers = listOfNotNull(source.optJSONObject("payload")?.optJSONObject("state"), source.optJSONObject("state"), source.optJSONObject("data"), source.optJSONObject("menu"), source)
-      val state = wrappers.firstOrNull { it.optJSONArray("categories") != null } ?: return null
+      val state = menuState(source) ?: return null
       val sourceCategories = state.optJSONArray("categories") ?: return null
       val previous = fallback ?: JSONObject()
-      val sourceItems = state.optJSONArray("items") ?: state.optJSONArray("products") ?: JSONArray()
-      val sourceGroups = state.optJSONArray("modifierGroups") ?: state.optJSONArray("groups") ?: JSONArray()
+      val topLevelItems = state.optJSONArray("items")
+      val topLevelProducts = state.optJSONArray("products")
+      val sourceItems = when {
+        topLevelItems != null && topLevelItems.length() > 0 -> topLevelItems
+        topLevelProducts != null -> topLevelProducts
+        topLevelItems != null -> topLevelItems
+        else -> JSONArray()
+      }
+      val sourceGroups = state.optJSONArray("modifierGroups")?.takeIf { it.length() > 0 }
+        ?: state.optJSONArray("groups") ?: state.optJSONArray("modifierGroups") ?: JSONArray()
       val previousCategoryColors = mutableMapOf<String, String>()
       val oldCategories = previous.optJSONArray("categories") ?: JSONArray()
       for (index in 0 until oldCategories.length()) {
@@ -380,20 +451,28 @@ internal object SafSync {
         val original = sourceCategories.optJSONObject(index) ?: return null
         val id = original.optString("id", original.optString("categoryId")).trim()
         val name = original.optString("name", original.optString("label")).trim()
+        val localCategory = (0 until oldCategories.length()).mapNotNull { oldCategories.optJSONObject(it) }
+          .firstOrNull { it.optString("id").trim() == id }
+          ?: (0 until oldCategories.length()).mapNotNull { oldCategories.optJSONObject(it) }
+            .firstOrNull { it.optString("name").trim().equals(name, ignoreCase = true) }
         val rawSort = original.opt("sortOrder") ?: original.opt("sort") ?: index + 1
         val sortNumber = rawSort as? Number ?: return null
         val sort = sortNumber.toInt()
         if (id.isBlank() || id.length > 200 || name.isBlank() || sortNumber.toDouble() != sort.toDouble() || sort < 0 || !categoryIds.add(id)) return null
         val category = JSONObject().put("id", id).put("name", name).put("sortOrder", sort)
-        val color = original.optString("color").trim().ifBlank { previousCategoryColors[id].orEmpty() }
+        val color = original.optString("color").trim().ifBlank { previousCategoryColors[id].orEmpty().ifBlank { localCategory?.optString("color").orEmpty() } }
         if (color.isNotBlank()) category.put("color", color)
-        original.optString("kitchenKeywords").trim().takeIf { it.isNotEmpty() }?.let { category.put("kitchenKeywords", it) }
-        original.optString("kitchenPrinterProfileId").trim().takeIf { it.isNotEmpty() }?.let { category.put("kitchenPrinterProfileId", it) }
+        val kitchenKeywords = localCategory?.optString("kitchenKeywords").orEmpty().trim()
+          .ifBlank { original.optString("kitchenKeywords").trim() }
+        val kitchenPrinterProfileId = localCategory?.optString("kitchenPrinterProfileId").orEmpty().trim()
+          .ifBlank { original.optString("kitchenPrinterProfileId").trim() }
+        kitchenKeywords.takeIf { it.isNotEmpty() }?.let { category.put("kitchenKeywords", it) }
+        kitchenPrinterProfileId.takeIf { it.isNotEmpty() }?.let { category.put("kitchenPrinterProfileId", it) }
         categories.put(category)
       }
       val items = JSONArray()
       val seenItems = mutableSetOf<String>()
-      val nestedItems = sourceItems.length() == 0
+      val nestedItems = (topLevelItems == null && topLevelProducts == null) || sourceItems.length() == 0
       for (ci in 0 until sourceCategories.length()) {
         val category = sourceCategories.optJSONObject(ci) ?: continue
         val categoryId = category.optString("id", category.optString("categoryId"))
@@ -411,6 +490,8 @@ internal object SafSync {
           val name = item.optString("name", item.optString("productName")).trim()
           val price = item.optDouble("price", item.optDouble("unitPrice", 0.0))
           if (id.isBlank() || id.length > 200 || name.isBlank() || !price.isFinite() || price < 0 || price > 100_000_000 || price % 1.0 != 0.0 || !seenItems.add(id)) return null
+          val rawCategoryId = item.optString("categoryId").trim()
+          val itemCategoryId = rawCategoryId.takeIf { it in categoryIds } ?: categoryId
           val groupIds = item.optJSONArray("modifierGroupIds") ?: JSONArray()
           val refs = JSONArray()
           for (gi in 0 until groupIds.length()) if (groupIds.optString(gi).isNotBlank()) refs.put(groupIds.optString(gi))
@@ -422,14 +503,14 @@ internal object SafSync {
               if (groupId.isNotBlank()) refs.put(groupId)
             }
           }
-          val available = item.optBoolean("available", item.optBoolean("active", !item.optBoolean("soldOut", item.optBoolean("unavailable", false)))) &&
+          val available = item.optBoolean("active", true) && item.optBoolean("available", true) &&
             !item.optBoolean("soldOut", false) && !item.optBoolean("unavailable", false)
-          items.put(JSONObject().put("id", id).put("categoryId", item.optString("categoryId", categoryId))
+          items.put(JSONObject().put("id", id).put("categoryId", itemCategoryId)
             .put("name", name).put("price", price)
             .put("isMarketPrice", item.optBoolean("isMarketPrice", item.optBoolean("isVariablePrice", item.optBoolean("timePrice", false))))
             .put("kitchenPrinter", item.optString("kitchenPrinter", item.optString("kitchenStation", item.optString("kitchen", ""))))
             .put("printLabel", item.optBoolean("printLabel", item.optBoolean("printLabels", item.optBoolean("printSticker", true))))
-            .put("available", available).put("modifierGroupIds", refs))
+            .put("available", available).put("active", available).put("soldOut", item.optBoolean("soldOut", false)).put("modifierGroupIds", refs))
         }
       }
       // Top-level items not linked to a category are retained with an empty categoryId.
@@ -440,13 +521,14 @@ internal object SafSync {
         val name = item.optString("name").trim()
         val price = item.optDouble("price", 0.0)
         if (name.isBlank() || !price.isFinite() || price < 0 || price > 100_000_000 || price % 1.0 != 0.0) return null
-        val available = item.optBoolean("available", item.optBoolean("active", !item.optBoolean("soldOut", item.optBoolean("unavailable", false)))) &&
+        val available = item.optBoolean("active", true) && item.optBoolean("available", true) &&
           !item.optBoolean("soldOut", false) && !item.optBoolean("unavailable", false)
         items.put(JSONObject().put("id", id).put("categoryId", item.optString("categoryId").ifBlank { "" })
           .put("name", name).put("price", price)
           .put("isMarketPrice", item.optBoolean("isMarketPrice", item.optBoolean("isVariablePrice", item.optBoolean("timePrice", false))))
           .put("kitchenPrinter", item.optString("kitchenPrinter", item.optString("kitchenStation", "")))
           .put("printLabel", item.optBoolean("printLabel", item.optBoolean("printLabels", true))).put("available", available)
+          .put("active", available).put("soldOut", item.optBoolean("soldOut", false))
           .put("modifierGroupIds", JSONArray(item.optJSONArray("modifierGroupIds")?.toString() ?: "[]")))
       }
       val groupMap = linkedMapOf<String, JSONObject>()
@@ -518,6 +600,16 @@ internal object SafSync {
         }
         return out
       }
+      fun preservedArray(key: String): JSONArray? {
+        val raw = state.opt(key)
+        return when {
+          raw == null || raw === JSONObject.NULL -> previous.optJSONArray(key)?.let { JSONArray(it.toString()) } ?: JSONArray()
+          raw is JSONArray -> JSONArray(raw.toString())
+          else -> null
+        }
+      }
+      val orderNoteGroups = preservedArray("orderNoteGroups") ?: return null
+      val orderNotes = preservedArray("orderNotes") ?: return null
       val updatedByRaw = state.optString("updatedBy", defaultUpdatedBy)
       val updatedBy = if (updatedByRaw in setOf("pos", "hq")) updatedByRaw else defaultUpdatedBy
       val updatedRaw = state.opt("updatedAt")
@@ -526,10 +618,17 @@ internal object SafSync {
         is String -> updatedRaw.toLongOrNull() ?: runCatching { Instant.parse(updatedRaw).toEpochMilli() }.getOrDefault(System.currentTimeMillis())
         else -> state.optLong("version", System.currentTimeMillis())
       }
-      JSONObject().put("updatedAt", updatedAt).put("updatedBy", updatedBy)
+      val canonical = JSONObject().put("updatedAt", updatedAt).put("updatedBy", updatedBy)
         .put("tables", stringArray(state.optJSONArray("tables"), previous.optJSONArray("tables")))
         .put("kitchenPrinters", stringArray(state.optJSONArray("kitchenPrinters"), previous.optJSONArray("kitchenPrinters")))
         .put("categories", categories).put("items", items).put("modifierGroups", modifierGroups).put("addons", addons)
+        .put("orderNoteGroups", orderNoteGroups).put("orderNotes", orderNotes)
+      val (hasPrintTemplates, printTemplates) = menuPrintTemplates(source)
+      if (hasPrintTemplates) {
+        if (printTemplates == null) return null
+        canonical.put("printTemplates", JSONObject(printTemplates.toString()))
+      } else previous.optJSONObject("printTemplates")?.let { canonical.put("printTemplates", JSONObject(it.toString())) }
+      canonical
     } catch (error: Exception) {
       Log.w(TAG, "Could not canonicalize menu dictionary", error)
       null
@@ -564,10 +663,16 @@ internal object SafSync {
 
   fun menuSyncPayload(editorMenu: JSONObject, settings: JSONObject, previousMenu: JSONObject): JSONObject? {
     return try {
-      val editor = JSONObject(editorMenu.toString())
+      val state = menuState(editorMenu) ?: return null
+      val editor = JSONObject(state.toString())
       if (!editor.has("tables") && previousMenu.has("tables")) editor.put("tables", previousMenu.get("tables"))
       if (!editor.has("kitchenPrinters") && previousMenu.has("kitchenPrinters")) editor.put("kitchenPrinters", previousMenu.get("kitchenPrinters"))
       editor.put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")
+      val (hasPrintTemplates, printTemplates) = menuPrintTemplates(editorMenu)
+      if (hasPrintTemplates) {
+        if (printTemplates == null) return null
+        editor.put("printTemplates", JSONObject(printTemplates.toString()))
+      }
       val canonical = canonicalMenu(editor, "hq", previousMenu) ?: return null
       // The canonical sync document contains menu dictionary keys only; operational metadata stays in settings.
       canonical.put("updatedAt", System.currentTimeMillis()).put("updatedBy", "hq")

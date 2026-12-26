@@ -217,8 +217,12 @@ class OrangePOSModule : Module() {
         return@Function JSONObject().put("ok", false).put("error", "invalid_json").toString()
       }
       val store = LocalStore(context)
+      SafSync.menuValidationError(input)?.let { reason ->
+        return@Function JSONObject().put("ok", false).put("error", "invalid_menu").put("reason", reason).toString()
+      }
       val canonical = SafSync.canonicalMenu(input, "hq", store.menu())
-        ?: return@Function JSONObject().put("ok", false).put("error", "invalid_menu").toString()
+        ?: return@Function JSONObject().put("ok", false).put("error", "invalid_menu")
+          .put("reason", "invalid category, item, modifier-group, or field value").toString()
       val now = System.currentTimeMillis()
       canonical.put("updatedAt", now).put("updatedBy", "hq")
       if (!store.saveMenuVersioned(canonical, "helper_local", "local_only", "本機")) {
