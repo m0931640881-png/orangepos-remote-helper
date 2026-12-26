@@ -470,7 +470,7 @@ export default function HomeScreen() {
                     await cacheOrderHistory(latestOrders, printedOrder);
                   }
                 }
-                setPrinterStatus(failed ? `訂單 #${orderNumber(order.id)} ${order.reprintFlag ? "補印" : "自動列印"}失敗：${failed.error || "出單機未完成傳輸"}` : order.reprintFlag ? `✅ 已送出補印：單號 #${visibleOrderNumber(order)}；實際出紙仍需確認。` : `新單 #${orderNumber(order.id)} 已自動送出收據${labelResult.length ? "及標籤" : ""}；實際出紙仍需以紙張確認。`);
+                setPrinterStatus(failed ? `訂單 #${orderNumber(order.id)} ${order.reprintFlag ? "補印" : "自動列印"}失敗：${failed.error || "出單機未完成傳輸"}` : order.reprintFlag ? `✅ 已送出補印：單號 #${visibleOrderNumber(order)}；實際出紙仍需確認。` : `新單 #${orderNumber(order.id)} 已自動送出${results.kitchenResults.length ? "廚房單、" : ""}收據${labelResult.length ? "及標籤" : ""}；實際出紙仍需以紙張確認。`);
               } catch (error) {
                 if (order.source === "uber") await persistVirtualPrintOutcome(order.id, false, errorText(error), order.reprintFlag ? "reprint" : "auto").catch(() => undefined);
                 await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", errorText(error));
@@ -617,6 +617,7 @@ export default function HomeScreen() {
           sourceLabel: "外送測試單",
           serviceMode: "delivery",
           platformOrderId: "TEST-001",
+          isTestOrder: true,
         };
         const persistedConfig = await native.getEngineerConfig();
         const outputPrinter = deliveryOutputSettings(printer, persistedConfig.deliveryPrinter, persistedConfig.invoicePrinter);
@@ -1424,7 +1425,7 @@ export default function HomeScreen() {
     } finally { setLicenseBusy(false); }
   };
 
-  const performReprint = async (order: RemoteOrder, kind: "receipt" | "label"): Promise<boolean> => {
+  const performReprint = async (order: RemoteOrder, kind: "all" | "receipt" | "label"): Promise<boolean> => {
     try {
       let sourceOrder = order;
       if (order.serviceMode === "delivery") {
@@ -1436,10 +1437,11 @@ export default function HomeScreen() {
           reprintFlag: true,
         };
       }
-      const result = await printConfiguredOrder(sourceOrder, printerSettings, storeName || "橘點門市", 1, kind);
+      const result = await printConfiguredOrder(sourceOrder, printerSettings, storeName || "橘點門市", 1, kind === "all" ? undefined : kind);
       const failed = result.allResults.find((item) => !item.success);
       if (failed) await keepForReprint(sourceOrder, printerSettings, storeName || "橘點門市", failed.error || "歷史補印傳輸失敗");
-      setPrinterStatus(failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${kind === "receipt" ? "收據" : "商品標籤"}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : "此單沒有啟用標籤的商品，沒有可列印的標籤。 ");
+      const label = kind === "all" ? "收據／廚房單與標籤" : kind === "receipt" ? "收據／廚房單" : "商品標籤";
+      setPrinterStatus(failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${label}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : "此單沒有啟用標籤的商品，沒有可列印的標籤。 ");
       if (failed) Alert.alert("補印失敗", failed.error || "印表機傳輸失敗");
       return !failed && result.allResults.length > 0;
     } catch (error) { Alert.alert("補印失敗", errorText(error)); return false; }
@@ -1451,9 +1453,9 @@ export default function HomeScreen() {
       return;
     }
     Alert.alert("選擇補印內容", `訂單牌號 ${visibleOrderNumber(order)}`, [
-    { text: "取消", style: "cancel" },
-    { text: "收據", onPress: () => void performReprint(order, "receipt") },
-    { text: "商品標籤", onPress: () => void performReprint(order, "label") },
+    { text: "全部補印", onPress: () => void performReprint(order, "all") },
+    { text: "僅收據／廚房單", onPress: () => void performReprint(order, "receipt") },
+    { text: "僅標籤", onPress: () => void performReprint(order, "label") },
     ]);
   };
 

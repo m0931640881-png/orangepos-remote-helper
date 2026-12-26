@@ -65,10 +65,11 @@ function padColumns(value: string, width: number, align: "left" | "center" | "ri
   return " ".repeat(left) + fitted.text + " ".repeat(rest - left);
 }
 
-function receiptColumns(width: number) {
+function receiptColumns(width: number, deliveryFormat = false) {
+  if (deliveryFormat && width <= 30) return { name: 20, quantity: 0, amount: 10 };
   return width <= 30
-    ? { name: 20, amount: 10 }
-    : { name: 34, amount: 12 };
+    ? { name: 16, quantity: 5, amount: Math.max(1, width - 21) }
+    : { name: 34, quantity: 0, amount: 12 };
 }
 
 function cleanReceiptText(value: unknown) {
@@ -137,6 +138,7 @@ function categorizedReceiptItems(order: RemoteOrder, catalog: ReceiptMenuCatalog
 
 function receiptHeaderRow(width: number) {
   const columns = receiptColumns(width);
+  if (columns.quantity) return `${padColumns("商品名稱", columns.name)}${padColumns("數量", columns.quantity, "right")}${padColumns("金額", columns.amount, "right")}`;
   return `${padColumns("商品名稱", columns.name)}${padColumns("金額", columns.amount, "right")}`;
 }
 
@@ -146,6 +148,13 @@ function receiptLargeItemRows(name: string, amount: string, width: number) {
   const nameWidth = Math.max(1, largeWidth - charColumns(amountText));
   return wrapReceiptLine(name, nameWidth).map((line, index) =>
     `${padColumns(line, nameWidth)}${padColumns(index === 0 ? amountText : "", largeWidth - nameWidth, "right")}`);
+}
+
+function receiptItemRows(name: string, quantity: number, amount: string, width: number) {
+  const columns = receiptColumns(width);
+  if (!columns.quantity) return receiptLargeItemRows(`${name}${quantity > 1 ? ` x${quantity}` : ""}`, amount, width);
+  return wrapReceiptLine(name, columns.name).map((line, index) =>
+    `${padColumns(line, columns.name)}${padColumns(index === 0 ? String(quantity) : "", columns.quantity, "right")}${padColumns(index === 0 ? amount : "", columns.amount, "right")}`);
 }
 
 function receiptTableAmount(value: number, maxColumns: number) {
@@ -183,17 +192,16 @@ function settlementRows(order: RemoteOrder, width: number, units: number) {
   ];
 }
 
-function receiptCustomizationBlock(text: string, width: number) {
-  const font = "\u001d!\x01";
+function receiptCustomizationBlock(text: string, width: number, font = "\u001d!\x01") {
   const wrapped = wrapReceiptLine(text, width);
-  return wrapped.map((line, index) => `${index === 0 ? font : ""}${line}${index === wrapped.length - 1 ? "\u001d!\x01" : ""}`);
+  return wrapped.map((line, index) => `${index === 0 ? font : ""}${line}${index === wrapped.length - 1 ? font : ""}`);
 }
 
-function receiptOrderNoteBlock(text: string, width: number, label = "客人備註：") {
+function receiptOrderNoteBlock(text: string, width: number, label = "客人備註：", font = "\u001d!\x11") {
   const note = `${label}${text}`;
-  const font = "\u001d!\x11";
-  const wrapped = wrapReceiptLine(note, Math.max(1, Math.floor(width / 2)));
-  return wrapped.map((line, index) => `${index === 0 ? font : ""}${line}${index === wrapped.length - 1 ? "\u001d!\x01" : ""}`);
+  const doubled = font === "\u001d!\x11";
+  const wrapped = wrapReceiptLine(note, doubled ? Math.max(1, Math.floor(width / 2)) : width);
+  return wrapped.map((line, index) => `${index === 0 ? font : ""}${line}${index === wrapped.length - 1 ? (doubled ? "\u001d!\x01" : font) : ""}`);
 }
 
 function receiptMetadataRow(left: string, right: string, width: number) {
@@ -212,15 +220,17 @@ function customizationText(item: RemoteOrder["items"][number], maxColumns: numbe
 }
 
 export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeName: string, test = false, catalog: ReceiptMenuCatalog = { categories: [], products: [] }) {
-  const fullWidth = printer.paperWidth === 58 ? 32 : 48;
-  const width = fullWidth - 2; // GS L 24 dots consumes roughly two standard character cells.
+  const fullWidth = printer.paperWidth === 58 ? 31 : 48;
+  const width = fullWidth - 2;
+  const leftMarginDots = printer.paperWidth === 58 ? 16 : 24;
+  const initialize = `\u001b@\u001dL${String.fromCharCode(leftMarginDots, 0)}\u001b3\x10`;
   const divider = "-".repeat(width);
   const deliveryPlatform = order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : "";
   const mode = order.serviceMode === "delivery" ? deliveryPlatform : order.serviceMode === "instore_dinein" ? `內用 ${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "外帶" : "遠端";
   const title = cleanReceiptText(storeName || printer.receiptHeader.trim() || "橘點門市");
   const number = test ? "001" : visibleOrderNumber(order);
-  const headerWidth = width === 30 ? width : Math.floor(width / 2);
-  const headerFont = width === 30 ? "\u001d!\x01" : "\u001d!\x11";
+  const headerWidth = width <= 30 ? width : Math.floor(width / 2);
+  const headerFont = width <= 30 ? "\u001d!\x00" : "\u001d!\x11";
   const headerRows = [...wrapReceiptLine(title, headerWidth), ...wrapReceiptLine(`${mode} ${number}`, headerWidth)];
   const time = order.createdAt ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
   const pickup = cleanReceiptText(order.pickupTime);
@@ -232,34 +242,34 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
     ...(order.sourceLabel?.includes("追加") || order.isAdditionalOrder ? ["【追加訂單】"] : []),
     ...(order.phone ? [`電話：${cleanReceiptText(order.phone)}`] : []),
   ].flatMap((line) => wrapReceiptLine(cleanReceiptText(line), width));
-  const lines = [`\u001b@\u001dL\x18\x00\u001b3\x10\u001ba\u0001\u001bE\x01${headerFont}${headerRows[0]}`];
+  const lines = [`${initialize}\u001ba\u0001\u001bE\x01${headerFont}${headerRows[0]}`];
   for (let index = 1; index < headerRows.length; index += 1) lines.push(`${headerRows[index]}${index === headerRows.length - 1 ? "\u001d!\x01" : ""}`);
-  lines.push("\u001b2", `\u001ba\u0000\u001d!\x01${metaRows[0]}`, ...metaRows.slice(1).map((line) => `\u001d!\x01${line}`), divider, `\u001d!\x01${receiptHeaderRow(width)}`, divider);
+  const standardFont = width <= 30 ? "\u001d!\x00" : "\u001d!\x01";
+  lines.push("\u001b2", `\u001ba\u0000${standardFont}${metaRows[0]}`, ...metaRows.slice(1).map((line) => `${standardFont}${line}`), divider, `${standardFont}${receiptHeaderRow(width)}`, divider);
   const rows = categorizedReceiptItems(order, catalog);
   let previousCategory = "";
   for (const { item, categoryId, categoryName } of rows) {
     const categoryKey = categoryId || categoryName;
     if (categoryKey && categoryKey !== previousCategory && printer.showReceiptCategoryHeadings !== false && categoryName) {
-      lines.push(`\u001bE\x01\u001d!\x01【${fitColumns(categoryName, width).text}】\u001d!\x01`);
+      lines.push(`\u001bE\x01${standardFont}【${fitColumns(categoryName, width).text}】${standardFont}`);
     }
     previousCategory = categoryKey;
-    const quantity = Math.max(0, Number(item.quantity) || 0);
+    const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0));
     const amount = receiptTableAmount((Number(item.unitPrice) || 0) * quantity, receiptColumns(width).amount);
-    const productLabel = `${cleanReceiptText(item.name)}${quantity > 1 ? ` x${quantity}` : ""}`;
-    const itemRows = receiptLargeItemRows(productLabel, amount, width);
-    itemRows.forEach((line, index) => lines.push(`${index === 0 ? "\u001d!\x11" : ""}${line}${index === itemRows.length - 1 ? "\u001d!\x01" : ""}`));
+    const itemRows = receiptItemRows(cleanReceiptText(item.name), quantity, amount, width);
+    itemRows.forEach((line, index) => lines.push(`${index === 0 ? (width <= 30 ? "\u001d!\x00" : "\u001d!\x11") : ""}${line}${index === itemRows.length - 1 ? standardFont : ""}`));
     const optionLine = customizationText(item, width - 2);
-    if (optionLine) lines.push(...receiptCustomizationBlock(`  ${optionLine}`, width));
+    if (optionLine) lines.push(...receiptCustomizationBlock(`  ${optionLine}`, width, standardFont));
     const itemNote = cleanReceiptNote(item.note);
-    if (itemNote) lines.push(...receiptCustomizationBlock(`  單品備註：${itemNote}`, width));
+    if (itemNote) lines.push(...receiptCustomizationBlock(`  單品備註：${itemNote}`, width, standardFont));
     lines.push("\u001bJ\x08");
   }
   const units = (order.items || []).filter((item) => !item.isPaidCustomization)
     .reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
   const note = cleanReceiptNote(order.note);
   const totals = settlementRows(order, width, units);
-  lines.push(divider, `\u001d!\x01${totals[0]}`, `\u001d!\x01${totals[1]}`, divider);
-  if (note) lines.push(...receiptOrderNoteBlock(note, width));
+  lines.push(divider, `${standardFont}${totals[0]}`, `${standardFont}${totals[1]}`, divider);
+  if (note) lines.push(...receiptOrderNoteBlock(note, width, "客人備註：", width <= 30 ? "\u001d!\x00" : "\u001d!\x11"));
   const footer = cleanReceiptText(printer.receiptFooter);
   if (footer) lines.push(...wrapReceiptLine(footer, width));
   return lines.join("\n") + "\n\n\n\n\n\n";
@@ -288,7 +298,7 @@ function compactDeliveryReceiptText(order: RemoteOrder, printer: PrinterSettings
     }
     previousCategory = categoryKey;
     const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0));
-    const amount = order.amountAvailable === false ? "" : receiptTableAmount((Number(item.unitPrice) || 0) * quantity, receiptColumns(width).amount);
+    const amount = order.amountAvailable === false ? "" : receiptTableAmount((Number(item.unitPrice) || 0) * quantity, receiptColumns(width, true).amount);
     const productLabel = `${cleanReceiptText(item.name)}${quantity > 1 ? ` x${quantity}` : ""}`;
     const itemRows = receiptLargeItemRows(productLabel, amount, width);
     itemRows.forEach((line, index) => lines.push(`${index === 0 ? "\u001d!\x11" : ""}${line}${index === itemRows.length - 1 ? "\u001d!\x01" : ""}`));
@@ -359,6 +369,65 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
   return printRawBatch(jobs);
 }
 
+function kitchenTicketText(order: RemoteOrder, printer: PrinterSettings, storeName: string, catalog: ReceiptMenuCatalog) {
+  const width = printer.paperWidth === 58 ? 29 : 46;
+  const divider = "-".repeat(width);
+  const mode = order.serviceMode === "delivery"
+    ? order.source === "uber" ? "Uber Eats" : order.source === "foodpanda" ? "foodpanda" : "外送"
+    : order.serviceMode === "instore_dinein" ? `內用 ${order.tableNumber || "未標桌"}`
+      : order.serviceMode === "instore_takeout" ? "外帶" : "線上訂單";
+  const title = cleanReceiptText("廚房單");
+  const number = cleanReceiptText(visibleOrderNumber(order));
+  const time = order.createdAt
+    ? new Date(order.createdAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+    : new Date().toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const nameWidth = width - 6;
+  const standardFont = "\u001d!\x00";
+  const titleFont = width <= 30 ? standardFont : "\u001d!\x01";
+  const modeFont = width <= 30 ? standardFont : "\u001d!\x11";
+  const titleRows = wrapReceiptLine(title, width);
+  const lines = [`\u001b@\u001dL\x10\x00\u001b3\x10\u001ba\u0001\u001bE\x01${titleFont}${titleRows[0]}`,
+    ...titleRows.slice(1).map((line) => `${line}${standardFont}`), `${modeFont}${mode} ${number}${standardFont}`,
+    `${standardFont}時間：${time}`, divider, `${standardFont}${padColumns("商品名稱", nameWidth)}${padColumns("數量", 6, "right")}`, divider];
+  let previousCategory = "";
+  let totalQuantity = 0;
+  for (const { item, categoryId, categoryName } of categorizedReceiptItems(order, catalog)) {
+    const categoryKey = categoryId || categoryName;
+    if (categoryName && categoryKey !== previousCategory && printer.showReceiptCategoryHeadings !== false) {
+      lines.push(`\u001bE\x01${standardFont}【${fitColumns(categoryName, width).text}】\u001bE\x00${standardFont}`);
+    }
+    previousCategory = categoryKey;
+    const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0));
+    totalQuantity += quantity;
+    wrapReceiptLine(cleanReceiptText(item.name), nameWidth).forEach((line, index) =>
+      lines.push(`${standardFont}${padColumns(line, nameWidth)}${padColumns(index === 0 ? String(quantity) : "", 6, "right")}`));
+    const options = customizationText(item, width - 2);
+    if (options) lines.push(...receiptCustomizationBlock(`  ${options}`, width, standardFont));
+    const note = cleanReceiptNote(item.note);
+    if (note) lines.push(...receiptCustomizationBlock(`  備註：${note}`, width, standardFont));
+  }
+  lines.push(divider, `${standardFont}總數量：${totalQuantity}`);
+  const orderNote = cleanReceiptNote(order.note);
+  if (orderNote) lines.push(...wrapReceiptLine(`備註：${orderNote}`, width).map((line) => `${standardFont}${line}`));
+  const footer = cleanReceiptText(storeName);
+  if (footer) lines.push(...wrapReceiptLine(footer, width).map((line) => `${standardFont}${line}`));
+  return lines.join("\n") + "\n";
+}
+
+export async function printKitchenOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, storeName = "橘點門市") {
+  const count = Math.max(0, Math.min(5, Math.floor(copies)));
+  if (count === 0) return [];
+  const catalog = await OrangePOSNative.getReceiptMenuCatalog();
+  const profile = printerTarget(printer, "receipt", printer.paperWidth);
+  const body = kitchenTicketText(order, printer, storeName, catalog);
+  const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
+  for (let copy = 1; copy <= count; copy++) {
+    jobs.push({ id: `${order.id}-kitchen-${copy}`, payload: body, profile });
+    if (printer.autoCut) jobs.push({ id: `${order.id}-kitchen-cut-${copy}`, payload: "\u001d\u0056\u0000", profile });
+  }
+  return printRawBatch(jobs);
+}
+
 export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSettings | undefined, storeName: string) {
   if (!label?.enabled) return [];
   const eligible = (order.items || []).filter((item) => item.printLabel !== false && !item.isOrderExtra);
@@ -374,63 +443,74 @@ export async function printOrderLabels(order: RemoteOrder, label: LabelPrinterSe
 }
 
 export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "label") {
+  const kitchenResults: Awaited<ReturnType<typeof printOrder>> = [];
   const receiptResults: Awaited<ReturnType<typeof printOrder>> = [];
   const labelResults: Awaited<ReturnType<typeof printOrderLabels>> = [];
   const isDeliveryOrder = order.serviceMode === "delivery" || order.source === "uber" || order.source === "foodpanda";
+  const printKitchen = only !== "label" && !order.isTestOrder;
+  const printReceipt = only !== "label";
+  const printLabels = only !== "receipt";
+  const receiptTarget = (profile: NonNullable<PrinterSettings["profiles"]>[number]): PrinterSettings => ({
+    ...settings, connection: profile.connection, host: profile.host, port: profile.port,
+    bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
+    printerName: profile.printerName, paperWidth: profile.paperWidth, autoCut: profile.autoCut,
+    copies: receiptCopies ?? profile.copies, receiptHeader: profile.receiptHeader, receiptFooter: profile.receiptFooter,
+  });
+  const labelTarget = (profile: NonNullable<PrinterSettings["profiles"]>[number]): LabelPrinterSettings => ({
+    connection: profile.connection, host: profile.host, port: profile.port,
+    bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
+    printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true,
+  });
+  const receiptProfiles = settings.profiles?.filter((profile) => profile.enabled && (profile.purpose === "receipt" || profile.purpose === "both")) || [];
+  const labelProfiles = settings.profiles?.filter((profile) => profile.enabled && (profile.purpose === "label" || profile.purpose === "both")) || [];
+
   if (isDeliveryOrder) {
-    if (only !== "label") receiptResults.push(...await printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName));
-    if (only !== "receipt") {
-      const labelProfiles = settings.profiles?.filter((profile) => profile.enabled && (profile.purpose === "label" || profile.purpose === "both")) || [];
+    if (printKitchen) kitchenResults.push(...await printKitchenOrder(order, settings, receiptCopies ?? settings.copies, storeName));
+    if (printReceipt) receiptResults.push(...await printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName));
+    if (printLabels) {
       if (settings.profiles) {
-        for (const profile of labelProfiles) {
-          const label: LabelPrinterSettings = {
-            connection: profile.connection, host: profile.host, port: profile.port,
-            bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
-            printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true,
-          };
-          labelResults.push(...await printOrderLabels(order, label, storeName));
-        }
+        for (const profile of labelProfiles) labelResults.push(...await printOrderLabels(order, labelTarget(profile), storeName));
         if (only === "label" && labelProfiles.length === 0) {
-          return { receiptResults, labelResults, allResults: [{ id: `${order.id}-printer-unconfigured`, success: false, error: "尚未啟用標籤機設定；訂單未送出列印。" }] };
+          const missing = { id: `${order.id}-printer-unconfigured`, success: false, error: "尚未啟用標籤機設定；訂單未送出列印。" };
+          return { kitchenResults, receiptResults, labelResults, allResults: [missing] };
         }
       } else if (settings.labelPrinter?.enabled) {
         labelResults.push(...await printOrderLabels(order, settings.labelPrinter, storeName));
       }
     }
-    return { receiptResults, labelResults, allResults: [...receiptResults, ...labelResults] };
+    return { kitchenResults, receiptResults, labelResults, allResults: [...kitchenResults, ...receiptResults, ...labelResults] };
   }
-  const profiles = settings.profiles?.filter((profile) => profile.enabled && (!only || profile.purpose === only || profile.purpose === "both")) || [];
+
   if (!settings.profiles) {
-    const [receipt, labels] = await Promise.all([
-      only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName) : Promise.resolve([]),
-      only !== "receipt" && settings.labelPrinter?.enabled ? printOrderLabels(order, settings.labelPrinter, storeName) : Promise.resolve([]),
-    ]);
-    return { receiptResults: receipt, labelResults: labels, allResults: [...receipt, ...labels] };
+    if (printKitchen) kitchenResults.push(...await printKitchenOrder(order, settings, receiptCopies ?? settings.copies, storeName));
+    if (printReceipt) receiptResults.push(...await printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName));
+    if (printLabels && settings.labelPrinter?.enabled) labelResults.push(...await printOrderLabels(order, settings.labelPrinter, storeName));
+    return { kitchenResults, receiptResults, labelResults, allResults: [...kitchenResults, ...receiptResults, ...labelResults] };
   }
-  if (!profiles.length) {
-    const missing = { id: `${order.id}-printer-unconfigured`, success: false, error: "尚未啟用任何印表機設定；訂單未送出列印。" };
-    return { receiptResults, labelResults, allResults: [missing] };
+
+  const noRequestedProfile = only === "receipt" ? receiptProfiles.length === 0
+    : only === "label" ? labelProfiles.length === 0
+      : receiptProfiles.length === 0 && labelProfiles.length === 0;
+  if (noRequestedProfile) {
+    const missing = { id: `${order.id}-printer-unconfigured`, success: false, error: only === "label" ? "尚未啟用標籤機設定；訂單未送出列印。" : "尚未啟用任何收據印表機設定；訂單未送出列印。" };
+    return { kitchenResults, receiptResults, labelResults, allResults: [missing] };
   }
-  for (const profile of profiles) {
-    if (profile.purpose === "receipt" || profile.purpose === "both") {
-      const target: PrinterSettings = {
-        ...settings, connection: profile.connection, host: profile.host, port: profile.port,
-        bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
-        printerName: profile.printerName, paperWidth: profile.paperWidth, autoCut: profile.autoCut,
-        copies: receiptCopies ?? profile.copies, receiptHeader: profile.receiptHeader, receiptFooter: profile.receiptFooter,
-      };
+  if (printKitchen) {
+    for (const profile of receiptProfiles) {
+      const target = receiptTarget(profile);
+      kitchenResults.push(...await printKitchenOrder(order, target, receiptCopies ?? profile.copies, storeName));
+    }
+  }
+  if (printReceipt) {
+    for (const profile of receiptProfiles) {
+      const target = receiptTarget(profile);
       receiptResults.push(...await printOrder(order, target, receiptCopies ?? profile.copies, false, storeName));
     }
-    if (profile.purpose === "label" || profile.purpose === "both") {
-      const label: LabelPrinterSettings = {
-        connection: profile.connection, host: profile.host, port: profile.port,
-        bluetoothAddress: profile.bluetoothAddress, usbDeviceId: profile.usbDeviceId,
-        printerName: profile.printerName, widthMm: profile.labelWidthMm, heightMm: profile.labelHeightMm, enabled: true,
-      };
-      labelResults.push(...await printOrderLabels(order, label, storeName));
-    }
   }
-  return { receiptResults, labelResults, allResults: [...receiptResults, ...labelResults] };
+  if (printLabels) {
+    for (const profile of labelProfiles) labelResults.push(...await printOrderLabels(order, labelTarget(profile), storeName));
+  }
+  return { kitchenResults, receiptResults, labelResults, allResults: [...kitchenResults, ...receiptResults, ...labelResults] };
 }
 
 export function dailyOperationsReportText(summary: DailyOperationsSummary, printer: PrinterSettings, storeName: string, printedAt = new Date()) {
