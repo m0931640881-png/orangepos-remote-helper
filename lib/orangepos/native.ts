@@ -158,7 +158,8 @@ export type EngineerConfig = {
   autoPrint?: boolean;
   autoOpenDeliveryOrderDetails?: boolean;
   receiptCopies?: 1 | 2 | 3;
-  ticketStartNumber?: number; orderSoundEnabled?: boolean; orderSound?: "voice1" | "voice2" | "doorbell" | "triple" | "silent";
+  ticketStartNumber?: number; voiceEnabled?: boolean; orderSoundEnabled?: boolean;
+  orderSound?: "voice1" | "voice2" | "female" | "male_low" | "high_clear" | "doorbell" | "triple" | "chime" | "silent";
   tunnelReportStatus?: string; tunnelReportAt?: string; tunnelReportMessage?: string; tunnelLogTail?: string;
   uberCommissionRate?: number; foodpandaCommissionRate?: number;
   invoiceProvider?: "amego" | "ecpay"; invoiceEnvironment?: "test" | "production"; invoiceAutoIssue?: boolean;
@@ -265,6 +266,7 @@ type NativeOrangePOS = {
   getLanPosStatus(): { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
   saveEngineerConfig(config: EngineerConfig): { saved: boolean; hasTunnelToken: boolean };
   previewOrderSound(sound: string): boolean;
+  stopVoicePlayback(): boolean;
   previewDeliveryTestAlert(): boolean;
   getEngineerConfig(): EngineerConfig;
   getServerStatus(): boolean;
@@ -354,6 +356,7 @@ export const OrangePOSNative = {
   async getLanPosStatus() { return getNative()?.getLanPosStatus() ?? { enabled: false, hostIp: "", status: "native_module_unavailable", scanning: false }; },
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },
   async previewOrderSound(sound: string): Promise<boolean> { return getNative()?.previewOrderSound(sound) ?? false; },
+  async stopVoicePlayback(): Promise<boolean> { return getNative()?.stopVoicePlayback() ?? false; },
   async previewDeliveryTestAlert(): Promise<boolean> { return getNative()?.previewDeliveryTestAlert() ?? false; },
   async getEngineerConfig(): Promise<EngineerConfig> { return getNative()?.getEngineerConfig() ?? { cloudflareToken: "", folderUri: "", backupFolderUri: "", storeName: "橘點門市", publicUrl: "", redirectServerUrl: "https://orangepos.orangepos-tw.workers.dev", storeId: "store01" }; },
   async getServerStatus(): Promise<boolean> { return getNative()?.getServerStatus() ?? false; },

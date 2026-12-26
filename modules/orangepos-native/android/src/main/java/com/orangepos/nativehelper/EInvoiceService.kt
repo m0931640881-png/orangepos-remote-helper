@@ -35,8 +35,24 @@ internal object EInvoiceService {
     return active
   }
 
+  private fun isPlatformManagedDelivery(order: JSONObject, record: JSONObject? = null): Boolean {
+    val serviceMode = order.optString("serviceMode").ifBlank { record?.optString("serviceMode").orEmpty() }
+    if (serviceMode != "delivery") return false
+    val sources = listOf("source", "sourceType", "sourceLabel").flatMap { key ->
+      listOf(order.optString(key), record?.optString(key).orEmpty())
+    }.filter { it.isNotBlank() }
+    return sources.any { value ->
+      val normalized = value.trim().lowercase(java.util.Locale.ROOT)
+      normalized in setOf("uber", "ubereats", "uber_eats", "foodpanda", "food_panda", "deliveryhero") ||
+        Regex("uber\\s*eats|ubereats|food\\s*panda|foodpanda|delivery\\s*hero", RegexOption.IGNORE_CASE).containsMatchIn(value)
+    }
+  }
+
   @Synchronized
   fun issueIfEnabled(context: Context, order: JSONObject): JSONObject {
+    if (isPlatformManagedDelivery(order)) {
+      return JSONObject(order.toString()).put("invoiceStatus", "skipped_platform_managed").apply { remove("invoiceError") }
+    }
     if (order.optBoolean("reprintFlag") || order.optBoolean("historicalReprint") || order.optBoolean("isHistoricalOrder")) {
       return JSONObject(order.toString()).put("invoiceStatus", "skipped_historical_reprint")
         .put("invoiceError", "歷史補印不會開立新電子發票。")
@@ -73,7 +89,8 @@ internal object EInvoiceService {
       return JSONObject(order.toString()).put("invoiceStatus", "skipped").put("invoiceError", "外送畫面未提供可用總額，未開立電子發票。")
     }
     if (order.optDouble("total", 0.0) <= 0 || order.optJSONArray("items")?.length() == 0) return ledgerResult(order, ledger, id, "rejected", "訂單沒有有效品項或金額。", null, prefs)
-    ledger.put(id, JSONObject().put("status", "processing").put("attempt", attempt).put("startedAt", Instant.now().toString()).put("provider", provider).put("environment", env))
+    ledger.put(id, JSONObject().put("status", "processing").put("attempt", attempt).put("startedAt", Instant.now().toString()).put("provider", provider).put("environment", env)
+      .put("source", order.optString("source")).put("sourceType", order.optString("sourceType")).put("sourceLabel", order.optString("sourceLabel")).put("serviceMode", order.optString("serviceMode")))
     if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) {
       return JSONObject(order.toString()).put("invoiceStatus", "unknown").put("invoiceError", "開票前無法持久化安全交易紀錄，未呼叫服務商；請先作廢重開付款後再處理。")
         .put("invoiceIssueAttempt", attempt)
@@ -100,7 +117,8 @@ internal object EInvoiceService {
         config.put(nextNumberKey, (numberMatch.groupValues[2].toLongOrNull()?.plus(1L) ?: 0L).toString().takeIf { it != "0" } ?: numberMatch.groupValues[2])
       }
       if (remaining >= 0 || numberMatch != null) store.saveEngineerConfig(config)
-      ledger.put(id, JSONObject().put("status", "issued").put("attempt", attempt).put("provider", provider).put("environment", env).put("invoice", invoice).put("issuedAt", Instant.now().toString()))
+      ledger.put(id, JSONObject().put("status", "issued").put("attempt", attempt).put("provider", provider).put("environment", env).put("invoice", invoice).put("issuedAt", Instant.now().toString())
+        .put("source", order.optString("source")).put("sourceType", order.optString("sourceType")).put("sourceLabel", order.optString("sourceLabel")).put("serviceMode", order.optString("serviceMode")))
       if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) throw IllegalStateException("服務商可能已開票，但本機無法持久化發票 ledger；結果列為 unknown，禁止重送。")
       JSONObject(order.toString()).put("invoiceStatus", "issued").put("invoice", invoice).put("invoiceNumber", invoiceNumber).put("invoiceIssueAttempt", attempt)
     } catch (e: ProviderRejected) {
@@ -119,6 +137,10 @@ internal object EInvoiceService {
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val config = LocalStore(context).engineerConfig()
     val ledger = readLedger(prefs); val id = order.optString("id"); val record = ledger.optJSONObject(id)
+    if (isPlatformManagedDelivery(order, record)) {
+      return JSONObject().put("ok", true).put("invoiceStatus", "skipped_platform_managed")
+    }
+    val resolvedRecord = record
       ?: run {
         val invoiceNumber = order.optString("invoiceNumber", order.optJSONObject("invoice")?.optString("invoiceNumber", "") ?: "")
         val status = order.optString("invoiceStatus")
@@ -126,32 +148,32 @@ internal object EInvoiceService {
           JSONObject().put("ok", true).put("invoiceStatus", if (status == "rejected") "rejected" else "not_issued")
         } else JSONObject().put("ok", false).put("invoiceStatus", "unknown").put("error", "訂單可能已有服務商發票，但本機缺少安全 ledger 紀錄；為避免誤重開或重開票，請先向服務商查詢。")
       }
-    if (record.optString("status") == "voided") return JSONObject().put("ok", true).put("invoiceStatus", "voided")
-    if (record.optString("status") == "rejected") return JSONObject().put("ok", true).put("invoiceStatus", "rejected")
+    if (resolvedRecord.optString("status") == "voided") return JSONObject().put("ok", true).put("invoiceStatus", "voided")
+    if (resolvedRecord.optString("status") == "rejected") return JSONObject().put("ok", true).put("invoiceStatus", "rejected")
     if (!config.optBoolean("invoiceModuleEnabled", true) || !config.optBoolean("eInvoiceModuleEnabled", false)) {
       return JSONObject().put("ok", false).put("invoiceStatus", "module_disabled").put("error", "電子發票模組未開通；未呼叫供應商作廢 API。")
     }
-    if (record.optString("status") != "issued") return JSONObject().put("ok", false).put("invoiceStatus", record.optString("status")).put("error", "發票不是已確認開立狀態，不呼叫作廢 API")
-    val invoice = record.optJSONObject("invoice") ?: return JSONObject().put("ok", false).put("error", "invoice_record_missing")
-    record.put("status", "voiding")
+    if (resolvedRecord.optString("status") != "issued") return JSONObject().put("ok", false).put("invoiceStatus", resolvedRecord.optString("status")).put("error", "發票不是已確認開立狀態，不呼叫作廢 API")
+    val invoice = resolvedRecord.optJSONObject("invoice") ?: return JSONObject().put("ok", false).put("error", "invoice_record_missing")
+    resolvedRecord.put("status", "voiding")
     if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) {
       return JSONObject().put("ok", false).put("invoiceStatus", "issued").put("error", "作廢前無法持久化安全交易紀錄，未呼叫服務商；付款維持已收款。")
     }
     return try {
-      val provider = record.optString("provider", config.optString("invoiceProvider", "amego"))
-      val env = record.optString("environment", config.optString("invoiceEnvironment", "test"))
+      val provider = resolvedRecord.optString("provider", config.optString("invoiceProvider", "amego"))
+      val env = resolvedRecord.optString("environment", config.optString("invoiceEnvironment", "test"))
       val activeConfig = configForEnvironment(config, env)
       if (provider == "ecpay") voidEcpay(invoice, activeConfig, env, reason)
       else voidAmego(invoice, activeConfig, reason)
-      record.put("status", "voided").put("voidedAt", Instant.now().toString())
+      resolvedRecord.put("status", "voided").put("voidedAt", Instant.now().toString())
       if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) {
         return JSONObject().put("ok", false).put("invoiceStatus", "void_unknown").put("error", "服務商可能已確認作廢，但本機無法保存結果；付款維持已收款，請先向服務商查詢。")
       }
       JSONObject().put("ok", true).put("invoiceStatus", "voided")
     } catch (e: Exception) {
-      record.put("status", "void_unknown").put("message", "作廢結果不明；請先向服務商查詢，不得盲目重送。 ${e.message ?: ""}")
+      resolvedRecord.put("status", "void_unknown").put("message", "作廢結果不明；請先向服務商查詢，不得盲目重送。 ${e.message ?: ""}")
       prefs.edit().putString(LEDGER, ledger.toString()).commit()
-      JSONObject().put("ok", false).put("invoiceStatus", "void_unknown").put("error", record.optString("message"))
+      JSONObject().put("ok", false).put("invoiceStatus", "void_unknown").put("error", resolvedRecord.optString("message"))
     }
   }
 

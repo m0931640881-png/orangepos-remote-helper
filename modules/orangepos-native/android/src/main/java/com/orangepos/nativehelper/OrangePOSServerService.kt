@@ -50,6 +50,12 @@ class OrangePOSServerService : Service() {
       private set
     @Volatile var tunnelLogTail: String = ""
       private set
+    private val audioLock = Any()
+    private val audioHandler = Handler(Looper.getMainLooper())
+    private val audioGeneration = AtomicInteger(0)
+    private val activeTts = mutableSetOf<TextToSpeech>()
+    private val activeTones = mutableSetOf<ToneGenerator>()
+    private val pendingAudioCallbacks = mutableSetOf<Runnable>()
 
     fun start(context: Context) {
       if (!LocalStore(context.applicationContext).shouldRunBackgroundService()) return
@@ -71,106 +77,137 @@ class OrangePOSServerService : Service() {
 
     fun notifyNewLocalOrder(context: Context) {
       val config = LocalStore(context.applicationContext).engineerConfig()
-      if (!config.optBoolean("orderSoundEnabled", true)) return
-      playOrderAlert(context, config.optString("orderSound", "voice1"))
+      val selected = config.optString("orderSound", "voice1")
+      playConfiguredAlert(context, if (selected == "voice2" || selected == "male_low") "來單囉，有新的線上訂單" else "您有新的掃碼訂單，請注意查看", selected)
     }
 
     fun announceDeliveryOrder(context: Context, platform: String, amount: Double) {
       val config = LocalStore(context.applicationContext).engineerConfig()
-      if (!config.optBoolean("orderSoundEnabled", true)) return
       val threshold = config.optDouble("deliveryBigOrderThreshold", 1000.0).coerceAtLeast(0.0)
       val platformName = if (platform == "uber") "Uber Eats" else "foodpanda"
       val phrase = if (amount >= threshold) "注意！有高金額外送大單，請優先確認備料" else "您有新的 $platformName 訂單"
-      speakDeliveryAlert(context, phrase)
+      playConfiguredAlert(context, phrase, config.optString("orderSound", "voice1"))
     }
 
     fun announceDeliveryTest(context: Context) {
-      speakDeliveryAlert(context, "這是一筆橘點外送測試訂單，測試金額八百元")
+      val config = LocalStore(context.applicationContext).engineerConfig()
+      playConfiguredAlert(context, "這是一筆橘點外送測試訂單，測試金額八百元", config.optString("orderSound", "voice1"))
     }
 
     fun announceUnprintedDeliveryOrder(context: Context) {
-      runCatching {
-        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val previousVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM)
-        val maximumVolume = audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-        audio.setStreamVolume(AudioManager.STREAM_ALARM, maximumVolume, 0)
-        speakDeliveryAlert(context, "注意，有新的外送訂單尚未列印，請點開查看")
-        Handler(Looper.getMainLooper()).postDelayed({
-          runCatching {
-            if (previousVolume < maximumVolume && audio.getStreamVolume(AudioManager.STREAM_ALARM) == maximumVolume) {
-              audio.setStreamVolume(AudioManager.STREAM_ALARM, previousVolume, 0)
-            }
-          }
-        }, 7000)
-      }.onFailure {
-        Log.w("OrangePOSSvc", "Could not raise alarm volume for delivery reminder", it)
-        speakDeliveryAlert(context, "注意，有新的外送訂單尚未列印，請點開查看")
-      }
+      val config = LocalStore(context.applicationContext).engineerConfig()
+      playConfiguredAlert(context, "注意，有新的外送訂單尚未列印，請點開查看", config.optString("orderSound", "voice1"))
     }
 
     fun previewOrderAlert(context: Context, sound: String) {
-      playOrderAlert(context, sound)
+      val selected = sound.takeIf { it in setOf("voice1", "voice2", "female", "male_low", "high_clear", "doorbell", "triple", "chime", "silent") } ?: "voice1"
+      val phrase = if (selected == "voice2" || selected == "male_low") "來單囉，有新的線上訂單" else "您有新的掃碼訂單，請注意查看"
+      playConfiguredAlert(context, phrase, selected)
     }
 
-    private fun playOrderAlert(context: Context, selected: String) {
-      if (selected == "silent") return
-      val sound = selected.takeIf { it in setOf("voice1", "voice2", "doorbell", "triple") } ?: "voice1"
-      if (sound == "doorbell" || sound == "triple") { playAlarmTones(sound); return }
-      val phrase = if (sound == "voice2") "來單囉，有新的線上訂單" else "您有新的掃碼訂單，請注意查看"
-      runCatching {
-        var usedSpeech = false
-        lateinit var engine: TextToSpeech
-        engine = TextToSpeech(context.applicationContext) { status ->
-          try {
-            if (status == TextToSpeech.SUCCESS) {
-              engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-              val locale = java.util.Locale.TRADITIONAL_CHINESE
-              if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
-                engine.language = locale
-                engine.setSpeechRate(1.0f)
-                val accepted = engine.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "orangepos-new-order")
-                if (accepted == TextToSpeech.SUCCESS) usedSpeech = true
-              }
-            }
-          } catch (e: Exception) { Log.w("OrangePOSSvc", "Offline TTS unavailable", e) }
-          if (!usedSpeech) playAlarmTones("doorbell")
-          Handler(Looper.getMainLooper()).postDelayed({ runCatching { engine.shutdown() } }, 7000)
-        }
-      }.onFailure {
-        Log.w("OrangePOSSvc", "Could not play local-order TTS", it)
-        playAlarmTones("doorbell")
+    fun stopVoicePlayback() {
+      audioGeneration.incrementAndGet()
+      synchronized(audioLock) {
+        pendingAudioCallbacks.forEach { audioHandler.removeCallbacks(it) }
+        pendingAudioCallbacks.clear()
+        activeTts.toList().forEach { engine -> runCatching { engine.stop(); engine.shutdown() } }
+        activeTts.clear()
+        activeTones.toList().forEach { tone -> runCatching { tone.stopTone(); tone.release() } }
+        activeTones.clear()
       }
     }
 
-    private fun speakDeliveryAlert(context: Context, phrase: String) {
+    private fun voiceEnabled(context: Context): Boolean {
+      val config = LocalStore(context.applicationContext).engineerConfig()
+      return config.optBoolean("voiceEnabled", config.optBoolean("orderSoundEnabled", true)) && config.optString("orderSound", "voice1") != "silent"
+    }
+
+    private fun postAudioAction(generation: Int, delayMs: Long, action: () -> Unit) {
+      lateinit var callback: Runnable
+      callback = Runnable {
+        synchronized(audioLock) { pendingAudioCallbacks.remove(callback) }
+        if (audioGeneration.get() == generation) action()
+      }
+      synchronized(audioLock) {
+        if (audioGeneration.get() != generation) return
+        pendingAudioCallbacks.add(callback)
+      }
+      audioHandler.postDelayed(callback, delayMs)
+    }
+
+    private fun disposeTts(engine: TextToSpeech) {
+      synchronized(audioLock) { activeTts.remove(engine) }
+      runCatching { engine.stop(); engine.shutdown() }
+    }
+
+    private fun playConfiguredAlert(context: Context, phrase: String, requestedSound: String) {
+      val config = LocalStore(context.applicationContext).engineerConfig()
+      val enabled = config.optBoolean("voiceEnabled", config.optBoolean("orderSoundEnabled", true))
+      val sound = requestedSound.takeIf { it in setOf("voice1", "voice2", "female", "male_low", "high_clear", "doorbell", "triple", "chime", "silent") } ?: "voice1"
+      if (!enabled || sound == "silent") { stopVoicePlayback(); return }
+      stopVoicePlayback()
+      val generation = audioGeneration.get()
+      if (sound == "doorbell" || sound == "triple" || sound == "chime") {
+        playAlarmTones(if (sound == "triple") "triple" else "doorbell", generation)
+        return
+      }
+      val (pitch, rate) = when (sound) {
+        "male_low", "voice2" -> 0.78f to 0.94f
+        "high_clear" -> 1.30f to 1.08f
+        else -> 1.12f to 1.0f
+      }
       runCatching {
         lateinit var engine: TextToSpeech
         engine = TextToSpeech(context.applicationContext) { status ->
-          try {
-            if (status == TextToSpeech.SUCCESS) {
-              engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-              val locale = java.util.Locale.TRADITIONAL_CHINESE
-              if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) engine.language = locale
-              engine.setSpeechRate(1.0f)
-              if (engine.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "orangepos-delivery-order") != TextToSpeech.SUCCESS) playAlarmTones("doorbell")
-            } else playAlarmTones("doorbell")
-          } catch (_: Exception) { playAlarmTones("doorbell") }
-          Handler(Looper.getMainLooper()).postDelayed({ runCatching { engine.shutdown() } }, 7000)
+          if (audioGeneration.get() != generation || !voiceEnabled(context)) {
+            disposeTts(engine)
+          } else {
+            var spoken = false
+            try {
+              if (status == TextToSpeech.SUCCESS) {
+                engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                val locale = java.util.Locale.TRADITIONAL_CHINESE
+                if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+                  engine.language = locale
+                  engine.setPitch(pitch)
+                  engine.setSpeechRate(rate)
+                  spoken = engine.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "orangepos-order-alert") == TextToSpeech.SUCCESS
+                }
+              }
+            } catch (error: Exception) { Log.w("OrangePOSSvc", "TTS profile unavailable", error) }
+            if (spoken) postAudioAction(generation, 7000L) { disposeTts(engine) }
+            else {
+              disposeTts(engine)
+              playAlarmTones("doorbell", generation)
+            }
+          }
         }
-      }.onFailure { Log.w("OrangePOSSvc", "Could not announce delivery order", it); playAlarmTones("doorbell") }
+        synchronized(audioLock) {
+          if (audioGeneration.get() == generation) activeTts.add(engine)
+          else runCatching { engine.stop(); engine.shutdown() }
+        }
+      }.onFailure {
+        Log.w("OrangePOSSvc", "Could not start order TTS", it)
+        if (audioGeneration.get() == generation) playAlarmTones("doorbell", generation)
+      }
     }
 
-    private fun playAlarmTones(pattern: String) {
+    private fun playAlarmTones(pattern: String, generation: Int) {
       runCatching {
         val tone = ToneGenerator(AudioManager.STREAM_ALARM, 100)
-        val handler = Handler(Looper.getMainLooper())
+        synchronized(audioLock) {
+          if (audioGeneration.get() != generation) { tone.release(); return }
+          activeTones.add(tone)
+        }
         val tones = if (pattern == "triple") listOf(1, 1, 1) else listOf(1, 6)
-        tones.forEachIndexed { index, digit -> handler.postDelayed({
+        tones.forEachIndexed { index, digit -> postAudioAction(generation, index * if (pattern == "triple") 330L else 430L) {
           runCatching { tone.startTone(if (digit == 6) ToneGenerator.TONE_DTMF_6 else ToneGenerator.TONE_DTMF_1, 220) }
-        }, index * if (pattern == "triple") 330L else 430L) }
-        handler.postDelayed({ runCatching { tone.stopTone(); tone.release() } }, 1500)
+        } }
+        postAudioAction(generation, 1500L) {
+          runCatching { tone.stopTone(); tone.release() }
+          synchronized(audioLock) { activeTones.remove(tone) }
+        }
       }.onFailure { Log.w("OrangePOSSvc", "Could not play alarm tone", it) }
     }
 
@@ -316,6 +353,7 @@ class OrangePOSServerService : Service() {
   override fun onDestroy() {
     server?.stop(); server = null
     stopCloudflareTunnel()
+    OrangePOSServerService.stopVoicePlayback()
     scheduler.shutdownNow()
     watchdogScheduler.shutdownNow()
     runCatching { deliveryWifiLock?.takeIf { it.isHeld }?.release() }

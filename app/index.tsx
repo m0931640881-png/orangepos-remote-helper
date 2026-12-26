@@ -645,7 +645,7 @@ export default function HomeScreen() {
           const loadedPrinter = { ...DEFAULT_PRINTER, ...(saved.printer || {}), labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(saved.printer?.labelPrinter || {}) }, smartSplit: normalizeKitchenSmartSplitSettings(saved.printer?.smartSplit) };
           setPrinterSettings({ ...loadedPrinter, profiles: saved.printer?.profiles || migratePrinterProfiles(loadedPrinter) });
           setTicketStartNumber(String(saved.ticketStartNumber || 1));
-          setOrderSoundEnabled(saved.orderSoundEnabled !== false);
+          setOrderSoundEnabled(saved.voiceEnabled ?? (saved.orderSoundEnabled !== false));
           setOrderSound(saved.orderSound || "voice1");
           setUberCommissionRate(String(saved.uberCommissionRate ?? 32));
           setFoodpandaCommissionRate(String(saved.foodpandaCommissionRate ?? 32));
@@ -722,7 +722,7 @@ export default function HomeScreen() {
           const saved = await native.getEngineerConfig();
             await native.saveEngineerConfig({ ...saved, redirectServerUrl: redirectServerUrl.trim() || DEFAULT_REDIRECT_SERVER_URL, storeId: storeId.trim() || DEFAULT_STORE_ID, operationMode, modes: moduleModes, autoAcceptOrders,
               deliveryBigOrderThreshold: Math.max(0, Number(deliveryBigOrderThreshold) || 1000),
-              ticketStartNumber: Math.max(1, Math.min(999999, Number(ticketStartNumber) || 1)), orderSoundEnabled, orderSound, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } } });
+              ticketStartNumber: Math.max(1, Math.min(999999, Number(ticketStartNumber) || 1)), voiceEnabled: orderSoundEnabled, orderSoundEnabled, orderSound, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } } });
         } catch (error) {
           reportFailure("固定網址設定自動保存", error);
         }
@@ -1473,7 +1473,7 @@ export default function HomeScreen() {
         deliveryBigOrderThreshold: Math.max(0, Number(deliveryBigOrderThreshold) || 1000),
         uberCommissionRate: Number(uberCommissionRate), foodpandaCommissionRate: Number(foodpandaCommissionRate),
         ticketStartNumber: Math.max(1, Math.min(999999, Number(ticketStartNumber) || 1)),
-        orderSoundEnabled, orderSound, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } }, activated: true,
+        voiceEnabled: orderSoundEnabled, orderSoundEnabled, orderSound, printer: { ...printerSettings, labelPrinter: { ...DEFAULT_LABEL_PRINTER, ...(printerSettings.labelPrinter || {}) } }, activated: true,
       };
       const saved = await native.saveEngineerConfig(nextConfig);
       if (!saved.saved) throw new Error("工程師設定儲存失敗");
@@ -1605,6 +1605,14 @@ export default function HomeScreen() {
     } finally { setInvoiceHomeSyncBusy(false); }
   };
 
+  const persistVoiceSettings = async (enabled: boolean, sound: NonNullable<EngineerConfig["orderSound"]>) => {
+    const native = await loadNativeBridge();
+    const saved = await native.getEngineerConfig();
+    const result = await native.saveEngineerConfig({ ...saved, voiceEnabled: enabled, orderSoundEnabled: enabled, orderSound: sound });
+    if (!result.saved) throw new Error("語音設定未能保存");
+    await native.stopVoicePlayback();
+  };
+
   const engineerModalProps = {
     visible: showEngineerPanel,
     onClose: () => setShowEngineerPanel(false),
@@ -1629,7 +1637,10 @@ export default function HomeScreen() {
     onChangeAutoOpenDeliveryDetails: changeAutoOpenDeliveryDetails,
     onChangeAutoPrint: changeAutoPrint,
     printerSettings, setPrinterSettings, printerDevices, printerStatus, printerBusy,
-    ticketStartNumber, setTicketStartNumber, orderSoundEnabled, setOrderSoundEnabled, orderSound, setOrderSound,
+    ticketStartNumber, setTicketStartNumber, orderSoundEnabled,
+    setOrderSoundEnabled: (enabled: boolean) => { setOrderSoundEnabled(enabled); void persistVoiceSettings(enabled, orderSound).catch((error) => reportFailure("語音播報設定保存", error)); },
+    orderSound,
+    setOrderSound: (value: NonNullable<EngineerConfig["orderSound"]>) => { setOrderSound(value); void persistVoiceSettings(orderSoundEnabled, value).catch((error) => reportFailure("語音播報設定保存", error)); },
     onTestSound: async () => { const native = await loadNativeBridge(); if (!(await native.previewOrderSound(orderSound))) throw new Error("音效無法播放，請檢查裝置音量及 Android 通知權限。"); },
     onLoadPrinterDevices: loadPrinterDevices, onSelectPrinterDevice: selectPrinterDevice, onTestPrinter: printTestReceipt, onTestLabel: printTestLabel,
     folderUri, backupFolderUri, folderTest, backupStatus, busy,
@@ -1938,6 +1949,7 @@ function HistoryOrder(props: {
   const pending = order.status === "pending";
   const cancelled = order.status === "cancelled" || order.status === "canceled" || order.status === "rejected";
   const paid = order.paymentStatus === "paid" || order.paid === true;
+  const platformDelivery = order.serviceMode === "delivery" && /uber|food\s*panda|delivery\s*hero/i.test(`${order.source || ""} ${order.sourceType || ""} ${order.sourceLabel || ""}`);
   const modeLabel = order.serviceMode === "instore_dinein" ? `內用・${order.tableNumber || "未標桌"}` : order.serviceMode === "instore_takeout" ? "現場外帶" : "遠端預約外帶";
   const displayOrderNumber = order.serviceMode === "delivery" && order.platformOrderId?.trim()
     ? order.platformOrderId.trim()
@@ -1957,7 +1969,7 @@ function HistoryOrder(props: {
       })}</View>
       <View style={extraStyles.historyTotalRow}><Text style={extraStyles.historyTotalLabel}>合計</Text><Text style={extraStyles.historyTotalValue}>{money(order.total)}</Text></View>
       <Text style={[styles.historyStatus, cancelled ? extraStyles.cancelledStatus : ready ? styles.readyStatus : pending ? extraStyles.pendingStatus : styles.preparingStatus]}>{cancelled ? "已反結帳（已作廢）" : ready ? "綠燈可取餐" : pending ? "待確認・尚未列印" : "製作中・已接單"}　{paid ? `已收款 ${money(Number(order.paidAmount) || 0)}・找零 ${money(Number(order.changeAmount) || 0)}` : "尚未收款"}</Text>
-      {order.invoiceStatus === "voided" ? <Text style={extraStyles.cancelledStatus}>發票已作廢</Text> : order.invoiceError ? <Text style={extraStyles.cancelledStatus}>發票作廢未確認：{order.invoiceError}</Text> : null}
+      {!platformDelivery ? (order.invoiceStatus === "voided" ? <Text style={extraStyles.cancelledStatus}>發票已作廢</Text> : order.invoiceError ? <Text style={extraStyles.cancelledStatus}>發票作廢未確認：{order.invoiceError}</Text> : null) : null}
       {pending ? <View style={extraStyles.pendingActions}>
         <Pressable accessibilityRole="button" style={extraStyles.acceptPendingButton} onPress={props.onAccept}><Text style={extraStyles.acceptPendingText}>確認接單並出單</Text></Pressable>
         <Pressable accessibilityRole="button" style={extraStyles.rejectPendingButton} onPress={props.onReject}><Text style={extraStyles.rejectPendingText}>拒絕／取消</Text></Pressable>
@@ -2310,9 +2322,12 @@ function EngineerModal(props: {
           <TextInput style={styles.input} value={props.ticketStartNumber} onChangeText={(value) => props.setTicketStartNumber(value.replace(/\D/g, "").slice(0, 6))} keyboardType="number-pad" maxLength={6} placeholder="1" />
           <Text style={styles.helpText}>以台北時間每日重新編號；資料會自動保存。</Text>
         </> : null}
-        <Text style={styles.label}>新訂單提示音</Text>
-        <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.orderSoundEnabled }} onPress={() => props.setOrderSoundEnabled(!props.orderSoundEnabled)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>接單提示音</Text><Text style={styles.outlineButtonText}>{props.orderSoundEnabled ? "開啟" : "關閉"}</Text></Pressable>
-        <View style={extraStyles.modeChoiceRow}>{([{ id: "voice1", label: "國語語音一" }, { id: "voice2", label: "國語語音二" }, { id: "doorbell", label: "雙聲門鈴" }, { id: "triple", label: "三連提示音" }, { id: "silent", label: "靜音" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, props.orderSound === choice.id && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.orderSound === choice.id && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
+        <Text style={styles.label}>新訂單語音播報</Text>
+        <Pressable accessibilityRole="switch" accessibilityState={{ checked: props.orderSoundEnabled && props.orderSound !== "silent" }} onPress={() => props.setOrderSoundEnabled(!props.orderSoundEnabled)} style={extraStyles.cutterToggle}><Text style={styles.operationLabel}>語音／提示音開關</Text><Text style={styles.outlineButtonText}>{props.orderSoundEnabled ? "開啟" : "關閉"}</Text></Pressable>
+        <View style={extraStyles.modeChoiceRow}>{([{ id: "female", label: "標準女聲" }, { id: "male_low", label: "低音男聲" }, { id: "high_clear", label: "高亢清晰" }, { id: "chime", label: "僅提示鈴聲" }, { id: "silent", label: "關閉語音（靜音）" }] as const).map((choice) => {
+          const selected = props.orderSound === choice.id || (choice.id === "female" && props.orderSound === "voice1") || (choice.id === "male_low" && props.orderSound === "voice2") || (choice.id === "chime" && (props.orderSound === "doorbell" || props.orderSound === "triple"));
+          return <Pressable key={choice.id} onPress={() => props.setOrderSound(choice.id)} style={[extraStyles.modeChoice, selected && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, selected && extraStyles.modeChoiceTextActive]}>{choice.label}</Text></Pressable>;
+        })}</View>
         <Pressable style={styles.outlineButton} onPress={() => void props.onTestSound().catch((error) => Alert.alert("音效試聽失敗", errorText(error)))}><Text style={styles.outlineButtonText}>試聽目前選取音效</Text></Pressable>
 
         </SettingsAccordionSection>

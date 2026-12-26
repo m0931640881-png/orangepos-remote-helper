@@ -52,6 +52,11 @@ class OrangePOSModule : Module() {
       true
     }
 
+    Function("stopVoicePlayback") {
+      OrangePOSServerService.stopVoicePlayback()
+      true
+    }
+
     Function("previewDeliveryTestAlert") {
       OrangePOSServerService.announceDeliveryTest(context)
       true
@@ -407,6 +412,8 @@ class OrangePOSModule : Module() {
       val token = json.optString("cloudflareToken", json.optString("cloudflareTunnelToken"))
       json.remove("cloudflareToken")
       json.put("cloudflareTunnelToken", token)
+      val voiceEnabled = json.optBoolean("voiceEnabled", json.optBoolean("orderSoundEnabled", previous.optBoolean("voiceEnabled", previous.optBoolean("orderSoundEnabled", true))))
+      json.put("voiceEnabled", voiceEnabled).put("orderSoundEnabled", voiceEnabled)
       val tunnelConfigChanged = previous.optString("cloudflareTunnelToken", previous.optString("cloudflareToken")) != token.trim() ||
         previous.optString("storeId") != json.optString("storeId") ||
         previous.optString("publicUrl") != json.optString("publicUrl") ||
@@ -420,6 +427,7 @@ class OrangePOSModule : Module() {
       if (hostPort !in 1..65535) throw IllegalArgumentException("lan_pos_port_must_be_between_1_and_65535")
       json.put("lanPosHostPort", hostPort)
       localStore.saveEngineerConfig(json)
+      if (!voiceEnabled || json.optString("orderSound") == "silent") OrangePOSServerService.stopVoicePlayback()
       if (tunnelConfigChanged && localStore.shouldRunNetworkServer()) {
         OrangePOSServerService.requestTunnelReconnect(context)
       }
