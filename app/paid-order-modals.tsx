@@ -199,7 +199,7 @@ export function CheckoutModal(props: {
   </Modal><CarrierScanner visible={scannerVisible} onClose={() => setScannerVisible(false)} onScanned={(value) => { setCarrier(value); setInvoiceType("mobile_carrier"); setScannerVisible(false); }} /></>;
 }
 
-export function StaffOrderModal(props: { visible: boolean; onClose: () => void; onCreated: (order: RemoteOrder) => void }) {
+export function StaffOrderModal(props: { visible: boolean; menuRevision: number; onClose: () => void; onCreated: (order: RemoteOrder) => void }) {
   const [menu, setMenu] = useState<Json>({});
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -243,13 +243,13 @@ export function StaffOrderModal(props: { visible: boolean; onClose: () => void; 
         if (!result.ok || !result.menu) throw new Error(result.error || "本機菜單不可用");
         if (!live) return;
         setMenu(result.menu);
-        setCategoryId(result.menu.categories?.[0]?.id || "");
+        setCategoryId((current) => result.menu!.categories?.some((category: Json) => String(category.id) === current) ? current : result.menu!.categories?.[0]?.id || "");
       } catch (error) {
         if (live) Alert.alert("無法載入本機菜單", error instanceof Error ? error.message : String(error));
       } finally { if (live) setLoading(false); }
     })();
     return () => { live = false; };
-  }, [props.visible]);
+  }, [props.visible, props.menuRevision]);
 
   function groupsFor(item: MenuItem): Group[] {
     const ids = Array.isArray(item.modifierGroupIds) ? item.modifierGroupIds.map(String) : [];

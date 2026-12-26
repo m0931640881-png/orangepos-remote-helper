@@ -652,6 +652,14 @@ internal object SafSync {
     val text = menuFile?.takeIf { it.length() <= MAX_MENU_BYTES }?.let { readBounded(context, it, MAX_MENU_BYTES) }
     val parsed = text?.let { runCatching { menuProjection(JSONObject(it)) }.getOrNull() }
     val menuReadable = parsed != null
+    val applyStartedAt = System.currentTimeMillis()
+    val menuSaved = if (menuReadable) importMenuIfPresent(context, force = true, manualApply = true) else false
+    val syncInfo = LocalStore(context).menuSyncInfo()
+    val menuApplied = menuReadable && (menuSaved ||
+      (syncInfo.optString("status") == "synced" && syncInfo.optLong("syncedAtMs") >= applyStartedAt))
+    val menuApplyError = if (menuReadable && !menuApplied) syncInfo.optString("error").ifBlank {
+      syncInfo.optString("status").ifBlank { "menu_apply_failed" }
+    } else ""
     return JSONObject().put("ok", true).put("uri", uri.toString()).put("displayName", root.name ?: "OrangePOS")
       .put("canRead", root.canRead()).put("canWrite", root.canWrite()).put("menuFileFound", menuFile != null)
       .put("menuSourceFile", menuFile?.name ?: "")
@@ -659,6 +667,7 @@ internal object SafSync {
       .put("menuCategoryCount", parsed?.optJSONArray("categories")?.length() ?: 0)
       .put("menuProductCount", parsed?.let(::productCount) ?: 0)
       .put("menuGroupCount", parsed?.optJSONArray("modifierGroups")?.length() ?: 0)
+      .put("menuApplied", menuApplied).put("menuApplyError", menuApplyError)
   }
 
   fun menuSyncPayload(editorMenu: JSONObject, settings: JSONObject, previousMenu: JSONObject): JSONObject? {
@@ -928,7 +937,7 @@ internal object SafSync {
     }
   }
 
-  fun importMenuIfPresent(context: Context, force: Boolean = false): Boolean {
+  fun importMenuIfPresent(context: Context, force: Boolean = false, manualApply: Boolean = false): Boolean {
     return try {
     val root = folder(context) ?: return false
     val file = menuSourceFile(context, root) ?: return false
@@ -946,35 +955,57 @@ internal object SafSync {
     }
     val digest = contentSha256(text.toByteArray(StandardCharsets.UTF_8))
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    if (!force && prefs.getString("menu_sync_sha256", null) == digest) return false
+    val fileModified = file.lastModified()
+    val fileLength = file.length()
+    val checkedDigest = prefs.getString("menu_sync_last_checked_sha256", null)
+    val checkedModified = prefs.getLong("menu_sync_last_checked_modified", Long.MIN_VALUE)
+    val checkedLength = prefs.getLong("menu_sync_last_checked_size", -1L)
+    if (!force && checkedDigest == digest && checkedModified == fileModified && checkedLength == fileLength) return false
+    fun markChecked() {
+      prefs.edit().putString("menu_sync_last_checked_sha256", digest)
+        .putLong("menu_sync_last_checked_modified", fileModified).putLong("menu_sync_last_checked_size", fileLength).apply()
+    }
     val store = LocalStore(context)
-    val parsed = JSONObject(text)
+    val parsed = try { JSONObject(text) } catch (error: Exception) {
+      markChecked()
+      throw error
+    }
     val menu = if (file.name == "menu_sync.json") canonicalFromHelperSnapshot(parsed, store.menu())
       else menuProjection(parsed)
     if (menu == null) {
+      markChecked()
       val message = "${file.name} 格式不符合主機 SAF 菜單規格；來源檔保留供檢查。"
       store.recordMenuSyncState("error", "SAF", message)
       notifyMenuSyncError(context, message)
       return false
     }
     val currentHash = store.menuSyncInfo().optString("contentHash")
-    if (menu.optLong("updatedAt") < store.menuUpdatedAt()) {
+    val currentVersion = store.menuUpdatedAt()
+    val sourceChanged = prefs.getString("menu_sync_sha256", null) != digest
+    val incomingHash = contentSha256(menu.toString().toByteArray(StandardCharsets.UTF_8))
+    val now = System.currentTimeMillis()
+    if (currentHash == incomingHash) {
+      markChecked()
+      store.recordMenuSyncState("synced", "SAF", syncedAtMs = now)
+      prefs.edit().putString("menu_sync_sha256", digest).putLong("menu_sync_last_imported_modified", fileModified).apply()
+      return false
+    }
+    val authoritativeMenuChanged = manualApply || (file.name == "menu_sync.json" && sourceChanged)
+    if (menu.optLong("updatedAt") < currentVersion && !authoritativeMenuChanged) {
+      markChecked()
       prefs.edit().putString("menu_sync_sha256", digest).apply()
       store.recordMenuSyncState("stale_ignored", "SAF", "較舊 SAF 菜單版本已略過；來源檔保留。")
       return false
     }
-    val now = System.currentTimeMillis()
-    if (currentHash == contentSha256(menu.toString().toByteArray(StandardCharsets.UTF_8))) {
-      store.recordMenuSyncState("synced", "SAF", syncedAtMs = now)
-      prefs.edit().putString("menu_sync_sha256", digest).apply()
-      return false
+    if (authoritativeMenuChanged && menu.optLong("updatedAt") <= currentVersion) {
+      menu.put("updatedAt", maxOf(now, currentVersion + 1L))
     }
     if (!store.saveMenuVersioned(menu, "pos_saf", "synced", "SAF", syncedAtMs = now)) {
-      prefs.edit().putString("menu_sync_sha256", digest).apply()
       store.recordMenuSyncState("stale_ignored", "SAF", "較舊 SAF 菜單版本已略過；來源檔保留。")
       return false
     }
-    prefs.edit().putString("menu_sync_sha256", digest).apply()
+    markChecked()
+    prefs.edit().putString("menu_sync_sha256", digest).putLong("menu_sync_last_imported_modified", fileModified).apply()
     true
     } catch (e: Exception) {
       val message = "SAF 菜單匯入失敗；來源檔保留：${e.message ?: "格式或讀取錯誤"}"

@@ -36,7 +36,7 @@ const STORE_PROFILE_KEY = "orange-pos-store-business-profile-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
-const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.21";
+const APP_VERSION = process.env.EXPO_PUBLIC_APP_VERSION || "8.9.22";
 const APP_BUILD_NUMBER = process.env.EXPO_PUBLIC_APP_BUILD_NUMBER || "本機";
 const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "尚未打包";
 const DEFAULT_STORE_ID = "store01";
@@ -209,6 +209,7 @@ export default function HomeScreen() {
   const [tunnelReconnectBusy, setTunnelReconnectBusy] = useState(false);
   const [folderUri, setFolderUri] = useState("");
   const [backupFolderUri, setBackupFolderUri] = useState("");
+  const [menuSyncRevision, setMenuSyncRevision] = useState(0);
   const [storeName, setStoreName] = useState("橘點門市");
   const [storeBusinessProfile, setStoreBusinessProfile] = useState<StoreBusinessProfile>({ sellerName: "", taxId: "", address: "", telephone: "" });
   const [folderTest, setFolderTest] = useState("");
@@ -770,6 +771,31 @@ export default function HomeScreen() {
   }, [ready, reportFailure]);
 
   useEffect(() => {
+    if (!folderUri || folderUri === "selection-pending") return;
+    let appIsActive = AppState.currentState === "active";
+    let disposed = false;
+    let inFlight = false;
+    const syncSharedMenu = async () => {
+      if (disposed || !appIsActive || inFlight) return;
+      inFlight = true;
+      try {
+        const native = await loadNativeBridge();
+        const result = await native.syncSharedFolderMenu();
+        if (!disposed && result.ok && result.applied) setMenuSyncRevision((revision) => revision + 1);
+      } catch {
+        // The manual read button reports details; background polling stays quiet and retries next interval.
+      } finally { inFlight = false; }
+    };
+    if (appIsActive) void syncSharedMenu();
+    const timer = setInterval(() => void syncSharedMenu(), 5000);
+    const subscription = AppState.addEventListener("change", (state) => {
+      appIsActive = state === "active";
+      if (appIsActive) void syncSharedMenu();
+    });
+    return () => { disposed = true; clearInterval(timer); subscription.remove(); };
+  }, [folderUri]);
+
+  useEffect(() => {
     if (!ready || !configured) return;
     const timer = setInterval(() => { void refresh(); }, 3000);
     return () => clearInterval(timer);
@@ -901,10 +927,13 @@ export default function HomeScreen() {
       const native = await loadNativeBridge();
       const result = await native.testSharedFolder();
       if (result.uri) setFolderUri(result.uri);
+      if (result.menuApplied) setMenuSyncRevision((revision) => revision + 1);
       if (!result.ok) reportFailure("SAF 共享資料夾測試", result.error || "資料夾尚未授權");
-      else updateStartupStatus("SAF 共享資料夾測試完成。", false);
+      else updateStartupStatus(result.menuApplied ? "主系統菜單已套用至小助手本機，店員代客點餐與掃碼菜單已更新。" : "SAF 共享資料夾讀取完成。", false);
       setFolderTest(result.ok
-        ? result.menuReadable ? `測試成功：${result.menuSourceFile || "menu_sync.json"} 已解析（${result.menuCategoryCount || 0} 分類、${result.menuProductCount || 0} 商品、${result.menuGroupCount || 0} 客製群組）；可寫入接單檔案。`
+        ? result.menuReadable ? result.menuApplied
+          ? `已讀取並套用 ${result.menuSourceFile || "menu_sync.json"}（${result.menuCategoryCount || 0} 分類、${result.menuProductCount || 0} 商品、${result.menuGroupCount || 0} 客製群組）；店員代客點餐與掃碼端點已更新。`
+          : `已解析 ${result.menuSourceFile || "menu_sync.json"}，但套用失敗：${result.menuApplyError || "請重新讀取或檢查本機菜單狀態。"}`
         : result.menuFileFound ? `已找到 ${result.menuSourceFile || "候選菜單檔"}，但內容不是可辨識的菜單 JSON；請確認包含 categories 與 products/groups。`
           : `資料夾權限正常（${result.displayName || "OrangePOS"}），但找不到 menu_sync.json 或 OrangePOS_FullBackup_*.json。`
         : `測試失敗：${result.error || "資料夾尚未授權"}`);
@@ -1875,7 +1904,7 @@ export default function HomeScreen() {
         <View style={styles.modalShade}><View style={styles.modalCard}><Text style={styles.modalTitle}>工程師驗證</Text><Text style={styles.modalText}>請輸入工程師密碼以繼續。</Text><TextInput value={engineerPassword} onChangeText={setEngineerPassword} secureTextEntry keyboardType="number-pad" style={styles.input} placeholder="工程師密碼" /><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => setShowEngineerAuth(false)}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={authorizeEngineer}><Text style={styles.primaryButtonText}>驗證</Text></Pressable></View></View></View>
       </Modal>
       <EngineerModal {...engineerModalProps} />
-      <StaffOrderModal visible={showStaffOrder && config.staffOrderModuleEnabled === true} onClose={() => setShowStaffOrder(false)} onCreated={(order) => void handlePaidOrderCreated(order, true)} />
+      <StaffOrderModal visible={showStaffOrder && config.staffOrderModuleEnabled === true} menuRevision={menuSyncRevision} onClose={() => setShowStaffOrder(false)} onCreated={(order) => void handlePaidOrderCreated(order, true)} />
       <QuickInvoiceModal visible={showQuickInvoice && config.quickInvoiceModuleEnabled === true} onClose={() => setShowQuickInvoice(false)} onCreated={(order) => void handlePaidOrderCreated(order)} />
       <CheckoutModal visible={checkoutOrder !== null} order={checkoutOrder} onClose={() => setCheckoutOrder(null)} invoiceEnabled={config.eInvoiceModuleEnabled === true && config.invoiceModuleEnabled !== false} invoiceProvider={config.invoiceProvider || "amego"} onPaid={settleCheckout} />
       <DeliveryReportModal {...deliveryReportModalProps} />
@@ -2453,7 +2482,7 @@ function EngineerModal(props: {
           <Text style={styles.helpText}>SAF 即時狀態：{lanStatus.safAccess ? "已授權且可存取" : props.folderUri && props.folderUri !== "selection-pending" ? "已選擇，但目前存取權限不可用" : "尚未授權"}。若 Wi‑Fi 訂單傳送已開啟，SAF 未授權不會阻止 Wi‑Fi 通道運作。</Text>
           <Pressable style={styles.outlineButton} onPress={props.onChooseFolder}><Text style={styles.outlineButtonText}>{props.folderUri && props.folderUri !== "selection-pending" ? "重新選擇 Download/OrangePOS 共同資料夾" : "選擇 Download/OrangePOS 共同資料夾"}</Text></Pressable>
           {props.folderUri && props.folderUri !== "selection-pending" ? <Text numberOfLines={2} style={styles.uriText}>{props.folderUri}</Text> : null}
-          <Pressable style={[styles.secondaryWide, !props.folderUri && styles.disabledButton]} onPress={props.onTestFolder} disabled={!props.folderUri || props.busy}><Text style={styles.secondaryText}>{props.busy ? "測試中…" : "一鍵測試讀取主系統菜單檔"}</Text></Pressable>
+          <Pressable style={[styles.secondaryWide, (!props.folderUri || props.folderUri === "selection-pending") && styles.disabledButton]} onPress={props.onTestFolder} disabled={!props.folderUri || props.folderUri === "selection-pending" || props.busy}><Text style={styles.secondaryText}>{props.busy ? "讀取並套用中…" : "立即讀取並套用主系統菜單"}</Text></Pressable>
           {props.folderTest ? <Text style={styles.testResult}>{props.folderTest}</Text> : null}
         </> : null}
 

@@ -22,6 +22,7 @@ export const rejectOrder = (id, blockPhone = false) => callNative("rejectOrder",
 export const setOrderStatus = (id, status) => callNative("setOrderStatus", id, status);
 export const pickSharedFolder = () => callNative("pickSharedFolder");
 export const testSharedFolder = () => callNative("testSharedFolder");
+export const syncSharedFolderMenu = () => callNative("syncSharedFolderMenu");
 export const saveEngineerConfig = (config) => callNative("saveEngineerConfig", config);
 export const getEngineerConfig = () => callNative("getEngineerConfig");
 export const getServerStatus = () => callNative("getServerStatus");

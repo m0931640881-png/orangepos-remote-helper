@@ -222,6 +222,8 @@ export type FolderTestResult = {
   menuFileFound?: boolean;
   menuSourceFile?: string;
   menuReadable?: boolean;
+  menuApplied?: boolean;
+  menuApplyError?: string;
   menuBytes?: number;
   menuCategoryCount?: number;
   menuProductCount?: number;
@@ -263,6 +265,7 @@ type NativeOrangePOS = {
   exportBackupToUsb(): BackupResult;
   restoreBackupFromUsb(): BackupResult;
   testSharedFolder(): FolderTestResult;
+  syncSharedFolderMenu(): { ok: boolean; applied: boolean; status?: string; updatedAt?: number; error?: string };
   scanLanPosHost(): { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
   getLanPosStatus(): { enabled?: boolean; hostIp?: string; hostPort?: number; safAccess?: boolean; wifiOrderEnabled?: boolean; status?: string; lastSyncAt?: string; scanning?: boolean };
   saveEngineerConfig(config: EngineerConfig): { saved: boolean; hasTunnelToken: boolean };
@@ -353,6 +356,7 @@ export const OrangePOSNative = {
   async exportBackupToUsb(): Promise<BackupResult> { return getNative()?.exportBackupToUsb() ?? { ok: false, error: "native_module_unavailable" }; },
   async restoreBackupFromUsb(): Promise<BackupResult> { return getNative()?.restoreBackupFromUsb() ?? { ok: false, error: "native_module_unavailable" }; },
   async testSharedFolder(): Promise<FolderTestResult> { return getNative()?.testSharedFolder() ?? { ok: false, error: "Android 原生模組尚未安裝，請先建置 APK。" }; },
+  async syncSharedFolderMenu(): Promise<{ ok: boolean; applied: boolean; status?: string; updatedAt?: number; error?: string }> { return getNative()?.syncSharedFolderMenu() ?? { ok: false, applied: false, error: "Android 原生模組尚未安裝。" }; },
   async scanLanPosHost() { return getNative()?.scanLanPosHost() ?? { enabled: false, hostIp: "", status: "native_module_unavailable", scanning: false }; },
   async getLanPosStatus() { return getNative()?.getLanPosStatus() ?? { enabled: false, hostIp: "", status: "native_module_unavailable", scanning: false }; },
   async saveEngineerConfig(config: EngineerConfig) { return getNative()?.saveEngineerConfig(config) ?? { saved: false, hasTunnelToken: false }; },

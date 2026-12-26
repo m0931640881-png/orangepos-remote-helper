@@ -399,6 +399,20 @@ class OrangePOSModule : Module() {
       jsonObjectToMap(SafSync.test(context))
     }
 
+    Function("syncSharedFolderMenu") {
+      val access = SafSync.hasAccess(context)
+      val applied = if (access) SafSync.importMenuIfPresent(context) else false
+      val store = LocalStore(context)
+      val syncInfo = store.menuSyncInfo()
+      mapOf(
+        "ok" to access && syncInfo.optString("status") != "error",
+        "applied" to applied,
+        "status" to syncInfo.optString("status"),
+        "updatedAt" to store.menuUpdatedAt(),
+        "error" to syncInfo.optString("error"),
+      )
+    }
+
     Function("scanLanPosHost") {
       LanPosSync.startScan(context)
       LanPosSync.status(context)
