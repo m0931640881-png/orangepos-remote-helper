@@ -405,7 +405,7 @@ class OrangePOSModule : Module() {
       val store = LocalStore(context)
       val syncInfo = store.menuSyncInfo()
       mapOf(
-        "ok" to access && syncInfo.optString("status") != "error",
+        "ok" to (access && syncInfo.optString("status") != "error"),
         "applied" to applied,
         "status" to syncInfo.optString("status"),
         "updatedAt" to store.menuUpdatedAt(),

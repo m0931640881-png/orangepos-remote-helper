@@ -431,49 +431,60 @@ internal class LocalHttpServer(private val context: Context) {
     val exported = SafSync.menuSyncPayload(body, store.settings(), store.menu())
       ?: return json(400, JSONObject().put("error", "invalid_menu")
         .put("reason", "invalid category, item, modifier-group, or field value"))
-    if (store.operationMode() == "single") {
-      if (!store.saveMenuVersioned(exported, "hq_lan", "local_only", "HQ 本機")) return error(409, "stale_menu_version")
-      printTemplates?.let { templates ->
-        persistPrintTemplates(templates).error?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
-      }
-      return json(200, JSONObject().put("ok", true).put("saved", true).put("menu", exported))
+    val incomingUpdatedAt = exported.optLong("updatedAt", 0L).coerceAtLeast(0L)
+    val menuUpdatedAt = maxOf(System.currentTimeMillis(), incomingUpdatedAt, store.menuUpdatedAt() + 1L)
+    exported.put("updatedAt", menuUpdatedAt)
+    if (!store.saveMenuVersioned(exported, "hq_lan", "pending_host_confirmation", "LOCAL")) {
+      return error(409, "stale_menu_version")
     }
-    var sentByLan = false
+    if (store.operationMode() == "single") {
+      var templateError: String? = null
+      printTemplates?.let { templates ->
+        templateError = persistPrintTemplates(templates).error
+        templateError?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
+      }
+      store.saveMenuVersioned(exported, "hq_lan", if (templateError == null) "local_only" else "error", "LOCAL", templateError)
+      return json(200, JSONObject().put("ok", true).put("saved", true).put("savedLocally", true)
+        .put("lanSent", false).put("sharedFolderSaved", false).put("sharedFolderSkipped", true)
+        .put("sharedFolderFile", "").put("sharedFolderError", templateError ?: "")
+        .put("menuVersion", menuUpdatedAt).put("menu", exported))
+    }
     var savedFile: String? = null
-    val lanEnabled = LanPosSync.enabled(context)
-    if (lanEnabled) sentByLan = LanPosSync.sendMenu(context, exported)
     val sharedFolderWritable = SafSync.hasWritableSharedFolder(context)
-    // Publish the SAF event whenever the authorized shared folder is writable; otherwise keep
-    // the HQ snapshot locally and still accept it instead of rejecting for missing SAF access.
     val writeError = if (sharedFolderWritable) SafSync.writeMenuUpdate(context, exported) else null
     val sharedFolderSkipped = !sharedFolderWritable
-    if (writeError != null && !sentByLan) {
-      return error(409, if (lanEnabled) "lan_send_failed_and_$writeError" else writeError)
-    }
     if (writeError == null && !sharedFolderSkipped) {
       savedFile = context.getSharedPreferences("orangepos_remote_helper", Context.MODE_PRIVATE)
         .getString("last_hq_menu_update_file", "")
     }
-    val target = when {
-      sentByLan && writeError == null && !sharedFolderSkipped -> "LAN+SAF"
-      sentByLan -> "LAN"
-      sharedFolderSkipped -> "LOCAL"
-      else -> "SAF"
-    }
-    val syncState = if (!sentByLan && sharedFolderSkipped) "local_only" else "pending_host_confirmation"
-    val source = when { sentByLan -> "hq_lan"; sharedFolderSkipped -> "hq_local"; else -> "hq_saf" }
-    if (!store.saveMenuVersioned(exported, source, syncState,
-        target, syncedAtMs = System.currentTimeMillis())) return error(409, "stale_menu_version")
+    val lanEnabled = LanPosSync.enabled(context)
+    val sentByLan = lanEnabled && LanPosSync.sendMenu(context, exported)
+    val lanError = if (lanEnabled && !sentByLan) "lan_send_failed" else null
     var templateError: String? = null
     printTemplates?.let { templates ->
       templateError = persistPrintTemplates(templates).error
       templateError?.let { Log.w(TAG, "HQ menu saved, but attached print templates were not fully relayed: $it") }
     }
+    val target = when {
+      sentByLan && writeError == null && !sharedFolderSkipped -> "LAN+SAF"
+      sentByLan -> "LAN"
+      writeError == null && !sharedFolderSkipped -> "SAF"
+      else -> "LOCAL"
+    }
+    val failures = listOfNotNull(writeError, lanError, templateError).joinToString(";")
+    val syncState = when {
+      failures.isNotEmpty() -> "error"
+      !sentByLan && sharedFolderSkipped -> "local_only"
+      else -> "pending_host_confirmation"
+    }
+    val source = when { sentByLan -> "hq_lan"; sharedFolderSkipped -> "hq_local"; else -> "hq_saf" }
+    store.saveMenuVersioned(exported, source, syncState, target, failures.takeIf { it.isNotBlank() },
+      syncedAtMs = if (sentByLan || (writeError == null && !sharedFolderSkipped)) System.currentTimeMillis() else null)
     return json(200, JSONObject().put("ok", true).put("saved", true).put("savedLocally", true).put("lanSent", sentByLan)
-      .put("sharedFolderSaved", !sharedFolderSkipped && savedFile != null && templateError == null)
+      .put("sharedFolderSaved", !sharedFolderSkipped && writeError == null && savedFile != null && templateError == null)
       .put("sharedFolderSkipped", sharedFolderSkipped)
       .put("sharedFolderFile", savedFile ?: "").put("sharedFolderError", writeError ?: templateError ?: "")
-      .put("menuVersion", exported.optLong("updatedAt")).put("menu", exported))
+      .put("lanError", lanError ?: "").put("menuVersion", menuUpdatedAt).put("menu", exported))
   }
 
   private fun updateHqPrintTemplates(req: Request): Response {

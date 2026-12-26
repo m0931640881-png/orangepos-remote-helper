@@ -38,12 +38,38 @@ internal object SafSync {
     return objects
   }
 
-  private fun menuState(source: JSONObject): JSONObject? = menuEnvelopeObjects(source)
-    .firstOrNull { it.optJSONArray("categories") != null }
+  private fun menuState(source: JSONObject): JSONObject? {
+    val candidates = menuEnvelopeObjects(source)
+    fun arrays(candidate: JSONObject): List<JSONArray> {
+      val result = mutableListOf<JSONArray>()
+      candidate.optJSONArray("items")?.let(result::add)
+      candidate.optJSONArray("products")?.let(result::add)
+      val categories = candidate.optJSONArray("categories") ?: return result
+      for (index in 0 until categories.length()) {
+        val category = categories.optJSONObject(index) ?: continue
+        for (key in listOf("items", "products", "menuItems")) category.optJSONArray(key)?.let(result::add)
+      }
+      return result
+    }
+    fun hasRows(candidate: JSONObject): Boolean = arrays(candidate).any { array ->
+      (0 until array.length()).any { array.optJSONObject(it) != null }
+    }
+    fun hasItemArray(candidate: JSONObject): Boolean = arrays(candidate).isNotEmpty()
+    return candidates.firstOrNull { candidate ->
+      val categories = candidate.optJSONArray("categories") ?: return@firstOrNull false
+      hasItemArray(candidate) && (hasRows(candidate) || categories.length() == 0)
+    } ?: candidates.firstOrNull { candidate ->
+      candidate.optJSONArray("categories") != null && hasItemArray(candidate)
+    } ?: candidates.firstOrNull { it.optJSONArray("categories") != null }
+  }
 
   fun menuValidationError(source: JSONObject): String? {
     val state = menuState(source) ?: return "missing required array: categories"
     val categories = state.optJSONArray("categories") ?: return "categories must be an array"
+    for (key in listOf("items", "products", "groups", "modifierGroups", "tables", "orderNoteGroups", "orderNotes")) {
+      val value = state.opt(key)
+      if (value != null && value !== JSONObject.NULL && value !is JSONArray) return "$key must be an array"
+    }
     for (index in 0 until categories.length()) {
       val category = categories.optJSONObject(index) ?: return "categories[$index] must be an object"
       for (key in listOf("items", "products", "menuItems")) {
@@ -273,8 +299,8 @@ internal object SafSync {
     }
     val addons = JSONArray(menu.optJSONArray("addons")?.toString() ?: "[]")
     val updatedAt = menu.optLong("updatedAt", System.currentTimeMillis()).takeIf { it > 0L } ?: System.currentTimeMillis()
-    val snapshot = JSONObject().put("format", "orangepos.remote-menu").put("schemaVersion", 1).put("updatedBy", "helper")
-      .put("generatedAt", Instant.ofEpochMilli(updatedAt).toString()).put("categories", remoteCategories)
+    val snapshot = JSONObject().put("format", "orangepos_menu_sync").put("schemaVersion", 1).put("updatedBy", "helper")
+      .put("updatedAt", updatedAt).put("generatedAt", Instant.ofEpochMilli(updatedAt).toString()).put("categories", remoteCategories)
       .put("products", remoteProducts).put("items", JSONArray(sourceItems.toString()))
       .put("groups", JSONArray(groups.toString())).put("modifierGroups", groups)
       .put("tables", JSONArray(menu.optJSONArray("tables")?.toString() ?: "[]"))
@@ -296,7 +322,8 @@ internal object SafSync {
     return try {
     val schemaVersion = source.opt("schemaVersion")
     val generatedAt = source.opt("generatedAt") as? String ?: return null
-    if (source.optString("format") != "orangepos.remote-menu" || schemaVersion !is Number || schemaVersion.toDouble() != 1.0 || source.optString("updatedBy") != "helper") return null
+    if (source.optString("format") !in setOf("orangepos.remote-menu", "orangepos_menu_sync")
+      || schemaVersion !is Number || schemaVersion.toDouble() != 1.0 || source.optString("updatedBy") != "helper") return null
     val updatedAt = Instant.parse(generatedAt).toEpochMilli()
     val remoteCategories = source.optJSONArray("categories") ?: return null
     val remoteGroups = source.optJSONArray("modifierGroups") ?: return null
@@ -353,9 +380,12 @@ internal object SafSync {
       val price = (rawPrice as? Number)?.toDouble() ?: return null
       if (id.isBlank() || id.length > 200 || name.isBlank() || !product.has("subtitle") || product.opt("subtitle") !is String
         || !productIds.add(id) || categoryId !in categoryIds || !price.isFinite() || price < 0 || price > 100_000_000 || price % 1.0 != 0.0
-        || !product.has("isVariablePrice") || product.opt("isVariablePrice") !is Boolean || !product.has("active") || product.opt("active") !is Boolean) return null
+        || !product.has("isVariablePrice") || product.opt("isVariablePrice") !is Boolean || !product.has("active") || product.opt("active") !is Boolean
+        || (product.has("available") && product.opt("available") !is Boolean)
+        || (product.has("soldOut") && product.opt("soldOut") !is Boolean)) return null
       val previousItem = (0 until previousItems.length()).mapNotNull { previousItems.optJSONObject(it) }
         .firstOrNull { it.optString("id") == id }
+      val available = product.optBoolean("active") && product.optBoolean("available", true) && !product.optBoolean("soldOut", false)
       val kitchenPrinter = if (product.has("kitchenPrinter")) {
         (product.opt("kitchenPrinter") as? String) ?: return null
       } else previousItem?.optString("kitchenPrinter").orEmpty()
@@ -374,7 +404,8 @@ internal object SafSync {
       }
       items.put(JSONObject().put("id", id).put("categoryId", categoryId).put("name", name).put("price", price.toLong())
         .put("isMarketPrice", product.optBoolean("isVariablePrice")).put("kitchenPrinter", kitchenPrinter)
-        .put("printLabel", printLabel).put("available", product.optBoolean("active")).put("modifierGroupIds", refs))
+        .put("printLabel", printLabel).put("available", available).put("active", available)
+        .put("soldOut", product.optBoolean("soldOut", false)).put("modifierGroupIds", refs))
     }
     val old = previous
     val sourceTables = source.opt("tables")
@@ -792,9 +823,9 @@ internal object SafSync {
       val root = folder(context) ?: return "shared_folder_permission_unavailable"
       if (!root.canWrite()) return "shared_folder_read_only"
       val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-      if (prefs.getString("last_hq_menu_update_content_hash", null) == digest) return null
       val snapshotError = writeHostMenuSnapshot(context, canonical)
       if (snapshotError != null) return snapshotError
+      if (prefs.getString("last_hq_menu_update_content_hash", null) == digest) return null
       val entries = root.listFiles()
       val exact = entries.filter { it.name == "incoming_menus" }
       if (exact.size > 1) return "incoming_menus_duplicate_directories"
@@ -970,8 +1001,11 @@ internal object SafSync {
       markChecked()
       throw error
     }
-    val menu = if (file.name == "menu_sync.json") canonicalFromHelperSnapshot(parsed, store.menu())
-      else menuProjection(parsed)
+    val menu = when {
+      file.name == "menu_sync.json" && parsed.optString("format") == "orangepos.remote-menu" -> canonicalFromHelperSnapshot(parsed, store.menu())
+      file.name == "menu_sync.json" && parsed.optString("format") == "orangepos_menu_sync" -> canonicalMenu(parsed, "hq", store.menu())
+      else -> menuProjection(parsed)
+    }
     if (menu == null) {
       markChecked()
       val message = "${file.name} 格式不符合主機 SAF 菜單規格；來源檔保留供檢查。"

@@ -1,12 +1,12 @@
 import type { ExpoConfig } from "expo/config";
 
 const releaseVersionCode = Number(process.env.ORANGEPOS_ANDROID_VERSION_CODE);
-const androidVersionCode = Number.isSafeInteger(releaseVersionCode) && releaseVersionCode > 29 ? releaseVersionCode : 1120;
+const androidVersionCode = Number.isSafeInteger(releaseVersionCode) && releaseVersionCode > 29 ? releaseVersionCode : 1121;
 
 const config: ExpoConfig = {
   name: "橘點遠端接單助手",
   slug: "orangepos",
-  version: "8.9.22",
+  version: "8.9.23",
   scheme: "orangepos",
   orientation: "portrait",
   android: {
