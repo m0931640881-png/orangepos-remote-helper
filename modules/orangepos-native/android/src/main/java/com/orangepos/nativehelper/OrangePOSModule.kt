@@ -248,10 +248,12 @@ class OrangePOSModule : Module() {
           } else {
             val store = LocalStore(context)
             val currentMenu = store.menu()
+            val menuSource = SafSync.unwrapMenu(input) ?: input
             val canonical = SafSync.canonicalMenu(input, "hq", currentMenu)
-            val updatedAt = input.optLong("updatedAt", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+            val updatedAt = menuSource.optLong("updatedAt", input.optLong("updatedAt", 0L)).takeIf { it > 0L } ?: System.currentTimeMillis()
             when {
-              canonical == null -> JSONObject().put("ok", false).put("error", "invalid_menu").toString()
+              canonical == null -> JSONObject().put("ok", false).put("error", "invalid_menu")
+                .put("message", SafSync.menuValidationError(input)).toString()
               currentMenu.optLong("updatedAt", 0L) > updatedAt -> JSONObject().put("ok", false).put("error", "stale_menu_version").toString()
               else -> {
                 canonical.put("updatedAt", updatedAt).put("updatedBy", "hq")
@@ -268,7 +270,10 @@ class OrangePOSModule : Module() {
                     syncMessage = "本機菜單已更新；LAN 未確認且沒有可用 SAF 共享資料夾。"
                   }
                 }
-                JSONObject().put("ok", true).put("menu", canonical).put("message", syncMessage).toString()
+                val snapshotError = SafSync.writeMenuSyncSnapshot(context, canonical)
+                syncMessage += if (snapshotError == null) " 已匯出完整菜單至共享目錄 menu_sync.json。" else " menu_sync.json 匯出未完成：$snapshotError"
+                JSONObject().put("ok", true).put("menu", canonical).put("message", syncMessage)
+                  .put("menuSyncSaved", snapshotError == null).put("menuSyncError", snapshotError ?: "").toString()
               }
             }
           }

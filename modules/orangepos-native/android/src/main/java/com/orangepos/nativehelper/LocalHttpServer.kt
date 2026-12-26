@@ -125,11 +125,13 @@ internal class LocalHttpServer(private val context: Context) {
     if (req.path == "/api/menu-manager/save" && req.method == "POST") {
       if (store.operationMode() != "single") return json(409, JSONObject().put("error", "dual_mode_read_only").put("message", "雙機版菜單由橘點 POS 主機統一管理。"))
       val body = parseBody(req) ?: return error(400, "invalid_json")
-      val editorMenu = body.optJSONObject("menu") ?: return error(400, "menu_required")
-      if (editorMenu.optJSONArray("categories") == null) return error(400, "categories_required")
-      val canonical = SafSync.menuSyncPayload(editorMenu, store.settings(), store.menu()) ?: return error(400, "invalid_menu")
+      val editorMenu = SafSync.unwrapMenu(body) ?: return invalidMenu(SafSync.menuValidationError(body))
+      val canonical = SafSync.menuSyncPayload(editorMenu, store.settings(), store.menu())
+        ?: return invalidMenu(SafSync.menuValidationError(editorMenu))
       store.saveMenu(canonical)
-      return json(200, JSONObject().put("ok", true).put("menu", canonical))
+      val snapshotError = SafSync.writeMenuSyncSnapshot(context, canonical)
+      return json(200, JSONObject().put("ok", true).put("menu", canonical)
+        .put("menuSyncSaved", snapshotError == null).put("menuSyncError", snapshotError ?: ""))
     }
     if (req.path == "/api/menu-manager/file" && req.method == "POST") return exportMenuManagerFile(req)
     if (req.path == "/api/ping" && req.method == "GET") {
@@ -331,8 +333,9 @@ internal class LocalHttpServer(private val context: Context) {
       }
       "menu" -> {
         if (store.operationMode() != "single") return json(409, JSONObject().put("error", "dual_mode_read_only").put("message", "雙機版菜單由橘點 POS 主機管理，不可由小助手匯出。"))
-        val source = body.optJSONObject("menu") ?: return error(400, "menu_required")
-        val canonical = SafSync.menuSyncPayload(source, store.settings(), store.menu()) ?: return error(400, "invalid_menu")
+        val source = SafSync.unwrapMenu(body) ?: return invalidMenu(SafSync.menuValidationError(body))
+        val canonical = SafSync.menuSyncPayload(source, store.settings(), store.menu())
+          ?: return invalidMenu(SafSync.menuValidationError(source))
         val bytes = (canonical.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
         if (bytes.size > 10 * 1_048_576) return error(413, "menu_sync_too_large")
         writeDownload("menu_sync.json", "application/json", bytes)
@@ -435,13 +438,14 @@ internal class LocalHttpServer(private val context: Context) {
   }
   private fun updateHqMenu(req: Request): Response {
     val body = parseBody(req) ?: return error(400, "invalid_json")
-    if (!body.has("categories") || body.optJSONArray("categories") == null) return error(400, "categories_required")
     if (store.operationMode() == "dual" && !store.isHqModuleAllowed("dual")) return error(403, "hq_module_disabled")
     val exported = SafSync.menuSyncPayload(body, store.settings(), store.menu())
-      ?: return error(400, "invalid_menu")
+      ?: return invalidMenu(SafSync.menuValidationError(body))
     if (store.operationMode() == "single") {
       store.saveMenu(exported)
-      return json(200, JSONObject().put("ok", true).put("saved", true).put("menu", exported))
+      val snapshotError = SafSync.writeMenuSyncSnapshot(context, exported)
+      return json(200, JSONObject().put("ok", true).put("saved", true).put("menu", exported)
+        .put("menuSyncSaved", snapshotError == null).put("menuSyncError", snapshotError ?: ""))
     }
     var sentByLan = false
     var savedFile: String? = null
@@ -453,10 +457,17 @@ internal class LocalHttpServer(private val context: Context) {
         .getString("last_hq_menu_update_file", "")
     }
     store.saveMenu(exported)
+    val snapshotError = SafSync.writeMenuSyncSnapshot(context, exported)
     return json(200, JSONObject().put("saved", true).put("lanSent", sentByLan)
-      .put("sharedFolderSaved", savedFile != null).put("sharedFolderFile", savedFile ?: "")
+      .put("sharedFolderSaved", snapshotError == null || savedFile != null)
+      .put("menuSyncSaved", snapshotError == null).put("menuSyncError", snapshotError ?: "")
+      .put("sharedFolderFile", if (snapshotError == null) "menu_sync.json" else savedFile ?: "")
       .put("menuVersion", exported.optLong("updatedAt")).put("menu", exported))
   }
+
+  private fun invalidMenu(message: String): Response =
+    json(400, JSONObject().put("error", "invalid_menu").put("message", message))
+
   private fun updateHqSettings(req: Request): Response {
     val body = parseBody(req) ?: return error(400, "invalid_json")
     val merged = store.settings()
