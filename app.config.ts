@@ -3,12 +3,12 @@ import type { ExpoConfig } from "expo/config";
 const config: ExpoConfig = {
   name: "橘點遠端接單助手",
   slug: "orangepos",
-  version: "8.9.8",
+  version: "8.9.9-syncfix",
   scheme: "orangepos",
   orientation: "portrait",
   android: {
     package: "com.orangepos.remotehelper",
-    versionCode: 30,
+    versionCode: 31,
     blockedPermissions: ["android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"],
     permissions: [
       "INTERNET",

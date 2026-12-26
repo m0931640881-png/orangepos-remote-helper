@@ -1,6 +1,6 @@
 {
   "name": "orangepos-remote-helper",
-  "version": "8.9.8",
+  "version": "8.9.9-syncfix",
   "private": true,
   "main": "index.js",
   "scripts": {
