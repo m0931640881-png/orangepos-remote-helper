@@ -1515,6 +1515,14 @@ internal class LocalStore(private val context: Context) {
       val carrier = payment.optString("carrierId", item.optString("carrierId", "")).uppercase(Locale.ROOT)
       val taxId = payment.optString("buyerTaxId", item.optString("buyerTaxId", "")).filter { it.isDigit() }
       val donation = payment.optString("donationCode", item.optString("donationCode", "")).filter { it.isDigit() }
+      val profileInput = payment.optJSONObject("sellerProfile")
+      val sellerProfile = profileInput?.let {
+        JSONObject()
+          .put("sellerName", it.optString("sellerName").trim().take(200))
+          .put("taxId", it.optString("taxId").filter(Char::isDigit).take(8))
+          .put("address", it.optString("address").trim().take(200))
+          .put("telephone", it.optString("telephone").filter { char -> char.isDigit() || char in "+()- " }.take(20))
+      }
       if (invoiceType == "mobile_carrier" && !carrier.matches(Regex("/[A-Z0-9.+-]{7}"))) return@synchronized null
       if (invoiceType == "company" && !taxId.matches(Regex("[0-9]{8}"))) return@synchronized null
       if (invoiceType == "donation" && !donation.matches(Regex("[0-9]{3,7}"))) return@synchronized null
@@ -1533,6 +1541,7 @@ internal class LocalStore(private val context: Context) {
         .put("buyerPhone", payment.optString("buyerPhone", item.optString("buyerPhone", "")).filter { it.isDigit() }.take(20))
         .put("buyerEmail", payment.optString("buyerEmail", item.optString("buyerEmail", "")).take(100))
         .put("updatedAt", java.time.Instant.now().toString())
+      if (sellerProfile != null) item.put("sellerProfile", sellerProfile) else item.remove("sellerProfile")
       if (!prefs.edit().putString("orders", all.toString()).commit()) return@synchronized null
       return@synchronized JSONObject(item.toString())
     }

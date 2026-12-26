@@ -246,6 +246,12 @@ internal object PrintTemplateRasterRenderer {
     when (kind) {
       "receipt" -> {
         put("store", data.optString("storeName"), 34f, "center")
+        if (kind == "receipt" && data.optBoolean("compactSelfOrder", false)) {
+          data.optString("sellerName").trim().takeIf { it.isNotBlank() && it != data.optString("storeName").trim() }?.let { lines += PrintLine(text = "營業人：$it", size = 18f, section = "seller") }
+          data.optString("sellerTaxId").trim().takeIf { it.matches(Regex("\\d{8}")) }?.let { lines += PrintLine(text = "營業人統編：$it", size = 18f, section = "seller") }
+          data.optString("sellerAddress").trim().takeIf { it.isNotBlank() }?.let { lines += PrintLine(text = "營業地址：$it", size = 18f, section = "seller") }
+          data.optString("sellerTelephone").trim().takeIf { it.isNotBlank() }?.let { lines += PrintLine(text = "營業電話：$it", size = 18f, section = "seller") }
+        }
         put("order", data.optString("orderNumber").ifBlank { data.optString("id") }, 36f, "center", "單號：")
         rule()
         put("time", data.optString("createdAt"), 20f, prefix = "下單時間：")
@@ -253,9 +259,11 @@ internal object PrintTemplateRasterRenderer {
         put("phone", data.optString("phone"), 20f, prefix = "電話：")
         put("customer", data.optString("customerName").ifBlank { data.optString("pickupName") }, 20f, prefix = "姓名：")
         put("invoice", data.optString("invoiceNumber"), 20f, prefix = "發票號碼：")
+        put("randomCode", data.optString("randomCode"), 20f, prefix = "隨機碼：")
         put("carrier", data.optString("carrier"), 20f, prefix = "載具：")
         put("taxid", data.optString("taxId"), 20f, prefix = "統編：")
         put("donation", data.optString("donationCode"), 20f, prefix = "愛心碼：")
+        put("paperForm", data.optString("paperForm"), 20f, prefix = "發票形式：")
         if (!data.optBoolean("compactSelfOrder", false)) rule()
         addItems(true)
         rule()

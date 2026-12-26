@@ -309,7 +309,7 @@ function selfOrderPickupDescription(order: RemoteOrder) {
   return String(order.pickupTime || "").trim() || "遠端預約";
 }
 
-function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeName: string, test = false) {
+function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeName: string, test = false, sellerProfile?: SellerBusinessProfile) {
   const width = printer.paperWidth === 58 ? 32 : 48;
   const largeWidth = Math.floor(width / 2);
   const divider = "-".repeat(width);
@@ -329,7 +329,9 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
   const itemAmountWidth = Math.min(logicalWidth - itemQuantityWidth - 1, Math.max(Math.floor(amountWidth / 2), ...amounts.map(charColumns)));
   const itemColumns = { nameWidth: logicalWidth - itemQuantityWidth - itemAmountWidth, quantityWidth: itemQuantityWidth, amountWidth: itemAmountWidth };
   const centerLarge = (value: string) => wrapNativeReceiptLine(value, largeWidth).map((line) => padNativeColumns(line, largeWidth, "center"));
-  const lines = ["\u001b@", "\u001b3\x18", "\u001bE\x01", "\u001d!\x11", "\u001ba\x01", ...centerLarge(shop), ...centerLarge(serviceLabel), "\u001d!\x00", "\u001ba\x00", divider];
+  const lines = ["\u001b@", "\u001b3\x18", "\u001bE\x01", "\u001d!\x11", "\u001ba\x01", ...centerLarge(shop), ...centerLarge(serviceLabel), "\u001d!\x00", "\u001ba\x00"];
+  if (isSelfOrder(order)) lines.push(...sellerProfileLines(sellerProfile).flatMap((entry) => wrapNativeReceiptLine(entry, width)));
+  lines.push(divider);
   const source = order.sourceLabel || ({ qr_remote: "遠端預約", qr: "現場掃碼", online: "線上點餐", wifi_local: "店內 Wi-Fi" } as Record<string, string>)[String(order.source || "")] || String(order.source || "");
   const isAdditionalOrder = Boolean(order.sourceLabel?.includes("追加") || order.isAdditionalOrder);
   const info = [
@@ -339,8 +341,8 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
     `單號：${visibleNumber}`,
     order.phone && order.phone !== "店內顧客" ? `聯絡電話：${order.phone}` : "",
     String(order.customerName || order.pickupName || order.name || "").trim() ? `取餐姓名：${String(order.customerName || order.pickupName || order.name).trim()}` : "",
-    order.invoiceNumber ? `發票號碼：${order.invoiceNumber}` : "",
-    order.carrierId ? `發票載具：${order.carrierId}` : "",
+    !isSelfOrder(order) && order.invoiceNumber ? `發票號碼：${order.invoiceNumber}` : "",
+    !isSelfOrder(order) && order.carrierId ? `發票載具：${order.carrierId}` : "",
     order.reprintFlag ? "【補印】" : "",
     isAdditionalOrder && !source.includes("追加") ? "【追加訂單】" : "",
   ].filter(Boolean);
@@ -366,12 +368,7 @@ function nativeReceiptText(order: RemoteOrder, printer: PrinterSettings, storeNa
     lines.push(...wrapNativeReceiptLine(`實收：${Math.round(Number(order.paidAmount) || 0)}`, width));
     lines.push(...wrapNativeReceiptLine(`找零：${Math.round(Number(order.changeAmount) || 0)}`, width));
   }
-  if (isSelfOrder(order)) {
-    if (order.invoiceNumber) lines.push(...wrapNativeReceiptLine(`發票號碼：${order.invoiceNumber}`, width));
-    if (order.carrierId) lines.push(...wrapNativeReceiptLine(`載具：${order.carrierId}`, width));
-    if (order.invoiceType === "company" && order.buyerTaxId) lines.push(...wrapNativeReceiptLine(`統編：${order.buyerTaxId}`, width));
-    if (order.invoiceType === "donation" && order.donationCode) lines.push(...wrapNativeReceiptLine(`愛心碼：${order.donationCode}`, width));
-  }
+  if (isSelfOrder(order)) lines.push(...receiptInvoiceLines(order).flatMap((entry) => wrapNativeReceiptLine(entry, width)));
   const note = cleanSelfOrderNote(order.note || "");
   if (note) lines.push("\u001d!\x01", ...wrapNativeReceiptLine(`備註：${note}`, width), "\u001d!\x00");
   if (printer.receiptFooter.trim()) lines.push(...wrapNativeReceiptLine(printer.receiptFooter.trim(), width));
@@ -464,6 +461,7 @@ export function receiptText(order: RemoteOrder, printer: PrinterSettings, storeN
     const totalRows = wrapReceiptLine(totalLabel, selfOrderColumns!.logicalWidth);
     lines.push(divider, "\u001d!\x11", ...totalRows, selfOrderReceiptCountRow(units, selfOrderColumns!), "\u001d!\x01", divider);
   } else lines.push(divider, "\u001d!\x01", "\u001bE\x01", ...statRows, "\u001bE\x00", "\u001d!\x01", divider);
+  if (isSelfOrder) lines.push(...receiptInvoiceLines(order).flatMap((entry) => wrapReceiptLine(entry, width)));
   if (note) {
     if (isSelfOrder) {
       const noteText = `備註：${note.trim()}`;
@@ -526,8 +524,48 @@ export function printerTarget(printer: PrinterSettings | LabelPrinterSettings, m
     ...(printer.connection === "usb" ? { usbDeviceId: printer.usbDeviceId } : {}) };
 }
 
+type SellerBusinessProfile = { sellerName: string; taxId: string; address: string; telephone: string };
+
 function isSelfOrder(order: RemoteOrder) {
-  return ["qr_remote", "qr", "online", "wifi_local"].includes(String(order.source || "")) && order.serviceMode !== "delivery";
+  return ["qr_remote", "qr", "online", "wifi_local", "staff_order", "quick_invoice"].includes(String(order.source || "")) && order.serviceMode !== "delivery";
+}
+
+function sellerProfileLines(profile?: SellerBusinessProfile) {
+  if (!profile) return [];
+  return [
+    profile.sellerName.trim() ? `營業人：${profile.sellerName.trim()}` : "",
+    profile.taxId.trim() ? `營業人統編：${profile.taxId.trim()}` : "",
+    profile.address.trim() ? `營業地址：${profile.address.trim()}` : "",
+    profile.telephone.trim() ? `營業電話：${profile.telephone.trim()}` : "",
+  ].filter(Boolean);
+}
+
+function receiptInvoiceDetails(order: RemoteOrder) {
+  if (order.invoiceStatus !== "issued") return { invoiceNumber: "", randomCode: "", carrier: "", taxId: "", donationCode: "", invoiceType: "", paperForm: "" };
+  const invoice = order.invoice as unknown as Record<string, unknown> | undefined;
+  const text = (value: unknown) => typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+  const invoiceType = String(order.invoiceType || "").trim();
+  return {
+    invoiceNumber: text(invoice?.invoiceNumber) || text(order.invoiceNumber),
+    randomCode: text(invoice?.randomCode) || text(invoice?.randomNumber),
+    carrier: invoiceType !== "company" && invoiceType !== "donation" && invoiceType !== "paper" ? text(order.carrierId) : "",
+    taxId: invoiceType === "company" ? text(order.buyerTaxId) : "",
+    donationCode: invoiceType === "donation" ? text(order.donationCode) : "",
+    invoiceType,
+    paperForm: invoiceType === "paper" ? "紙本發票" : "",
+  };
+}
+
+function receiptInvoiceLines(order: RemoteOrder) {
+  const details = receiptInvoiceDetails(order);
+  return [
+    details.invoiceNumber ? `發票號碼：${details.invoiceNumber}` : "",
+    details.randomCode ? `隨機碼：${details.randomCode}` : "",
+    details.carrier ? `載具：${details.carrier}` : "",
+    details.donationCode ? `愛心碼：${details.donationCode}` : "",
+    details.taxId ? `統編：${details.taxId}` : "",
+    details.paperForm ? `發票形式：${details.paperForm}` : "",
+  ].filter(Boolean);
 }
 
 function categoryMatches(item: RemoteOrder["items"][number], categoryIds: string[] = []) {
@@ -783,8 +821,9 @@ export async function printPrinterTemplateTest(profile: PrinterProfile, storeNam
   return results;
 }
 
-function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: PrinterSettings, test: boolean) {
+function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: PrinterSettings, test: boolean, sellerProfile?: SellerBusinessProfile) {
   const displayNumber = isSelfOrder(order) ? selfOrderDisplayNumber(order, test ? "001" : visibleOrderNumber(order)) : visibleOrderNumber(order);
+  const invoiceDetails = receiptInvoiceDetails(order);
   return {
     id: order.id,
     compactSelfOrder: isSelfOrder(order),
@@ -800,10 +839,17 @@ function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: P
       paymentStatus: order.paymentStatus || "unpaid",
       paidAmount: Number(order.paidAmount) || 0,
       changeAmount: Number(order.changeAmount) || 0,
-      invoiceNumber: String(order.invoice?.invoiceNumber || order.invoiceNumber || ""),
-      carrier: String(order.carrierId || ""),
-      taxId: String(order.buyerTaxId || ""),
-      donationCode: String(order.donationCode || ""),
+      invoiceNumber: invoiceDetails.invoiceNumber,
+      randomCode: invoiceDetails.randomCode,
+      carrier: invoiceDetails.carrier,
+      taxId: invoiceDetails.taxId,
+      donationCode: invoiceDetails.donationCode,
+      invoiceType: invoiceDetails.invoiceType,
+      paperForm: invoiceDetails.paperForm,
+      sellerName: sellerProfile?.sellerName.trim() || "",
+      sellerTaxId: sellerProfile?.taxId.trim() || "",
+      sellerAddress: sellerProfile?.address.trim() || "",
+      sellerTelephone: sellerProfile?.telephone.trim() || "",
     } : {}),
     note: cleanSelfOrderNote(order.note || ""),
     footerFreeText: printer.receiptFooter || "",
@@ -817,9 +863,10 @@ function receiptRasterDocument(order: RemoteOrder, storeName: string, printer: P
   };
 }
 
-export async function printInvoiceProof(order: RemoteOrder, settings: PrinterSettings, storeName: string) {
+export async function printInvoiceProof(order: RemoteOrder, settings: PrinterSettings, storeName: string, sellerProfile?: SellerBusinessProfile) {
   const invoice = order.invoice;
   if (!invoice || order.invoiceStatus !== "issued" || !["paper", "company"].includes(String(order.invoiceType))) return [];
+  const effectiveSellerProfile = order.sellerProfile || sellerProfile;
   const dedicated = settings.invoicePrinterMode === "dedicated";
   const selected = dedicated
     ? (settings.profiles || []).find((profile) => profile.enabled && profile.purpose === "invoice" && (!settings.invoicePrinterProfileId || profile.id === settings.invoicePrinterProfileId))
@@ -830,12 +877,17 @@ export async function printInvoiceProof(order: RemoteOrder, settings: PrinterSet
   if (invoice.provider !== "amego" && invoice.provider !== "ecpay") {
     return [{ id: `${order.id}-invoice-provider-unknown`, success: false, error: "發票記錄未標示已核實的加值中心，停止送印。" }];
   }
+  const configuredSellerTaxId = effectiveSellerProfile?.taxId.trim() || "";
+  const issuedSellerTaxId = String(invoice.sellerTaxId || "").trim();
+  if (configuredSellerTaxId && issuedSellerTaxId && configuredSellerTaxId !== issuedSellerTaxId) {
+    return [{ id: `${order.id}-invoice-seller-mismatch`, success: false, error: "一般設定的營業人統編與服務商已開立發票賣方統編不一致；未輸出證明聯，請核對加值中心憑證。" }];
+  }
   try {
     const rendered = invoice.provider === "ecpay"
       ? invoice.invoiceHtml
         ? await OrangePOSNative.renderEcpayInvoiceHtmlRaster(invoice.invoiceHtml, paperWidth)
         : { ok: false, error: invoice.printError || "ECPay 未回傳有效期一小時的官方 InvoiceHtml。" }
-      : await OrangePOSNative.renderEInvoiceCertificateRaster(invoice, storeName, paperWidth);
+      : await OrangePOSNative.renderEInvoiceCertificateRaster(invoice, effectiveSellerProfile?.sellerName.trim() || storeName, paperWidth);
     if (!rendered.ok || !rendered.payloadBase64) {
       return [{ id: `${order.id}-invoice-proof-render`, success: false, error: rendered.error || "服務商證明聯資料無法安全渲染。" }];
     }
@@ -961,13 +1013,14 @@ function nativeHoldText(document: Record<string, unknown>, paperWidth: number) {
   return lines.join("\n") + "\n";
 }
 
-export async function printOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, test = false, storeName = "橘點門市", kitchenStubCopies = false) {
+export async function printOrder(order: RemoteOrder, printer: PrinterSettings, copies = printer.copies, test = false, storeName = "橘點門市", kitchenStubCopies = false, sellerProfile?: SellerBusinessProfile) {
   const count = Math.max(0, Math.min(5, Math.floor(copies)));
   if (count === 0) return [];
+  const effectiveSellerProfile = order.sellerProfile || sellerProfile;
   const profile = printerTarget(printer, "receipt", printer.paperWidth);
   const kitchenStubPrefix = "\u001b@\u001ba\u0001\u001b!\x30\u001bE\x01【廚房／備餐存根聯】\u001bE\x00\u001b!\x00\n";
   if (order.serviceMode !== "delivery") {
-    const body = nativeReceiptText(order, printer, storeName, test);
+    const body = nativeReceiptText(order, printer, storeName, test, effectiveSellerProfile);
     if (await useNativeBig5(printer.printEngineMode, body)) {
       if (!kitchenStubCopies) {
         const jobs: { id: string; payload: string; profile: PrinterTarget }[] = [];
@@ -988,7 +1041,7 @@ export async function printOrder(order: RemoteOrder, printer: PrinterSettings, c
     }
 
     const results: Awaited<ReturnType<typeof printRasterBatch>> = [];
-    const document = receiptRasterDocument(order, storeName, printer, test);
+    const document = receiptRasterDocument(order, storeName, printer, test, effectiveSellerProfile);
     const rendered = await renderTemplateRasterPayload("receipt", document, profile, order.id, { paperWidthMm: printer.paperWidth });
     for (let copy = 1; copy <= count; copy++) {
       if (!rendered.ok || !rendered.payloadBase64) return [{ id: `${order.id}-receipt-raster`, success: false, error: `內容含非 Big5 字元，且光柵渲染失敗：${rendered.error || "未知錯誤"}` }];
@@ -1164,7 +1217,7 @@ async function printLabelProfile(order: RemoteOrder, profile: PrinterProfile, st
   return allResults;
 }
 
-export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "kitchen" | "callNumber" | "label", kitchenStubCopies = false) {
+export async function printConfiguredOrder(order: RemoteOrder, settings: PrinterSettings, storeName: string, receiptCopies?: number, only?: "receipt" | "kitchen" | "callNumber" | "label", kitchenStubCopies = false, sellerProfile?: SellerBusinessProfile) {
   const receiptResults: Awaited<ReturnType<typeof printOrder>> = [];
   const labelResults: Awaited<ReturnType<typeof printOrderLabels>> = [];
   const roleResults: Awaited<ReturnType<typeof printRawBatch>> = [];
@@ -1192,7 +1245,7 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
       return { receiptResults, labelResults, roleResults, allResults: [missing] };
     }
     const [receipt, labels] = await Promise.all([
-      only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName, kitchenStubCopies) : Promise.resolve([]),
+      only !== "label" ? printOrder(order, settings, receiptCopies ?? settings.copies, false, storeName, kitchenStubCopies, sellerProfile) : Promise.resolve([]),
       only !== "receipt" && settings.labelPrinter?.enabled ? printOrderLabels(order, settings.labelPrinter, storeName, labelItems) : Promise.resolve([]),
     ]);
     return { receiptResults: receipt, labelResults: labels, roleResults, allResults: [...receipt, ...labels] };
@@ -1209,7 +1262,7 @@ export async function printConfiguredOrder(order: RemoteOrder, settings: Printer
         printerName: profile.printerName, paperWidth: profile.paperWidth, autoCut: profile.autoCut,
         copies: receiptCopies ?? profile.copies, receiptHeader: profile.receiptHeader, receiptFooter: profile.receiptFooter,
       };
-      receiptResults.push(...await printOrder(order, target, receiptCopies ?? profile.copies, false, storeName, kitchenStubCopies));
+      receiptResults.push(...await printOrder(order, target, receiptCopies ?? profile.copies, false, storeName, kitchenStubCopies, sellerProfile));
     }
     if ((!only || only === "label") && (profile.purpose === "label" || profile.purpose === "both")) {
       const label: LabelPrinterSettings = {

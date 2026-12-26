@@ -20,6 +20,9 @@ internal object EInvoiceService {
   private const val TAG = "OrangePOSInvoice"
   private const val PREFS = "orangepos_remote_helper"
   private const val LEDGER = "invoice_issue_ledger"
+  private const val AUTO_SYNC_INTERVAL_MILLIS = 24L * 60L * 60L * 1000L
+  private const val LOW_TRACK_SYNC_INTERVAL_MILLIS = 60L * 60L * 1000L
+  private var automaticCheckScheduled = false
 
   private fun configForEnvironment(config: JSONObject, env: String): JSONObject {
     val active = JSONObject(config.toString())
@@ -120,6 +123,7 @@ internal object EInvoiceService {
       ledger.put(id, JSONObject().put("status", "issued").put("attempt", attempt).put("provider", provider).put("environment", env).put("invoice", invoice).put("issuedAt", Instant.now().toString())
         .put("source", order.optString("source")).put("sourceType", order.optString("sourceType")).put("sourceLabel", order.optString("sourceLabel")).put("serviceMode", order.optString("serviceMode")))
       if (!prefs.edit().putString(LEDGER, ledger.toString()).commit()) throw IllegalStateException("服務商可能已開票，但本機無法持久化發票 ledger；結果列為 unknown，禁止重送。")
+      scheduleReadOnlyCheck(context, force = true)
       JSONObject(order.toString()).put("invoiceStatus", "issued").put("invoice", invoice).put("invoiceNumber", invoiceNumber).put("invoiceIssueAttempt", attempt)
     } catch (e: ProviderRejected) {
       ledger.put(id, JSONObject().put("status", "rejected").put("attempt", attempt).put("provider", provider).put("environment", env).put("message", e.message ?: "服務商拒絕").put("updatedAt", Instant.now().toString()))
@@ -200,6 +204,7 @@ internal object EInvoiceService {
     config.put("${statusPrefix}InvoiceConnectionStatus", result.optString("status", "failed"))
       .put("${statusPrefix}InvoiceConnectionMessage", result.optString("message", ""))
       .put("${statusPrefix}InvoiceConnectionAt", checkedAt)
+      .put("${statusPrefix}InvoiceCheckPeriod", currentTaipeiPeriodKey())
       .put("${statusPrefix}InvoiceAutoNumberingStatus", result.optString("autoNumberingStatus", "not_verified"))
       .put("${statusPrefix}InvoiceTrackCount", result.optInt("trackCount", 0))
     if (provider == "amego" && result.optBoolean("ok")) {
@@ -224,6 +229,55 @@ internal object EInvoiceService {
     result.put("provider", provider).put("environment", env).put("checkedAt", checkedAt).put("settingsSaved", saved)
     if (!saved) result.put("message", result.optString("message") + "；本機狀態保存失敗，請重新整理後再查。")
     return result
+  }
+
+  /** Starts best-effort read-only checks off the caller thread; checkout never waits for a sync. */
+  @Synchronized
+  private fun scheduleReadOnlyCheck(context: Context, force: Boolean = false) {
+    if (automaticCheckScheduled) return
+    val appContext = context.applicationContext
+    val config = runCatching { LocalStore(appContext).engineerConfig() }.getOrNull() ?: return
+    if (!config.optBoolean("invoiceModuleEnabled", true) || !config.optBoolean("eInvoiceModuleEnabled", false)) return
+
+    val provider = config.optString("invoiceProvider", "amego")
+    if (provider !in setOf("amego", "ecpay")) return
+    val env = config.optString("invoiceEnvironment", "test")
+    val statusPrefix = invoiceStatusPrefix(provider, env)
+    val currentPeriod = currentTaipeiPeriodKey()
+    val priorPeriod = config.optString("${statusPrefix}InvoiceCheckPeriod")
+    val checkedAt = runCatching { Instant.parse(config.optString("${statusPrefix}InvoiceConnectionAt")) }.getOrNull()
+    val remaining = config.optInt(if (env == "test") "testInvoiceRemaining" else "invoiceRemaining", -1)
+    val lastCheckAge = checkedAt?.let { (System.currentTimeMillis() - it.toEpochMilli()).coerceAtLeast(0L) }
+    val checkIsDue = force || priorPeriod != currentPeriod || checkedAt == null ||
+      (lastCheckAge ?: Long.MAX_VALUE) >= AUTO_SYNC_INTERVAL_MILLIS ||
+      (remaining in 0..50 && (lastCheckAge ?: Long.MAX_VALUE) >= LOW_TRACK_SYNC_INTERVAL_MILLIS)
+    if (!checkIsDue) return
+
+    automaticCheckScheduled = true
+    val worker = Thread({
+      try {
+        // Settings may have changed since the foreground/issue event queued this work.
+        val latest = LocalStore(appContext).engineerConfig()
+        if (latest.optBoolean("invoiceModuleEnabled", true) && latest.optBoolean("eInvoiceModuleEnabled", false)) {
+          syncProvider(appContext)
+        }
+      } catch (error: Exception) {
+        Log.w(TAG, "Background read-only invoice check failed", error)
+      } finally {
+        synchronized(EInvoiceService) { automaticCheckScheduled = false }
+      }
+    }, "invoice-readonly-check").apply { isDaemon = true }
+    try {
+      worker.start()
+    } catch (error: Exception) {
+      automaticCheckScheduled = false
+      Log.w(TAG, "Could not schedule background read-only invoice check", error)
+    }
+  }
+
+  private fun currentTaipeiPeriodKey(): String {
+    val today = java.time.LocalDate.now(ZoneId.of("Asia/Taipei"))
+    return "${today.year}-${(today.monthValue - 1) / 2}"
   }
 
   private fun syncAmegoTracks(activeConfig: JSONObject, checkedAt: String): JSONObject {
@@ -346,7 +400,8 @@ internal object EInvoiceService {
     val month = today.monthValue
     val day = today.dayOfMonth
     val newOddPeriod = month % 2 == 1 && day in 1..7
-    return JSONObject().put("remaining", remaining).put("lowStock", remaining in 0..19).put("periodChangeReminder", newOddPeriod)
+    scheduleReadOnlyCheck(context)
+    return JSONObject().put("remaining", remaining).put("lowStock", remaining in 0..50).put("periodChangeReminder", newOddPeriod)
       .put("provider", provider).put("environment", env)
       .put("connectionStatus", config.optString("${statusPrefix}InvoiceConnectionStatus", "not_checked"))
       .put("connectionMessage", config.optString("${statusPrefix}InvoiceConnectionMessage", "尚未執行唯讀連線／字軌查詢。"))
@@ -373,9 +428,21 @@ internal object EInvoiceService {
     connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
     val status = connection.responseCode
     val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-    val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: throw IllegalStateException("empty_provider_response")
-    if (status !in 200..299) throw IllegalStateException("provider_http_$status")
-    return JSONObject(text)
+    val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.removePrefix("\uFEFF")?.trim()
+      ?: throw IllegalStateException("服務商沒有回傳內容；請檢查網路或稍後再試。")
+    if (status !in 200..299) {
+      val formatHint = if (text.startsWith("{")) "" else "；回覆不是 JSON（可能是網站錯誤頁或維護頁）"
+      throw IllegalStateException("服務商連線回覆 HTTP $status$formatHint；請稍後重試唯讀查詢。")
+    }
+    if (!text.startsWith("{")) {
+      val kind = if (text.startsWith("<") || text.contains("<html", ignoreCase = true)) "HTML 網頁" else "非 JSON 文字"
+      throw IllegalStateException("服務商回覆${kind}而不是 JSON；可能是網站錯誤頁或維護頁，請稍後再做唯讀查詢。")
+    }
+    return try {
+      JSONObject(text)
+    } catch (_: Exception) {
+      throw IllegalStateException("服務商回覆不是有效 JSON；可能是網站錯誤頁或維護頁，請稍後再做唯讀查詢。")
+    }
   }
   private fun encEcpay(data: JSONObject, c: JSONObject): String {
     val key = c.optString("ecpayHashKey").toByteArray(Charsets.UTF_8); val iv = c.optString("ecpayHashIV").toByteArray(Charsets.UTF_8)

@@ -32,6 +32,7 @@ import { createDefaultKitchenSmartSplitSettings, isKitchenSmartSplitCustomized, 
 const ENGINEER_PASSWORD = String.fromCharCode(56, 56, 57, 57, 54, 54, 56, 56);
 const SETUP_KEY = "orange-pos-engineer-setup-complete";
 const ENGINEER_MODULES_KEY = "orange-pos-engineer-panel-modules-v1";
+const STORE_PROFILE_KEY = "orange-pos-store-business-profile-v1";
 const DEFAULT_REDIRECT_SERVER_URL = "https://orangepos.orangepos-tw.workers.dev";
 const DEFAULT_CUSTOMER_QR_BASE_URL = "https://orangepos-tw.com";
 const WORKER_ORDER_STATUS_URL = `${DEFAULT_REDIRECT_SERVER_URL}/api/order-status`;
@@ -41,6 +42,7 @@ const APP_BUILD_TIME_TAIPEI = process.env.EXPO_PUBLIC_APP_BUILD_TIME_TAIPEI || "
 const DEFAULT_STORE_ID = "store01";
 type EngineerModuleKey = "single" | "dual" | "uber" | "foodpanda" | "printer" | "invoice" | "reconciliation" | "stealth";
 type EngineerModuleSelection = Record<EngineerModuleKey, boolean>;
+type StoreBusinessProfile = { sellerName: string; taxId: string; address: string; telephone: string };
 const DEFAULT_ENGINEER_MODULES: EngineerModuleSelection = { single: false, dual: true, uber: true, foodpanda: true, printer: true, invoice: true, reconciliation: true, stealth: true };
 const ENGINEER_MODULE_CARDS: { key: EngineerModuleKey; label: string; detail: string }[] = [
   { key: "single", label: "單機掃碼", detail: "Port 8080／Tunnel" },
@@ -104,6 +106,16 @@ function taipeiDate() {
 
 function orderNumber(id: string) {
   return id.slice(-3).toUpperCase();
+}
+
+function isValidTaiwanTaxId(value: string) {
+  if (!/^\d{8}$/.test(value)) return false;
+  const weights = [1, 2, 1, 2, 1, 2, 4, 1];
+  const sum = value.split("").reduce((total, digit, index) => {
+    const product = Number(digit) * weights[index];
+    return total + Math.floor(product / 10) + product % 10;
+  }, 0);
+  return sum % 10 === 0 || (value[6] === "7" && (sum + 1) % 10 === 0);
 }
 
 function visibleOrderNumber(order: RemoteOrder) { return order.ticketNumber || (order.serviceMode === "delivery" ? order.platformOrderId || orderNumber(order.id) : orderNumber(order.id)); }
@@ -198,6 +210,7 @@ export default function HomeScreen() {
   const [folderUri, setFolderUri] = useState("");
   const [backupFolderUri, setBackupFolderUri] = useState("");
   const [storeName, setStoreName] = useState("橘點門市");
+  const [storeBusinessProfile, setStoreBusinessProfile] = useState<StoreBusinessProfile>({ sellerName: "", taxId: "", address: "", telephone: "" });
   const [folderTest, setFolderTest] = useState("");
   const [backupStatus, setBackupStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -300,7 +313,7 @@ export default function HomeScreen() {
           void (async () => {
             try {
               const nativeBridge = await loadNativeBridge();
-              const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", Math.max(1, activePrinter.copies));
+              const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", Math.max(1, activePrinter.copies), undefined, false, storeBusinessProfile);
               const failed = results.allResults.find((item) => !item.success);
               if (!failed) await nativeBridge.markReprintPrintSubmitted(order.id);
               else await keepForReprint(order, activePrinter, storeNameRef.current || "橘點門市", failed.error || "啟動後補印傳輸失敗");
@@ -335,7 +348,7 @@ export default function HomeScreen() {
                 if (orderSoundEnabledRef.current) await nativeBridge.previewOrderSound(orderSoundRef.current);
                 const singleLocalAutoReceipt = !dualMode && !order.reprintFlag && order.serviceMode !== "delivery" && order.source !== "uber" && order.source !== "foodpanda";
                 const copyCount = singleLocalAutoReceipt ? receiptCopiesFromConfig(tunnelConfig.receiptCopies) : order.reprintFlag ? Math.max(1, activePrinter.copies) : activePrinter.copies;
-                const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", copyCount, undefined, singleLocalAutoReceipt);
+                const results = await printConfiguredOrder(order, activePrinter, storeNameRef.current || "橘點門市", copyCount, undefined, singleLocalAutoReceipt, storeBusinessProfile);
                 const receiptResult = results.receiptResults;
                 const labelResult = results.labelResults;
                 const failed = results.allResults.find((item) => !item.success);
@@ -627,6 +640,13 @@ export default function HomeScreen() {
 
           const isConfigured = (await storageModule.default.getItem(SETUP_KEY)) === "yes";
           const saved = await native.getEngineerConfig();
+          try {
+            const rawProfile = await storageModule.default.getItem(STORE_PROFILE_KEY);
+            if (rawProfile) {
+              const restoredProfile = JSON.parse(rawProfile) as Partial<StoreBusinessProfile>;
+              setStoreBusinessProfile({ sellerName: String(restoredProfile.sellerName || ""), taxId: String(restoredProfile.taxId || ""), address: String(restoredProfile.address || ""), telephone: String(restoredProfile.telephone || "") });
+            }
+          } catch (profileError) { console.warn("Could not restore local store business profile", profileError); }
           if (cancelled) return;
           const savedReceiptCopies = receiptCopiesFromConfig(saved.receiptCopies);
           const restoredModuleSelection = engineerModuleSelectionFromConfig(saved);
@@ -1120,7 +1140,7 @@ export default function HomeScreen() {
         await refresh();
         return;
       }
-      const results = await printConfiguredOrder(order, printerSettings, storeName || "橘點門市", printerSettings.copies);
+      const results = await printConfiguredOrder(order, printerSettings, storeName || "橘點門市", printerSettings.copies, undefined, false, storeBusinessProfile);
       const failed = results.allResults.find((item) => !item.success);
       if (failed) await keepForReprint(order, printerSettings, storeName || "橘點門市", failed.error || "手動接單後列印失敗");
       if (!failed && order.serviceMode === "delivery" && results.receiptResults.length > 0) {
@@ -1177,6 +1197,21 @@ export default function HomeScreen() {
     return true;
   };
 
+  const saveStoreBusinessProfile = async () => {
+    if (storeBusinessProfile.taxId && !isValidTaiwanTaxId(storeBusinessProfile.taxId)) throw new Error("統一編號需為通過檢核的 8 碼台灣統一編號。");
+    const normalizedStoreName = storeName.trim() || "橘點門市";
+    const native = await loadNativeBridge();
+    const current = await native.getEngineerConfig();
+    const result = await native.saveEngineerConfig({ ...current, storeName: normalizedStoreName });
+    if (!result.saved) throw new Error("門市名稱未能保存");
+    const storage = (await import("@react-native-async-storage/async-storage")).default;
+    await storage.setItem(STORE_PROFILE_KEY, JSON.stringify(storeBusinessProfile));
+    setStoreName(normalizedStoreName);
+    setConfig((currentConfig) => ({ ...currentConfig, storeName: normalizedStoreName }));
+    storeNameRef.current = normalizedStoreName;
+    return true;
+  };
+
   const retryPendingPrintQueue = () => {
     if (!printerModuleEnabledRef.current) {
       Alert.alert("印表機模組已停用", "請先在工程師面板啟用「出單機／標籤機」，再執行補印。");
@@ -1192,7 +1227,7 @@ export default function HomeScreen() {
             if (operationMode === "dual" && entry.order.serviceMode !== "delivery" && entry.order.source !== "uber" && entry.order.source !== "foodpanda") {
               const remaining = await removeQueuedPrint(entry.id); setPendingPrintQueue(remaining); queueAlertCountRef.current = remaining.length; continue;
             }
-            const results = await printConfiguredOrder(entry.order, entry.printer, entry.storeName, entry.printer.copies);
+            const results = await printConfiguredOrder(entry.order, entry.printer, entry.storeName, entry.printer.copies, undefined, false, storeBusinessProfile);
             const failed = results.allResults.find((result) => !result.success);
             if (failed) {
               setPrinterStatus(`補印佇列暫停：${failed.error || entry.reason}。已完成項目已移除，失敗項仍保留。`);
@@ -1262,12 +1297,15 @@ export default function HomeScreen() {
         setPrinterStatus(status);
         return;
       }
-      const result = await printConfiguredOrder(sourceOrder, printerSettings, storeName || "橘點門市", 1, kind);
+      const result = await printConfiguredOrder(sourceOrder, printerSettings, storeName || "橘點門市", 1, kind, false, storeBusinessProfile);
       const failed = result.allResults.find((item) => !item.success);
       if (failed) await keepForReprint(sourceOrder, printerSettings, storeName || "橘點門市", failed.error || "歷史補印傳輸失敗");
       const names = { receipt: "收據", kitchen: "廚房單", callNumber: "叫號單", label: "商品標籤" };
-      setPrinterStatus(failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${names[kind]}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : kind === "label" ? "此單沒有啟用標籤的商品，沒有可列印的標籤。" : `沒有可送印的${names[kind]}，請確認已啟用對應出單機與商品分類。`);
+      const noEligibleLabelItems = kind === "label" && result.allResults.length === 0 && !failed;
+      const status = failed ? `補印失敗：${failed.error || "傳輸失敗"}` : result.allResults.length ? `${names[kind]}補印資料已送出（牌號 ${visibleOrderNumber(order)}）；請確認實際出紙。` : kind === "label" ? "此單沒有啟用標籤的商品，沒有可列印的標籤。" : `沒有可送印的${names[kind]}，請確認已啟用對應出單機與商品分類。`;
+      setPrinterStatus(status);
       if (failed) Alert.alert("補印失敗", failed.error || "印表機傳輸失敗");
+      else if (noEligibleLabelItems) Alert.alert("沒有可列印的標籤", status);
     } catch (error) { Alert.alert("補印失敗", errorText(error)); }
   };
 
@@ -1281,50 +1319,82 @@ export default function HomeScreen() {
     { text: "收據", onPress: () => void performReprint(order, "receipt") },
     { text: "廚房單", onPress: () => void performReprint(order, "kitchen") },
     { text: "叫號單", onPress: () => void performReprint(order, "callNumber") },
-    { text: "商品標籤", onPress: () => void performReprint(order, "label") },
+    { text: "標籤", onPress: () => void performReprint(order, "label") },
     ]);
   };
 
   const reverseCheckout = (order: RemoteOrder) => {
+    const platformDelivery = order.serviceMode === "delivery" && /uber|food\s*panda|delivery\s*hero/i.test(`${order.source || ""} ${order.sourceType || ""} ${order.sourceLabel || ""}`);
+    if (platformDelivery) {
+      Alert.alert("外送平台訂單受保護", "此訂單由外送平台管理；請勿在小助手反結帳或作廢平台發票。請使用平台原生流程處理。 ");
+      return;
+    }
     const extended = order as RemoteOrder & { invoiceNo?: string; invoice?: { invoiceNumber?: string } };
     const invoiceNumber = String(order.invoiceNumber || extended.invoiceNo || extended.invoice?.invoiceNumber || "").trim();
-    const invoicePrompt = invoiceNumber ? `\n\n此單有電子發票 ${invoiceNumber}，確認後會呼叫既有 ECPay／AMEGO 作廢接口。` : "\n\n若此單已開立電子發票，系統會依本機發票 ledger 呼叫既有作廢接口。";
+    const invoiceStatus = String(order.invoiceStatus || "");
+    const safeNoInvoiceStatuses = ["not_issued", "rejected", "disabled", "skipped", "skipped_platform_managed"];
+    const knownNoInvoice = !invoiceNumber && (safeNoInvoiceStatuses.includes(invoiceStatus) || (!invoiceStatus && config.eInvoiceModuleEnabled !== true));
+    if (!invoiceNumber && !knownNoInvoice) {
+      Alert.alert("無法安全反結帳", "此單沒有可核對的發票號碼，且本機發票狀態不明。為避免誤呼叫作廢服務或錯誤回滾營收，請先向發票服務商核對；目前沒有只清除付款狀態的前端原生 API。 ");
+      return;
+    }
+    const invoicePrompt = invoiceNumber ? `\n\n將先向服務商作廢發票 ${invoiceNumber}；只有確認作廢成功後才會取消訂單並回滾有效營收。若服務商未確認，訂單付款與營收維持不變。` : "\n\n此單無發票號碼且狀態已確認未開票／拒絕／未啟用；不會呼叫供應商作廢 API，成功清除付款狀態後才取消訂單。";
     Alert.alert("確認反結帳？", `訂單 ${visibleOrderNumber(order)} 將標記為已作廢、從有效營收與單數排除，並通知廚房停止製作。${invoicePrompt}`, [
       { text: "返回", style: "cancel" },
       { text: "確認反結帳", style: "destructive", onPress: () => void (async () => {
         try {
-          const result = await (await loadNativeBridge()).setOrderStatus(order.id, "cancelled");
-          if (!result.ok) throw new Error(result.error || "訂單狀態更新失敗");
+          const native = await loadNativeBridge();
+          const reopened = await native.reopenPaidOrder(order.id, "反結帳前安全處理");
+          if (!reopened.ok) throw new Error(reopened.error || "發票作廢未確認；付款與營收未變更。");
+          const result = await native.setOrderStatus(order.id, "cancelled");
+          if (!result.ok) throw new Error(result.error || "付款狀態已清除，但訂單取消未完成；請重新整理並核對訂單。");
+          if (result.invoiceVoid?.ok === false) throw new Error(result.invoiceVoid.error || "訂單取消後發票狀態未確認；請先向服務商查詢，並依規定人工開立折讓單。");
           const noticeResults = await printVoidKitchenNotification(order, printerSettings, storeName || "橘點門市");
           const printFailure = noticeResults.find((item) => !item.success);
           await refresh();
-          const invoiceVoid = result.invoiceVoid;
-          const invoiceVoidFailed = invoiceVoid?.ok === false || ["void_unknown", "void_failed"].includes(String(invoiceVoid?.invoiceStatus || ""));
-          if (invoiceVoidFailed) {
-            Alert.alert("訂單已作廢；發票作廢未確認", `${invoiceVoid?.error || "供應商未確認作廢結果。"}\n請勿盲目重送，請向電子發票平台查詢，並由人工開立折讓單。`);
-          } else if (printFailure) {
+          if (printFailure) {
             Alert.alert("訂單已反結帳", `營收與有效單數已排除。廚房作廢通知列印失敗：${printFailure.error || "傳輸失敗"}`);
           } else if (!noticeResults.length) {
             Alert.alert("訂單已反結帳", "營收與有效單數已排除；未找到已啟用且有對應商品的廚房出單機，請立即口頭通知廚房。 ");
           } else {
-            Alert.alert("反結帳完成", invoiceVoid?.invoiceStatus === "voided" ? "訂單已作廢，營收與有效單數已排除，發票已作廢，廚房作廢通知已送出。" : "訂單已作廢，營收與有效單數已排除，廚房作廢通知已送出。請確認實際出紙。");
+            Alert.alert("反結帳完成", invoiceNumber ? "發票已確認作廢，訂單已取消並從有效營收與單數排除；廚房作廢通知已送出。請確認實際出紙。" : "訂單已取消並從有效營收與單數排除；廚房作廢通知已送出。請確認實際出紙。");
           }
-        } catch (error) { Alert.alert("反結帳失敗", errorText(error)); }
+        } catch (error) {
+          const detail = errorText(error);
+          Alert.alert("反結帳未完成", invoiceNumber ? `${detail}\n未確認服務商作廢前，付款狀態與營收不應回滾；請先向服務商查詢，必要時依規定人工開立折讓單。` : detail);
+        }
       })() },
     ]);
   };
 
   const reopenPaidCheckout = (order: RemoteOrder) => {
     const invoiceNumber = String(order.invoiceNumber || order.invoice?.invoiceNumber || "").trim();
-    Alert.alert("作廢發票並重開收款？", `訂單 ${visibleOrderNumber(order)} 將先呼叫電子發票作廢，再恢復為未收款。${invoiceNumber ? `\n發票號碼：${invoiceNumber}` : "\n若有已開立發票，系統會先向服務商確認作廢。"}`, [
+    const invoiceStatus = String(order.invoiceStatus || "");
+    const safeNoInvoiceStatuses = ["not_issued", "rejected", "disabled", "skipped", "skipped_platform_managed"];
+    const knownNoInvoice = !invoiceNumber && (safeNoInvoiceStatuses.includes(invoiceStatus) || (!invoiceStatus && config.eInvoiceModuleEnabled !== true));
+    if (!invoiceNumber && !knownNoInvoice) {
+      Alert.alert("無法安全重開", "此單沒有可核對的發票號碼，且發票狀態不明。請先向服務商核對；目前不會清除付款或呼叫作廢服務。 ");
+      return;
+    }
+    const safeRejectedRetry = !invoiceNumber && invoiceStatus === "rejected";
+    const title = safeRejectedRetry ? "重新開立發票？" : "作廢發票並重開收款？";
+    const details = safeRejectedRetry
+      ? "服務商明確拒絕且本機沒有發票號碼；不呼叫作廢 API。將依既有安全流程重開收款後重新嘗試開票。請再次輸入原已收款金額，不要重複收取。"
+      : `訂單 ${visibleOrderNumber(order)} 將先呼叫電子發票作廢，再恢復為未收款。${invoiceNumber ? `\n發票號碼：${invoiceNumber}` : "\n此單狀態已確認未開票；不會呼叫供應商作廢 API。"}`;
+    Alert.alert(title, details, [
       { text: "取消", style: "cancel" },
-      { text: "確認作廢並重開", style: "destructive", onPress: () => void (async () => {
+      { text: safeRejectedRetry ? "重新開立發票" : "確認並重開收款", style: "destructive", onPress: () => void (async () => {
         try {
           const result = await (await loadNativeBridge()).reopenPaidOrder(order.id, "收款作廢後重開");
-          if (!result.ok) throw new Error(result.error || "發票作廢未確認，付款狀態未重開");
+          if (!result.ok) throw new Error(result.error || (invoiceNumber ? "發票作廢未確認，付款狀態未重開" : "付款狀態未重開"));
           await refresh();
-          Alert.alert("已恢復未收款", result.invoiceVoid?.invoiceStatus === "voided" ? "發票已作廢，訂單已恢復未收款，可重新收款開票。" : "未發現已開立發票，訂單已恢復未收款，可重新收款。請確認訂單狀態。 ");
-        } catch (error) { Alert.alert("重開失敗", errorText(error)); }
+          setCheckoutOrder(result.order || order);
+          if (safeRejectedRetry) Alert.alert("可安全重新嘗試開票", "請在結帳視窗確認原收款金額；不要再次向顧客收款。確認後使用既有安全重試流程。");
+          else Alert.alert("已恢復未收款", result.invoiceVoid?.invoiceStatus === "voided" ? "發票已作廢，訂單已恢復未收款，可依需要重新收款開票。" : "此單未呼叫供應商作廢 API；訂單已恢復未收款。請確認訂單狀態。 ");
+        } catch (error) {
+          const detail = errorText(error);
+          Alert.alert("重開失敗", invoiceNumber ? `${detail}\n未確認作廢前請勿再次重試；請先向服務商查詢，必要時依規定人工開立折讓單。` : detail);
+        }
       })() },
     ]);
   };
@@ -1332,25 +1402,35 @@ export default function HomeScreen() {
   const settleCheckout = async (payment: Record<string, unknown>) => {
     if (!checkoutOrder) throw new Error("找不到目前要結帳的訂單。");
     const orderId = checkoutOrder.id;
-    const result = await (await loadNativeBridge()).settleOrder(orderId, payment);
+    const result = await (await loadNativeBridge()).settleOrder(orderId, { ...payment, sellerProfile: storeBusinessProfile });
     if (!result.ok || !result.order) throw new Error(result.error || "收款保存失敗");
     setOrders((current) => current.map((order) => order.id === orderId ? result.order! : order));
     setCheckoutOrder(null);
     await refresh();
     const invoiceStatus = result.order.invoiceStatus;
     const persistenceWarning = result.warning ? `\n\n${result.warning}` : "";
+    if (invoiceStatus === "issued") void refreshHomeInvoiceQuota();
     if (["unknown", "rejected", "disabled"].includes(String(invoiceStatus || ""))) {
-      Alert.alert("收款已保存；發票需處理", `${invoiceStatus === "unknown" ? "開票結果不明，請先向服務商查詢，不要盲目重送。" : invoiceStatus === "rejected" ? "服務商拒絕開票，請確認資料或依規定人工處理。" : "發票憑證尚未完整設定，未呼叫服務商。"}\n${result.order.invoiceError || ""}${persistenceWarning}`);
+      const reason = String(result.order.invoiceError || "供應商未提供原因。");
+      Alert.alert(invoiceStatus === "rejected" ? "收款已保存；開票失敗" : invoiceStatus === "unknown" ? "收款已保存；開票結果不明" : "收款已保存；未開立發票",
+        `${invoiceStatus === "unknown" ? `開票結果不明：${reason}\n請先向服務商查詢，不要盲目重送。` : invoiceStatus === "rejected" ? `開票失敗：${reason}\n收款已保存；請確認資料或依規定人工處理。` : `開票未執行：${reason}`}\n若確有已開立發票，請先核對服務商紀錄；不得僅憑本機錯誤訊息重送。${persistenceWarning}`);
     } else if (invoiceStatus === "issued") {
       const issuedInvoiceNumber = result.order.invoice?.invoiceNumber || result.order.invoiceNumber || "";
-      if (["paper", "company"].includes(String(result.order.invoiceType))) {
-        const results = await printInvoiceProof(result.order, printerSettingsRef.current, storeNameRef.current || "橘點門市");
-        const failed = results.find((item) => !item.success);
-        Alert.alert(failed ? "發票已開立；證明聯列印未完成" : "收款、開票與證明聯已送印",
-          failed ? `發票 ${issuedInvoiceNumber} 已開立，請勿重複開票。列印問題：${failed.error || "未完成"}${persistenceWarning}` : `發票 ${issuedInvoiceNumber} 已開立；證明聯已送至${printerSettingsRef.current.invoicePrinterMode === "dedicated" ? "專用發票印表機" : "主收據印表機"}。請確認實際出紙。${persistenceWarning}`);
-      } else {
-        Alert.alert("收款與開票完成", `發票 ${issuedInvoiceNumber} 已開立；載具／捐贈發票不列印紙本證明聯。${persistenceWarning}`);
-      }
+      const randomCode = result.order.invoice?.randomCode || "";
+      const ownOrder = result.order.serviceMode !== "delivery" && ["qr_remote", "qr", "online", "wifi_local", "staff_order", "quick_invoice"].includes(String(result.order.source || ""));
+      const receiptResults = ownOrder
+        ? (await printConfiguredOrder(result.order, printerSettingsRef.current, storeNameRef.current || "橘點門市", 1, "receipt", false, storeBusinessProfile)).receiptResults
+        : [];
+      const proofResults = ["paper", "company"].includes(String(result.order.invoiceType))
+        ? await printInvoiceProof(result.order, printerSettingsRef.current, storeNameRef.current || "橘點門市", storeBusinessProfile)
+        : [];
+      const failed = [...receiptResults, ...proofResults].find((item) => !item.success);
+      const formMessage = ["paper", "company"].includes(String(result.order.invoiceType))
+        ? `證明聯已送至${printerSettingsRef.current.invoicePrinterMode === "dedicated" ? "專用發票印表機" : "主收據印表機"}`
+        : "載具／捐贈發票不列印紙本證明聯";
+      Alert.alert(failed ? "發票已開立；列印未完成" : "收款與開票完成",
+        failed ? `發票 ${issuedInvoiceNumber} 已開立${randomCode ? `，隨機碼 ${randomCode}` : ""}，請勿重複開票。列印問題：${failed.error || "未完成"}${persistenceWarning}`
+          : `發票 ${issuedInvoiceNumber} 已開立${randomCode ? `，隨機碼 ${randomCode}` : ""}；${ownOrder ? "自有收據已送印；" : ""}${formMessage}。請確認實際出紙。${persistenceWarning}`);
     } else {
       Alert.alert("收款已保存", `實收 ${money(Number(result.order.paidAmount) || 0)}，找零 ${money(Number(result.order.changeAmount) || 0)}。${config.eInvoiceModuleEnabled === true ? "" : "電子發票模組未啟用，本次未呼叫開票服務。"}${persistenceWarning}`);
     }
@@ -1415,22 +1495,23 @@ export default function HomeScreen() {
     } finally { setDailyReportBusy(false); }
   };
 
-  const handlePaidOrderCreated = async (order: RemoteOrder) => {
+  const handlePaidOrderCreated = async (order: RemoteOrder, openCheckoutImmediately = false) => {
     setShowStaffOrder(false);
     setShowQuickInvoice(false);
+    if (openCheckoutImmediately) setCheckoutOrder(order);
     knownOrderIds.current.add(order.id);
     autoPrintedOrderIds.current.add(order.id);
     setOrders((current) => [order, ...current.filter((entry) => entry.id !== order.id)]);
     try {
-      const result = await printConfiguredOrder(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", Math.max(1, printerSettingsRef.current.copies));
+      const result = await printConfiguredOrder(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", Math.max(1, printerSettingsRef.current.copies), undefined, false, storeBusinessProfile);
       const failed = result.allResults.find((entry) => !entry.success);
       if (failed) {
         await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", failed.error || "店員代點單列印失敗");
         setPrinterStatus(`本機訂單已保存；列印未完成：${failed.error || "請檢查印表機"}`);
-        Alert.alert("訂單已保存，列印未完成", `${failed.error || "請檢查印表機設定"}\n訂單仍保存在本機，可稍後補印。`);
+        if (!openCheckoutImmediately) Alert.alert("訂單已保存，列印未完成", `${failed.error || "請檢查印表機設定"}\n訂單仍保存在本機，可稍後補印。`);
       } else {
         setPrinterStatus(`✅ ${order.sourceLabel || "本機訂單"} #${visibleOrderNumber(order)} 已保存並送往收據／廚房／標籤列印路由；仍請確認實際出紙。`);
-        Alert.alert("本機訂單已建立", `單號 ${visibleOrderNumber(order)}；狀態：未收款。列印資料已送出，請確認實際出紙。`);
+        if (!openCheckoutImmediately) Alert.alert("本機訂單已建立", `單號 ${visibleOrderNumber(order)}；狀態：未收款。列印資料已送出，請確認實際出紙。`);
       }
     } catch (error) {
       await keepForReprint(order, printerSettingsRef.current, storeNameRef.current || "橘點門市", errorText(error));
@@ -1438,7 +1519,7 @@ export default function HomeScreen() {
       Alert.alert("本機訂單已保存，列印錯誤", errorText(error));
     }
     await refresh();
-    setCheckoutOrder(order);
+    if (openCheckoutImmediately) setCheckoutOrder(order);
   };
 
   const saveDeliveryRates = async () => {
@@ -1616,7 +1697,7 @@ export default function HomeScreen() {
   const engineerModalProps = {
     visible: showEngineerPanel,
     onClose: () => setShowEngineerPanel(false),
-    storeName, setStoreName, token: cloudflareToken, setToken: setCloudflareToken,
+    token: cloudflareToken, setToken: setCloudflareToken,
     publicUrl, setPublicUrl, redirectServerUrl, setRedirectServerUrl, storeId, setStoreId,
     operationMode, setOperationMode,
     onOpenAccessibility: () => void openSystemSetting("accessibility"), onOpenRestrictedSettings: () => void openSystemSetting("restricted"), onOpenBatterySettings: () => void openSystemSetting("battery"),
@@ -1661,6 +1742,7 @@ export default function HomeScreen() {
   const smartSplitStatus = isKitchenSmartSplitCustomized(kitchenSmartSplit) ? "已設定" : "預設全出";
   const generalSettingsModalProps = {
     visible: showGeneralSettings, onClose: () => setShowGeneralSettings(false),
+    storeName, setStoreName, storeBusinessProfile, setStoreBusinessProfile, onSaveStoreBusinessProfile: saveStoreBusinessProfile,
     autoAcceptOrders, setAutoAcceptOrders: changeAutoAcceptMode,
     printerSettings, setPrinterSettings, receiptCopies, setReceiptCopies,
     receiptDevices, labelDevices, receiptPrinterStatus, labelPrinterStatus,
@@ -1793,7 +1875,7 @@ export default function HomeScreen() {
         <View style={styles.modalShade}><View style={styles.modalCard}><Text style={styles.modalTitle}>工程師驗證</Text><Text style={styles.modalText}>請輸入工程師密碼以繼續。</Text><TextInput value={engineerPassword} onChangeText={setEngineerPassword} secureTextEntry keyboardType="number-pad" style={styles.input} placeholder="工程師密碼" /><View style={styles.modalActions}><Pressable style={styles.secondaryButton} onPress={() => setShowEngineerAuth(false)}><Text style={styles.secondaryText}>取消</Text></Pressable><Pressable style={styles.primaryCompact} onPress={authorizeEngineer}><Text style={styles.primaryButtonText}>驗證</Text></Pressable></View></View></View>
       </Modal>
       <EngineerModal {...engineerModalProps} />
-      <StaffOrderModal visible={showStaffOrder && config.staffOrderModuleEnabled === true} onClose={() => setShowStaffOrder(false)} onCreated={(order) => void handlePaidOrderCreated(order)} />
+      <StaffOrderModal visible={showStaffOrder && config.staffOrderModuleEnabled === true} onClose={() => setShowStaffOrder(false)} onCreated={(order) => void handlePaidOrderCreated(order, true)} />
       <QuickInvoiceModal visible={showQuickInvoice && config.quickInvoiceModuleEnabled === true} onClose={() => setShowQuickInvoice(false)} onCreated={(order) => void handlePaidOrderCreated(order)} />
       <CheckoutModal visible={checkoutOrder !== null} order={checkoutOrder} onClose={() => setCheckoutOrder(null)} invoiceEnabled={config.eInvoiceModuleEnabled === true && config.invoiceModuleEnabled !== false} invoiceProvider={config.invoiceProvider || "amego"} onPaid={settleCheckout} />
       <DeliveryReportModal {...deliveryReportModalProps} />
@@ -1969,7 +2051,8 @@ function HistoryOrder(props: {
       })}</View>
       <View style={extraStyles.historyTotalRow}><Text style={extraStyles.historyTotalLabel}>合計</Text><Text style={extraStyles.historyTotalValue}>{money(order.total)}</Text></View>
       <Text style={[styles.historyStatus, cancelled ? extraStyles.cancelledStatus : ready ? styles.readyStatus : pending ? extraStyles.pendingStatus : styles.preparingStatus]}>{cancelled ? "已反結帳（已作廢）" : ready ? "綠燈可取餐" : pending ? "待確認・尚未列印" : "製作中・已接單"}　{paid ? `已收款 ${money(Number(order.paidAmount) || 0)}・找零 ${money(Number(order.changeAmount) || 0)}` : "尚未收款"}</Text>
-      {!platformDelivery ? (order.invoiceStatus === "voided" ? <Text style={extraStyles.cancelledStatus}>發票已作廢</Text> : order.invoiceError ? <Text style={extraStyles.cancelledStatus}>發票作廢未確認：{order.invoiceError}</Text> : null) : null}
+      {!platformDelivery ? (order.invoiceStatus === "voided" ? <Text style={extraStyles.cancelledStatus}>發票已作廢</Text> : order.invoiceError ? <Text style={extraStyles.cancelledStatus}>{order.invoiceStatus === "rejected" ? `開票失敗：${order.invoiceError}` : ["void_unknown", "void_failed"].includes(String(order.invoiceStatus || "")) ? `發票作廢未確認：${order.invoiceError}` : `發票處理需確認：${order.invoiceError}`}</Text> : null) : null}
+      {!platformDelivery && order.invoiceStatus === "issued" ? <Text style={styles.helpText}>電子發票：{order.invoice?.invoiceNumber || order.invoiceNumber || "已開立"}　隨機碼 {order.invoice?.randomCode || "未回傳"}</Text> : null}
       {pending ? <View style={extraStyles.pendingActions}>
         <Pressable accessibilityRole="button" style={extraStyles.acceptPendingButton} onPress={props.onAccept}><Text style={extraStyles.acceptPendingText}>確認接單並出單</Text></Pressable>
         <Pressable accessibilityRole="button" style={extraStyles.rejectPendingButton} onPress={props.onReject}><Text style={extraStyles.rejectPendingText}>拒絕／取消</Text></Pressable>
@@ -1979,9 +2062,9 @@ function HistoryOrder(props: {
         {!cancelled ? <Pressable style={extraStyles.orderActionSecondary} onPress={props.onReprint}><Text style={extraStyles.orderActionText}>補單</Text></Pressable> : null}
         {!cancelled ? <Pressable accessibilityRole="button" style={extraStyles.orderActionDanger} onPress={props.onReverse}><Text style={extraStyles.orderActionDangerText}>反結帳</Text></Pressable> : null}
       </View> : null}
-      {!cancelled && !pending && (props.singleMode || order.source === "staff-app" || order.source === "quick-invoice-app") ? <View style={extraStyles.orderActionRow}>
+      {!cancelled && !pending && !platformDelivery ? <View style={extraStyles.orderActionRow}>
         {!paid ? <Pressable accessibilityRole="button" style={extraStyles.orderActionPrimary} onPress={props.onCheckout}><Text style={extraStyles.orderActionPrimaryText}>收款結帳</Text></Pressable> : null}
-        {paid ? <Pressable accessibilityRole="button" style={extraStyles.orderActionDanger} onPress={props.onReopen}><Text style={extraStyles.orderActionDangerText}>作廢發票／重開</Text></Pressable> : null}
+        {paid ? <Pressable accessibilityRole="button" style={extraStyles.orderActionDanger} onPress={props.onReopen}><Text style={extraStyles.orderActionDangerText}>{order.invoiceStatus === "rejected" && !order.invoiceNumber && !order.invoice?.invoiceNumber ? "重新開立發票" : "作廢發票／重開"}</Text></Pressable> : null}
       </View> : null}
     </View>
   </View>;
@@ -2033,7 +2116,7 @@ function DeliveryReportModal(props: {
 }
 
 function EngineerModal(props: {
-  visible: boolean; onClose: () => void; storeName: string; setStoreName: (v: string) => void; token: string; setToken: (v: string) => void;
+  visible: boolean; onClose: () => void; token: string; setToken: (v: string) => void;
   publicUrl: string; setPublicUrl: (v: string) => void; redirectServerUrl: string; setRedirectServerUrl: (v: string) => void;
   panelModules: EngineerModuleSelection; onTogglePanelModule: (key: EngineerModuleKey) => void;
   onOpenAccessibility: () => void; onOpenRestrictedSettings: () => void; onOpenBatterySettings: () => void;
@@ -2235,11 +2318,10 @@ function EngineerModal(props: {
           })}
           <Text style={styles.helpText}>總部心跳如有回傳 enabledModules，會同步更新對應模組授權；未回傳的欄位會保留本機目前設定。</Text>
         </SettingsAccordionSection>
-        <SettingsAccordionSection onConfirm={props.onSaveSection} title="門市基本資訊" summary="門市名稱、總部轉址與分店代號">
-          <Text style={styles.label}>門市名稱</Text><TextInput style={styles.input} value={props.storeName} onChangeText={props.setStoreName} placeholder="例如：橘點台北店" />
+        <SettingsAccordionSection onConfirm={props.onSaveSection} title="🔒 工程師專用總部轉址設定" summary="固定總部轉址伺服器網址及分店 Store ID（工程師密碼保護）">
         <Text style={styles.label}>總部固定轉址伺服器網址</Text><TextInput style={styles.input} value={props.redirectServerUrl} onChangeText={props.setRedirectServerUrl} autoCapitalize="none" keyboardType="url" placeholder={DEFAULT_REDIRECT_SERVER_URL} />
         <Text style={styles.label}>分店代號（Store ID）</Text><TextInput style={styles.input} value={props.storeId} onChangeText={(value) => props.setStoreId(value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80))} autoCapitalize="none" autoCorrect={false} placeholder="store01" />
-        <Text style={styles.helpText}>以上兩項會自動保存。分店代號只可使用英文字母、數字、底線或連字號。</Text>
+        <Text style={styles.helpText}>以上工程師專用欄位會自動保存。分店代號只可使用英文字母、數字、底線或連字號。</Text>
 
         </SettingsAccordionSection>
         <SettingsAccordionSection onConfirm={props.onSaveSection} title="外送接單與權限" summary="無障礙權限、自動接單與語音門檻">
@@ -2394,6 +2476,9 @@ function EngineerModal(props: {
 
 function GeneralSettingsModal(props: {
   visible: boolean; onClose: () => void; autoAcceptOrders: boolean; setAutoAcceptOrders: (value: boolean) => void;
+  storeName: string; setStoreName: (value: string) => void; storeBusinessProfile: StoreBusinessProfile;
+  setStoreBusinessProfile: (updater: (current: StoreBusinessProfile) => StoreBusinessProfile) => void;
+  onSaveStoreBusinessProfile: () => Promise<boolean>;
   printerSettings: PrinterSettings; setPrinterSettings: (updater: (current: PrinterSettings) => PrinterSettings) => void;
   smartSplitStatus: string; onOpenSmartSplit: () => void;
   receiptCopies: 1 | 2 | 3; setReceiptCopies: (value: 1 | 2 | 3) => void;
@@ -2515,6 +2600,13 @@ function GeneralSettingsModal(props: {
   return <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose}>
     <View style={styles.safe}><ScrollView contentContainerStyle={styles.engineerPage} keyboardShouldPersistTaps="handled">
       <Text style={styles.eyebrow}>門市設定</Text><Text style={styles.setupTitle}>一般設定</Text>
+      <SettingsAccordionSection onConfirm={props.onSaveStoreBusinessProfile} title="門市／商家基本資訊" summary="門市名稱、營業人名稱、統一編號、地址與電話">
+        <Text style={styles.label}>門市名稱</Text><TextInput style={styles.input} value={props.storeName} onChangeText={props.setStoreName} placeholder="例如：橘點台北店" />
+        <Text style={styles.label}>營業人／商家名稱</Text><TextInput style={styles.input} value={props.storeBusinessProfile.sellerName} onChangeText={(value) => props.setStoreBusinessProfile((current) => ({ ...current, sellerName: value }))} placeholder="登記營業人名稱" />
+        <Text style={styles.label}>營業人統一編號（8 碼）</Text><TextInput style={styles.input} value={props.storeBusinessProfile.taxId} onChangeText={(value) => props.setStoreBusinessProfile((current) => ({ ...current, taxId: value.replace(/\D/g, "").slice(0, 8) }))} keyboardType="number-pad" maxLength={8} placeholder="統一編號（含檢核碼）" />
+        <Text style={styles.label}>營業人地址</Text><TextInput style={styles.input} value={props.storeBusinessProfile.address} onChangeText={(value) => props.setStoreBusinessProfile((current) => ({ ...current, address: value }))} maxLength={200} placeholder="登記地址" />
+        <Text style={styles.label}>營業人電話</Text><TextInput style={styles.input} value={props.storeBusinessProfile.telephone} onChangeText={(value) => props.setStoreBusinessProfile((current) => ({ ...current, telephone: value.replace(/[^\d+()-]/g, "").slice(0, 20) }))} keyboardType="phone-pad" maxLength={20} placeholder="聯絡電話" />
+      </SettingsAccordionSection>
       <SettingsAccordionSection onConfirm={props.onSavePrinterSettings} title="接單方式" summary="選擇自動或手動接單">
           <View style={styles.operationsCard}><Text style={styles.operationTitle}>接單方式</Text><Text style={styles.helpText}>自動接單會依設定流程接受並出單；手動接單需在訂單卡按確認後才出單。</Text><View style={extraStyles.modeChoiceRow}>
         <Pressable accessibilityRole="button" accessibilityState={{ selected: props.autoAcceptOrders }} onPress={() => props.setAutoAcceptOrders(true)} style={[extraStyles.modeChoice, props.autoAcceptOrders && extraStyles.modeChoiceActive]}><Text style={[extraStyles.modeChoiceText, props.autoAcceptOrders && extraStyles.modeChoiceTextActive]}>自動接單（預設）</Text></Pressable>

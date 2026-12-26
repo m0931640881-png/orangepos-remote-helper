@@ -88,6 +88,7 @@ export type RemoteOrder = {
   buyerAddress?: string;
   buyerPhone?: string;
   buyerEmail?: string;
+  sellerProfile?: { sellerName: string; taxId: string; address: string; telephone: string };
   capturedText?: string;
   rawAccessibilityNodes?: { text: string; left: number; top: number }[];
 };

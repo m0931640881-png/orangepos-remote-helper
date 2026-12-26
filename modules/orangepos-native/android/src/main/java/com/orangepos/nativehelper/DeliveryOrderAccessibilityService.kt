@@ -25,6 +25,7 @@ import com.orangepos.printer.NativeDeliveryPrintDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Reads the two supported merchant applications and scrolls only their vertical order lists. */
@@ -69,11 +70,16 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private var lastProcessedOrderCode = ""
   private var lastProcessedPlatform = ""
   private var lastProcessedAt = 0L
+  private var observedOrderDetail = false
+  private var observedDetailPlatform = ""
+  private var observedDetailOrderCode = ""
+  private var pendingBackFallbackOrderKey = ""
+  private var pendingBackFallbackPlatform = ""
   private var listStableAfterAt = 0L
   private var lastMerchantPlatform = ""
  private val recentAutomaticClicks = mutableMapOf<String, Long>()
  private val printedOrderIds = mutableSetOf<String>()
- private val completedDetailOrderIds = mutableMapOf<String, Long>()
+  private val completedDetailOrderIds = ConcurrentHashMap<String, Long>()
   private var completedDetailOrderIdsLoaded = false
   private val autoBackedOrderIds = mutableSetOf<String>()
   private var safeReturnScheduledOrderKey = ""
@@ -114,9 +120,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private val skippedUberReturnRunnable = Runnable { returnFromSkippedUberOrder() }
   private val expectedItemCounts = mutableMapOf<String, Int>()
   private var expectedCountWarningOrderId = ""
- private val autoReturnPollRunnable = Runnable { pollForSuccessfulAutoPrint() }
- private val safeAutoReturnRunnable = Runnable { returnOnceToPreparingListAfterPrint() }
- private val periodicDeliveryInspectionRunnable = Runnable { inspectDeliveryScreenPeriodically() }
+  private val autoReturnPollRunnable = Runnable { pollForSuccessfulAutoPrint() }
+  private val safeAutoReturnRunnable = Runnable { returnOnceToPreparingListAfterPrint() }
+  private val safeReturnBackFallbackRunnable = Runnable { performSingleSafeBackFallback() }
+  private val periodicDeliveryInspectionRunnable = Runnable { inspectDeliveryScreenPeriodically() }
 
  private fun platformForPackage(packageName: String): String? {
    val normalized = packageName.lowercase(Locale.ROOT)
@@ -128,7 +135,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
  }
 
   private fun normalizeOrderCode(orderId: String): String =
-    orderId.trim().replace("#", "").uppercase(Locale.ROOT)
+    orderId.trim().replace(Regex("[#•·\\s]"), "").uppercase(Locale.ROOT).replace('O', '0')
 
   private fun platformForRoot(root: AccessibilityNodeInfo): String? {
     val packageName = root.packageName?.toString().orEmpty().trim()
@@ -215,6 +222,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     val now = android.os.SystemClock.elapsedRealtime()
     if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
       lastDeliveryContentEventUptime = android.os.SystemClock.uptimeMillis()
+      observeDetailListTransition(packageName)
     }
     val isUserInteraction = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
       event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED || event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
@@ -991,8 +999,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
   private fun persistCompletedDetailOrderIds() {
     val saved = JSONObject()
     completedDetailOrderIds.forEach { (key, timestamp) -> saved.put(key, timestamp) }
-    applicationContext.getSharedPreferences(DELIVERY_COMPLETED_DETAILS_PREFS, Context.MODE_PRIVATE).edit()
-      .putString(DELIVERY_COMPLETED_DETAILS_KEY, saved.toString()).apply()
+    val committed = applicationContext.getSharedPreferences(DELIVERY_COMPLETED_DETAILS_PREFS, Context.MODE_PRIVATE).edit()
+      .putString(DELIVERY_COMPLETED_DETAILS_KEY, saved.toString()).commit()
+    if (!committed) Log.e(TAG, "Could not synchronously persist completed delivery-order blacklist")
   }
 
   private fun pruneCompletedDetailOrderIds() {
@@ -1005,7 +1014,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
 
   private fun isCompletedDetailOrder(platform: String, orderId: String): Boolean {
     pruneCompletedDetailOrderIds()
-    return completedDetailKey(platform, orderId) in completedDetailOrderIds
+    return completedDetailOrderIds.containsKey(completedDetailKey(platform, orderId))
   }
 
   private fun markCompletedDetailOrder(platform: String, orderId: String) {
@@ -1020,6 +1029,48 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (manualRescanTargetKey == key) manualRescanTargetKey = ""
     pruneCompletedDetailOrderIds()
     persistCompletedDetailOrderIds()
+  }
+
+  private fun unmarkCompletedDetailOrder(platform: String, orderId: String) {
+    if (orderId.isBlank()) return
+    loadCompletedDetailOrderIds()
+    completedDetailOrderIds.remove(completedDetailKey(platform, normalizeOrderCode(orderId)))
+    persistCompletedDetailOrderIds()
+  }
+
+  private fun observeDetailListTransition(packageName: String) {
+    val root = deliveryWindowRoot() ?: return
+    try {
+      val platform = platformForRoot(root) ?: return
+      val eventPlatform = platformForPackage(packageName)
+      if (eventPlatform != null && eventPlatform != platform) return
+      val lines = mutableListOf<ScreenLine>()
+      collect(root, lines, 0)
+      val text = lines.joinToString(" ") { it.text }
+      val hasListTabs = NEW_ORDER_TAB_PATTERN.containsMatchIn(text) && PREPARING_TAB_PATTERN.containsMatchIn(text) && READY_TAB_PATTERN.containsMatchIn(text)
+      val isDetail = !hasListTabs && SAFE_DETAIL_PAGE_PATTERN.containsMatchIn(text)
+      if (isDetail) {
+        observedOrderDetail = true
+        observedDetailPlatform = platform
+        observedDetailOrderCode = findOrderId(platform, lines)?.let(::normalizeOrderCode).orEmpty()
+      } else if (observedOrderDetail && platform == observedDetailPlatform &&
+        (hasListTabs || PREPARING_LIST_PATTERN.containsMatchIn(text)) && findPreparingCards(root, platform).isNotEmpty()) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        listStableAfterAt = maxOf(listStableAfterAt, now + LIST_STABILITY_WAIT_MS)
+        if (observedDetailOrderCode.isNotBlank()) {
+          lastProcessedOrderCode = observedDetailOrderCode
+          lastProcessedPlatform = platform
+          lastProcessedAt = now
+        }
+        observedOrderDetail = false
+        observedDetailPlatform = ""
+        observedDetailOrderCode = ""
+      }
+    } catch (error: Exception) {
+      Log.d(TAG, "Could not observe detail/list transition", error)
+    } finally {
+      runCatching { root.recycle() }
+    }
   }
 
   private fun isUberOrderSkipped(orderId: String, now: Long = android.os.SystemClock.elapsedRealtime()): Boolean {
@@ -1114,8 +1165,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
         return
       }
     if (!shouldForceReprint && !candidate.historicalReprint && autoPrintEnabled) {
+      markCompletedDetailOrder(platform, candidate.orderId)
       if (platform == "uber") markPrintedOrder(platform, candidate.orderId)
       if (!startAutomaticCapturePrintTask(platform, saved, candidate)) {
+        unmarkCompletedDetailOrder(platform, candidate.orderId)
         if (platform == "uber") unmarkPrintedOrder(platform, candidate.orderId)
         runCatching { store.markDeliverySnapshotPrintFailed(saved.optString("id")) }
           .onFailure { Log.w(TAG, "Could not mark failed delivery print for ${candidate.orderId}", it) }
@@ -1183,12 +1236,15 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       autoReturnListStablePolls = 0
       autoReturnBackFallbackAttempted = false
       handler.removeCallbacks(autoReturnPollRunnable)
+      markCompletedDetailOrder(platform, candidate.orderId)
       val queued = dispatchNativeDeliveryPrint(orderJson, 1) { success, message ->
         if (success) LocalStore(applicationContext).recordPrintedDeliveryOrder(orderJson)
+        else unmarkCompletedDetailOrder(platform, candidate.orderId)
         notifyManualCapturePrintResult(applicationContext, platform, candidate.orderId, success)
         if (!success) Log.e(TAG, "Native direct reprint failed for ${candidate.orderId}: $message")
       }
       if (!queued) {
+        unmarkCompletedDetailOrder(platform, candidate.orderId)
         clearPendingAutoReturn()
         return false
       }
@@ -1209,10 +1265,12 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     if (success) {
       markPrintedOrder(platform, platformOrderId)
       markCompletedDetailOrder(platform, platformOrderId)
-    }
-    else if (platform == "uber" && openedByAutoClick &&
-      (autoOpenAttempts[printedOrderKey("uber", platformOrderId)] ?: 0) >= UBER_MAX_AUTO_OPEN_ATTEMPTS) {
-      skippedOrderIds[printedOrderKey("uber", platformOrderId)] = android.os.SystemClock.elapsedRealtime() + UBER_SKIPPED_COOLDOWN_MS
+    } else {
+      unmarkCompletedDetailOrder(platform, platformOrderId)
+      if (platform == "uber" && openedByAutoClick &&
+        (autoOpenAttempts[printedOrderKey("uber", platformOrderId)] ?: 0) >= UBER_MAX_AUTO_OPEN_ATTEMPTS) {
+        skippedOrderIds[printedOrderKey("uber", platformOrderId)] = android.os.SystemClock.elapsedRealtime() + UBER_SKIPPED_COOLDOWN_MS
+      }
     }
     if (!success) Log.w(TAG, "Manual print failed for $platformOrderId; the detail screen will remain open")
     handler.removeCallbacks(autoReturnPollRunnable)
@@ -1228,7 +1286,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val queued = dispatchNativeDeliveryPrint(orderJson, if (platform == "uber") 1 else null) { success, message ->
         val store = LocalStore(applicationContext)
         if (success) store.markDeliverySnapshotPrintSubmitted(saved.optString("id"))
-        else store.markDeliverySnapshotPrintFailed(saved.optString("id"))
+        else {
+          store.markDeliverySnapshotPrintFailed(saved.optString("id"))
+          unmarkCompletedDetailOrder(platform, candidate.orderId)
+        }
         notifyDeliveryNativePrintCompleted(applicationContext, platform, candidate.orderId, success)
         if (!success) Log.e(TAG, "Native direct print failed for ${candidate.orderId}: $message")
       }
@@ -1949,7 +2010,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       val cardKey = stableCardKey(card)
       val manualRescanTarget = manualRescanTargetKey.isNotBlank() && cardKey == manualRescanTargetKey
       val recentProcessed = lastProcessedPlatform == card.platform &&
-        lastProcessedOrderCode == normalizeOrderCode(card.orderId) && now - lastProcessedAt in 0 until AUTO_CLICK_DEDUPE_MS
+        lastProcessedOrderCode == normalizeOrderCode(card.orderId)
       (!manualRescanTargetKey.isNotBlank() || manualRescanTarget) &&
         (scanPrintMode || card.platform != "uber" || !isUberOrderSkipped(card.orderId, now)) && cardKey !in printedOrderIds &&
         (manualRescanTarget || (!isCompletedDetailOrder(card.platform, card.orderId) && !recentProcessed)) &&
@@ -2191,11 +2252,58 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
       autoBackedOrderIds.add(key)
       automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
       listStableAfterAt = android.os.SystemClock.elapsedRealtime() + LIST_STABILITY_WAIT_MS
-      val returned = clickRecognizedTopLeftBack(root) || performGlobalAction(GLOBAL_ACTION_BACK)
-      if (!returned) Log.w(TAG, "The one allowed return action failed for $platform $orderId; it will not be retried")
+      if (clickRecognizedTopLeftBack(root)) {
+        pendingBackFallbackOrderKey = key
+        pendingBackFallbackPlatform = platform
+        handler.removeCallbacks(safeReturnBackFallbackRunnable)
+        handler.postDelayed(safeReturnBackFallbackRunnable, SAFE_BACK_FALLBACK_VERIFY_MS)
+        return
+      }
+      if (!performGlobalAction(GLOBAL_ACTION_BACK)) {
+        Log.w(TAG, "The one allowed system-back action failed for $platform $orderId; it will not be retried")
+      }
       releaseAutoOpenAttempt(autoReturnListSettle(platform))
     } finally {
       runCatching { root.recycle() }
+    }
+  }
+
+  private fun performSingleSafeBackFallback() {
+    val key = pendingBackFallbackOrderKey
+    val platform = pendingBackFallbackPlatform
+    if (key.isBlank() || platform !in setOf("uber", "foodpanda") || key !in autoBackedOrderIds) return
+    pendingBackFallbackOrderKey = ""
+    pendingBackFallbackPlatform = ""
+    val root = activeMerchantWindowRoot()
+    if (root == null) {
+      if (pendingAutoReturnPlatform == platform) releaseAutoOpenAttempt(autoReturnListSettle(platform))
+      return
+    }
+    try {
+      if (platformForRoot(root) != platform) return
+      val lines = mutableListOf<ScreenLine>()
+      collect(root, lines, 0)
+      val text = lines.joinToString(" ") { it.text }
+      val hasListTabs = NEW_ORDER_TAB_PATTERN.containsMatchIn(text) &&
+        PREPARING_TAB_PATTERN.containsMatchIn(text) && READY_TAB_PATTERN.containsMatchIn(text)
+      val stillDetail = !hasListTabs && SAFE_DETAIL_PAGE_PATTERN.containsMatchIn(text)
+      if (!stillDetail) {
+        Log.i(TAG, "Skipped the single back fallback for $key because the screen left order details")
+        return
+      }
+      val orderId = key.substringAfter('|')
+      val visibleOrderId = findOrderId(platform, lines)
+      if (visibleOrderId != null && normalizeOrderCode(visibleOrderId) != normalizeOrderCode(orderId)) {
+        Log.w(TAG, "Skipped the single back fallback because visible order $visibleOrderId did not match $orderId")
+        return
+      }
+      automatedInteractionSuppressUntil = android.os.SystemClock.elapsedRealtime() + AUTO_INTERACTION_SUPPRESSION_MS
+      if (!performGlobalAction(GLOBAL_ACTION_BACK)) {
+        Log.w(TAG, "The one delayed system-back action failed for $key; it will not be retried")
+      }
+    } finally {
+      runCatching { root.recycle() }
+      if (pendingAutoReturnPlatform == platform) releaseAutoOpenAttempt(autoReturnListSettle(platform))
     }
   }
 
@@ -2218,7 +2326,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     autoReturnBackFallbackAttempted = false
     handler.removeCallbacks(autoReturnPollRunnable)
     handler.removeCallbacks(safeAutoReturnRunnable)
+    handler.removeCallbacks(safeReturnBackFallbackRunnable)
     safeReturnScheduledOrderKey = ""
+    pendingBackFallbackOrderKey = ""
+    pendingBackFallbackPlatform = ""
   }
 
   private fun resetPreparingListState() {
@@ -2244,6 +2355,9 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     captureNotBeforeAt = 0L
     observedScreenSignature = ""
     observedScreenSinceAt = 0L
+    observedOrderDetail = false
+    observedDetailPlatform = ""
+    observedDetailOrderCode = ""
   }
 
   private fun resetScan() {
@@ -2817,7 +2931,10 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
           service.markPrintedOrder(platform, platformOrderId)
           service.markCompletedDetailOrder(platform, platformOrderId)
         }
-        else if (platform == "uber") service.unmarkPrintedOrder(platform, platformOrderId)
+        else {
+          service.unmarkCompletedDetailOrder(platform, platformOrderId)
+          if (platform == "uber") service.unmarkPrintedOrder(platform, platformOrderId)
+        }
         if (service.pendingAutoReturnPlatform == platform &&
           service.pendingAutoReturnPlatformOrderId.equals(platformOrderId, ignoreCase = true) &&
           !service.pendingManualCapturePrint) {
@@ -2883,7 +3000,8 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private const val AUTO_PRINT_POLL_INTERVAL_MS = 500L
     private const val AUTO_PRINT_STATUS_TIMEOUT_MS = 90_000L
     private const val SAFE_AUTO_RETURN_DELAY_MS = 1200L
-    private const val LIST_STABILITY_WAIT_MS = 1500L
+    private const val LIST_STABILITY_WAIT_MS = 2500L
+    private const val SAFE_BACK_FALLBACK_VERIFY_MS = 800L
     private const val COMPLETED_DETAIL_RETENTION_MS = 12L * 60 * 60 * 1000
     private const val DELIVERY_COMPLETED_DETAILS_PREFS = "delivery_completed_details"
     private const val DELIVERY_COMPLETED_DETAILS_KEY = "completed_detail_order_ids_v1"
@@ -2939,7 +3057,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private val HISTORICAL_LIST_PATTERN = Regex("已完成|已送達|已取餐|歷史訂單|歷史紀錄|\\bhistory\\b|\\bcompleted\\b|\\bdelivered\\b", RegexOption.IGNORE_CASE)
     private val SAFE_DETAIL_PAGE_PATTERN = Regex("調整訂單|標記為已備妥|已備妥|小計|總計|subtotal|order\\s*total", RegexOption.IGNORE_CASE)
     private val MERCHANT_WINDOW_CUE_PATTERN = Regex("準備中|備餐中|已備妥|自動接受|自動接單|調整訂單|新訂單|\\bpreparing\\b|\\bready\\b|auto\\s*[- ]?accept|order\\s*details?", RegexOption.IGNORE_CASE)
-    private val BACK_BUTTON_PATTERN = Regex("返回|上一頁|上一页|navigate\\s+up|\\bback\\b", RegexOption.IGNORE_CASE)
+    private val BACK_BUTTON_PATTERN = Regex("關閉|close|[✕×]|返回|上一頁|上一页|navigate\\s+up|\\bback\\b", RegexOption.IGNORE_CASE)
     private val NEW_ORDER_TAB_PATTERN = Regex("新訂單|\\bnew\\s*orders?\\b", RegexOption.IGNORE_CASE)
     private val PREPARING_LIST_PATTERN = Regex("準備中|備餐中|\\bpreparing\\b", RegexOption.IGNORE_CASE)
     private val PREPARING_TAB_PATTERN = Regex("準備中|備餐中|\\bpreparing\\b", RegexOption.IGNORE_CASE)

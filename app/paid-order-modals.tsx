@@ -19,6 +19,16 @@ const chipText = (active: boolean) => ({ color: active ? colors.green : colors.i
 const money = (n: number) => `NT$ ${Math.round(n).toLocaleString("zh-TW")}`;
 const carrierPattern = /^\/[A-Z0-9.+-]{7}$/;
 
+function isValidTaiwanTaxId(value: string) {
+  if (!/^\d{8}$/.test(value)) return false;
+  const weights = [1, 2, 1, 2, 1, 2, 4, 1];
+  const sum = value.split("").reduce((total, digit, index) => {
+    const product = Number(digit) * weights[index];
+    return total + Math.floor(product / 10) + product % 10;
+  }, 0);
+  return sum % 10 === 0 || (value[6] === "7" && (sum + 1) % 10 === 0);
+}
+
 function CarrierScanner(props: { visible: boolean; onClose: () => void; onScanned: (value: string) => void }) {
   const [permission, requestPermission] = useCameraPermissions();
   const scanned = useRef(false);
@@ -75,7 +85,7 @@ function InvoiceFields(props: { type: string; selectType: (value: string) => voi
       <TextInput value={props.carrier} onChangeText={(v) => props.setCarrier(v.toUpperCase().replace(/[^A-Z0-9.+/-]/g, "").replace(/(?!^)\//g, "").slice(0, 8))} autoCapitalize="characters" autoCorrect={false} keyboardType="visible-password" maxLength={8} style={[field, { flex: 1, marginTop: 0, marginBottom: 0 }]} placeholder="手機條碼，例如 /ABC1234" />
       <Pressable onPress={props.onScan} style={[chip(false), { marginBottom: 0, marginLeft: 8 }]}><Text style={chipText(false)}>📷 掃描</Text></Pressable>
     </View> : null}
-    {props.type === "company" ? <TextInput value={props.taxId} onChangeText={(v) => props.setTaxId(v.replace(/\D/g, "").slice(0, 8))} keyboardType="number-pad" maxLength={8} style={field} placeholder="公司統一編號（8 碼）" /> : null}
+    {props.type === "company" ? <TextInput value={props.taxId} onChangeText={(v) => props.setTaxId(v.replace(/\D/g, "").slice(0, 8))} keyboardType="number-pad" maxLength={8} style={field} placeholder="公司統一編號（8 碼，含檢核碼）" /> : null}
     {props.type === "donation" ? <TextInput value={props.donation} onChangeText={(v) => props.setDonation(v.replace(/\D/g, "").slice(0, 7))} keyboardType="number-pad" maxLength={7} style={field} placeholder="愛心碼（3–7 碼）" /> : null}
   </View>;
 }
@@ -104,7 +114,7 @@ export function CheckoutModal(props: {
     if (!props.visible || !props.order) return;
     setTender(String(total));
     setInvoiceType(props.order.invoiceType || "paper");
-    setCarrier(props.order.carrierId || "");
+    setCarrier((props.order.carrierId || "").trim().toUpperCase());
     setTaxId(props.order.buyerTaxId || "");
     setDonation(props.order.donationCode || "");
     setBuyerName(props.order.buyerName || "");
@@ -135,10 +145,10 @@ export function CheckoutModal(props: {
     }
     if (props.invoiceEnabled) {
       if (invoiceType === "mobile_carrier" && !carrierPattern.test(carrier)) { Alert.alert("載具格式無效", "手機條碼需為 / 開頭共 8 碼，請掃描或手動輸入。"); return; }
-      if (invoiceType === "company" && !/^\d{8}$/.test(taxId)) { Alert.alert("統編格式無效", "公司統一編號需為 8 碼。"); return; }
+      if (invoiceType === "company" && !isValidTaiwanTaxId(taxId)) { Alert.alert("統編格式無效", "請輸入通過檢核的 8 碼台灣統一編號。"); return; }
       if (invoiceType === "donation" && !/^\d{3,7}$/.test(donation)) { Alert.alert("愛心碼格式無效", "愛心碼需為 3 至 7 碼。"); return; }
-      if (props.invoiceProvider === "ecpay" && (invoiceType === "paper" || invoiceType === "company")) {
-        if (!buyerName.trim() || !buyerAddress.trim()) { Alert.alert("ECPay 紙本資料未完成", "依 ECPay 規格，紙本／統編發票需填買方姓名與地址。"); return; }
+      if (props.invoiceProvider === "ecpay" && invoiceType === "company") {
+        if (!buyerName.trim() || !buyerAddress.trim()) { Alert.alert("ECPay 統編資料未完成", "使用 ECPay 開立統編發票時，請填買方姓名與地址。"); return; }
         if (!buyerPhone.replace(/\D/g, "") && !buyerEmail.trim()) { Alert.alert("聯絡資料未完成", "依 ECPay 規格，請填電話或電子郵件其中一項。"); return; }
       }
     }
@@ -148,10 +158,13 @@ export function CheckoutModal(props: {
       await props.onPaid({
         paidAmount: tenderNumber,
         invoiceType: props.invoiceEnabled ? invoiceType : (props.order.invoiceType || "paper"),
-        carrierId: props.invoiceEnabled && invoiceType === "mobile_carrier" ? carrier : props.order.carrierId || "",
+        carrierId: props.invoiceEnabled && invoiceType === "mobile_carrier" ? carrier.trim().toUpperCase() : props.order.carrierId || "",
         buyerTaxId: props.invoiceEnabled && invoiceType === "company" ? taxId : props.order.buyerTaxId || "",
         donationCode: props.invoiceEnabled && invoiceType === "donation" ? donation : props.order.donationCode || "",
-        buyerName, buyerAddress, buyerPhone, buyerEmail,
+        ...(invoiceType === "company" && buyerName.trim() ? { buyerName: buyerName.trim() } : {}),
+        ...(invoiceType === "company" && buyerAddress.trim() ? { buyerAddress: buyerAddress.trim() } : {}),
+        ...(invoiceType === "company" && buyerPhone.trim() ? { buyerPhone: buyerPhone.trim() } : {}),
+        ...(invoiceType === "company" && buyerEmail.trim() ? { buyerEmail: buyerEmail.trim() } : {}),
       });
     } catch (error) { Alert.alert("收款失敗", error instanceof Error ? error.message : String(error)); }
     finally { submitLock.current = false; setSaving(false); }
@@ -172,8 +185,8 @@ export function CheckoutModal(props: {
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center" }}>{["7", "8", "9", "4", "5", "6", "1", "2", "3", "clear", "0", "back"].map((key) => <Pressable key={key} onPress={() => appendDigit(key)} style={[chip(false), { width: "29%", alignItems: "center", paddingVertical: 12 }]}><Text style={chipText(false)}>{key === "clear" ? "清除" : key === "back" ? "⌫" : key}</Text></Pressable>)}</View>
         {props.invoiceEnabled ? <>
           <InvoiceFields type={invoiceType} selectType={chooseInvoiceType} carrier={carrier} setCarrier={setCarrier} taxId={taxId} setTaxId={setTaxId} donation={donation} setDonation={setDonation} onScan={() => setScannerVisible(true)} />
-          {props.invoiceProvider === "ecpay" && (invoiceType === "paper" || invoiceType === "company") ? <View style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 10, marginTop: 8 }}>
-            <Text style={{ color: colors.ink, fontWeight: "800" }}>ECPay 紙本／統編發票資料</Text>
+          {invoiceType === "company" ? <View style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 10, marginTop: 8 }}>
+            <Text style={{ color: colors.ink, fontWeight: "800" }}>{props.invoiceProvider === "ecpay" ? "ECPay 統編發票買方資料" : "統編發票買方資料（選填）"}</Text>
             <TextInput value={buyerName} onChangeText={setBuyerName} style={field} maxLength={100} placeholder="買方姓名" />
             <TextInput value={buyerAddress} onChangeText={setBuyerAddress} style={field} maxLength={200} placeholder="買方地址" />
             <TextInput value={buyerPhone} onChangeText={(value) => setBuyerPhone(value.replace(/[^\d+()-]/g, "").slice(0, 20))} keyboardType="phone-pad" style={field} maxLength={20} placeholder="電話（或填電子郵件）" />
@@ -282,6 +295,7 @@ export function StaffOrderModal(props: { visible: boolean; onClose: () => void; 
     if (!cart.length) { Alert.alert("尚未選擇商品", "請先從本機菜單加入至少一項商品。"); return; }
     if (serviceMode === "instore_dinein" && !tableNumber) { Alert.alert("請選擇桌號", "內用代點需要指定桌號。"); return; }
     if (invoiceType === "mobile_carrier" && !carrierPattern.test(carrier)) { Alert.alert("載具格式無效", "手機條碼需為 / 開頭共 8 碼，請掃描或手動輸入。"); return; }
+    if (invoiceType === "company" && !isValidTaiwanTaxId(taxId)) { Alert.alert("統編格式無效", "請輸入通過檢核的 8 碼台灣統一編號。"); return; }
     const requestId = `staff-${Date.now()}`;
     const payload = {
       deviceId: "orangepos-staff-app", clientRequestId: requestId, serviceMode, tableNumber: serviceMode === "instore_dinein" ? tableNumber : "",
@@ -339,7 +353,7 @@ export function QuickInvoiceModal(props: { visible: boolean; onClose: () => void
     const value = Number(amount);
     if (!Number.isSafeInteger(value) || value <= 0 || value > 1_000_000) { Alert.alert("金額無效", "請輸入 1 至 1,000,000 的整數金額。"); return; }
     if (invoiceType === "mobile_carrier" && !carrierPattern.test(carrier)) { Alert.alert("載具格式無效", "手機條碼需為 / 開頭共 8 碼，請掃描或手動輸入。"); return; }
-    if (invoiceType === "company" && !/^\d{8}$/.test(taxId)) { Alert.alert("統編格式無效", "公司統一編號需為 8 碼。"); return; }
+    if (invoiceType === "company" && !isValidTaiwanTaxId(taxId)) { Alert.alert("統編格式無效", "請輸入通過檢核的 8 碼台灣統一編號。"); return; }
     if (invoiceType === "donation" && !/^\d{3,7}$/.test(donation)) { Alert.alert("愛心碼格式無效", "愛心碼需為 3 至 7 碼。"); return; }
     submitLock.current = true;
     setSaving(true);
