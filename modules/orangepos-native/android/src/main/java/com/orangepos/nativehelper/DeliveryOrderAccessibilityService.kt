@@ -2938,6 +2938,7 @@ class DeliveryOrderAccessibilityService : AccessibilityService() {
     private val HISTORICAL_STATUS_PATTERN = Regex("已完成|已送達|已取餐|\\bcompleted\\b|\\bdelivered\\b|\\bpicked\\s*up\\b", RegexOption.IGNORE_CASE)
     private val HISTORICAL_LIST_PATTERN = Regex("已完成|已送達|已取餐|歷史訂單|歷史紀錄|\\bhistory\\b|\\bcompleted\\b|\\bdelivered\\b", RegexOption.IGNORE_CASE)
     private val SAFE_DETAIL_PAGE_PATTERN = Regex("調整訂單|標記為已備妥|已備妥|小計|總計|subtotal|order\\s*total", RegexOption.IGNORE_CASE)
+    private val MERCHANT_WINDOW_CUE_PATTERN = Regex("準備中|備餐中|已備妥|自動接受|自動接單|調整訂單|新訂單|\\bpreparing\\b|\\bready\\b|auto\\s*[- ]?accept|order\\s*details?", RegexOption.IGNORE_CASE)
     private val BACK_BUTTON_PATTERN = Regex("返回|上一頁|上一页|navigate\\s+up|\\bback\\b", RegexOption.IGNORE_CASE)
     private val NEW_ORDER_TAB_PATTERN = Regex("新訂單|\\bnew\\s*orders?\\b", RegexOption.IGNORE_CASE)
     private val PREPARING_LIST_PATTERN = Regex("準備中|備餐中|\\bpreparing\\b", RegexOption.IGNORE_CASE)
